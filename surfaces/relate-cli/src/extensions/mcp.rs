@@ -214,6 +214,41 @@ impl Route {
     }
 }
 
+/// A session's first request classified by the mount's handshake rule:
+/// only an `initialize` with an id opens a session. The `check` verb's
+/// initialize stage matches this one typed answer, so the mount, not the
+/// check, owns what "the first request" means; the session loop keeps
+/// [`Route`] because it also passes a notification before the handshake.
+#[derive(Debug)]
+pub(crate) enum FirstRoute {
+    /// `initialize` with an id: opens the session.
+    Initialize { id: Value, params: Option<Value> },
+    /// `initialize` without an id: the fatal [`McpError::RequestWithoutId`].
+    InitializeWithoutId(McpError),
+    /// Any other first request, a notification included, named by its
+    /// method: the [`McpError::InitializeNotFirst`] refusal.
+    NotInitialize { method: String },
+}
+
+impl FirstRoute {
+    /// Classify the first request `request` of a session.
+    pub(crate) fn of(request: mcp::Request) -> Self {
+        let is_initialize = request.method == mcp::METHOD_INITIALIZE;
+        match (request.id, is_initialize) {
+            (Some(id), true) => Self::Initialize {
+                id,
+                params: request.params,
+            },
+            (None, true) => Self::InitializeWithoutId(McpError::RequestWithoutId {
+                method: request.method,
+            }),
+            (_, false) => Self::NotInitialize {
+                method: request.method,
+            },
+        }
+    }
+}
+
 impl std::fmt::Display for McpRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

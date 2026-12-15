@@ -391,6 +391,39 @@ mod running {
         );
     }
 
+    /// The first request's classification is the mount's `FirstRoute::of`,
+    /// and the check's words for each shape stay the same: a notification or an
+    /// id-less other method is "not initialize", an id-less `initialize` is
+    /// the mount's "carries no id".
+    #[test]
+    fn the_first_request_shapes_keep_their_initialize_stage_text() {
+        let cases = [
+            (
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                "initialize: failed: the first MCP request must be initialize, got \
+                 'notifications/initialized'",
+            ),
+            (
+                "{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}",
+                "initialize: failed: the first MCP request must be initialize, got 'tools/list'",
+            ),
+            (
+                "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\"}",
+                "initialize: failed: the MCP request 'initialize' carries no id; only \
+                 notifications may omit it",
+            ),
+        ];
+        for (request, expected) in cases {
+            let tmp = package(
+                &manifest_for("greet", "", ""),
+                &format!("read -r envelope\nprintf '%s\\n' '{request}'\nread -r answer\n"),
+            );
+            let report = checked(&tmp, TEST_DEADLINE);
+            assert_failure(&report, Stage::Initialize, 1);
+            assert_eq!(line(&report, Stage::Initialize), expected);
+        }
+    }
+
     /// A child of another MCP revision cannot mount: the check names both
     /// revisions instead of answering and letting the child fail.
     #[test]

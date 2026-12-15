@@ -10,14 +10,15 @@ use relate_formatter::sanitize_error_text;
 use relate_mcp::tools as tool_layer;
 use relate_wire::mcp::{
     decode_request, extension_tools, extension_tools_list, Capacity, Response, ToolSpec,
-    MCP_PROTOCOL_VERSION, METHOD_INITIALIZE, METHOD_INITIALIZED,
+    MCP_PROTOCOL_VERSION, METHOD_INITIALIZED,
 };
 use relate_wire::read_cap::{write_line, DeadlineReader, LineArrival};
 
 use super::{Failure, Stage};
 use crate::extensions::host::default_envelope;
 use crate::extensions::mcp::{
-    initialize_facts, require_protocol_version, server_info, McpError, McpRefusal, Route,
+    initialize_facts, require_protocol_version, server_info, FirstRoute, McpError, McpRefusal,
+    Route,
 };
 use crate::extensions::protocol::Caps;
 use crate::extensions::registry::ExtensionEntry;
@@ -69,25 +70,21 @@ fn stage_initialize(
         "the initialize request",
         McpError::InitializeMissing.to_string(),
     )?;
-    if request.method != METHOD_INITIALIZE {
-        return Err(Failure::at(
-            Stage::Initialize,
-            McpError::InitializeNotFirst {
-                method: request.method,
-            }
-            .to_string(),
-        ));
-    }
-    let Some(id) = request.id else {
-        return Err(Failure::at(
-            Stage::Initialize,
-            McpError::RequestWithoutId {
-                method: METHOD_INITIALIZE.to_string(),
-            }
-            .to_string(),
-        ));
+    // The mount's own classification of the first request: only an
+    // `initialize` with an id opens the session.
+    let (id, params) = match FirstRoute::of(request) {
+        FirstRoute::Initialize { id, params } => (id, params),
+        FirstRoute::InitializeWithoutId(error) => {
+            return Err(Failure::at(Stage::Initialize, error.to_string()))
+        }
+        FirstRoute::NotInitialize { method } => {
+            return Err(Failure::at(
+                Stage::Initialize,
+                McpError::InitializeNotFirst { method }.to_string(),
+            ))
+        }
     };
-    let named = require_protocol_version(request.params.as_ref())
+    let named = require_protocol_version(params.as_ref())
         .map_err(|refusal| Failure::at(Stage::Initialize, refusal.to_string()))?;
     // What the member *says* is the check's own contract — a child of
     // another revision cannot mount, so the check names both instead of
