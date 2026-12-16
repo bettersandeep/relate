@@ -114,6 +114,38 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
         ])
         .rows(RowProducer::ApocAlgoDijkstra),
+    ProcSignature::read("apoc.algo.kShortestPaths")
+        .described("Computes up to k (1..=64) cheapest loopless weighted paths between startNode and endNode via Yen's algorithm over relationships matching relTypesAndDirections using non-negative numeric edge weights from weightPropertyName (with optional defaultWeight when the property is missing).")
+        .args(&[
+            ProcArgMeta::described("startNode", "The source node of the weighted shortest paths.", "NODE"),
+            ProcArgMeta::described("endNode", "The target node of the weighted shortest paths.", "NODE"),
+            ProcArgMeta::described(
+                "relTypesAndDirections",
+                "Pipe-separated relationship type and direction filters (e.g. 'ROAD>', '<RAIL', 'KNOWS', or '' for any).",
+                "STRING",
+            ),
+            ProcArgMeta::described(
+                "weightPropertyName",
+                "Relationship property holding the non-negative numeric edge weight.",
+                "STRING",
+            ),
+            ProcArgMeta::described(
+                "k",
+                "Maximum number of loopless paths to return (1..=64).",
+                "INTEGER",
+            ),
+            ProcArgMeta::with_default(
+                "defaultWeight",
+                "Optional fallback weight when weightPropertyName is absent; null or NaN skips unweighted edges.",
+                "FLOAT",
+                "null",
+            ),
+        ])
+        .returns(&[
+            ProcArgMeta::described("path", "One of the k cheapest loopless paths from startNode to endNode.", "PATH"),
+            ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
+        ])
+        .rows(RowProducer::ApocAlgoKShortestPaths),
     ProcSignature::write("apoc.create.addLabels")
         .described("Compatibility (ADR-0699): adds the labels through Cypher's dynamic labels — `SET nodes:$(labels)`.")
         .writes()

@@ -19,6 +19,7 @@ mod dbms;
 pub(crate) use dbms::DBMS_INFO_ID;
 mod dijkstra;
 mod graph_counts;
+mod k_shortest;
 mod schema;
 mod stats;
 #[cfg(test)]
@@ -139,6 +140,7 @@ impl crate::procedure_registry::RowProducer {
         // arms are the fallible ones.
         let rows = match self {
             Self::ApocAlgoDijkstra => dijkstra::dijkstra_rows(graph, args)?,
+            Self::ApocAlgoKShortestPaths => k_shortest::k_shortest_paths_rows(graph, args)?,
             Self::TxGetMetaData => tx_get_metadata_rows(graph),
             Self::TxSetMetaData => tx_set_metadata(graph, args)?,
             Self::DbmsComponents => dbms::dbms_components_rows(),
