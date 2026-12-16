@@ -40,6 +40,28 @@ impl ResultCap {
         }
     }
 
+    /// The cap through the flag → environment → default ladder
+    /// (`RELATE_MAX_ROWS`, `RELATE_MAX_OUTPUT_BYTES`); `0` is unlimited, so a
+    /// lifted bound is an explicit operator act.
+    pub fn resolve(max_rows: Option<u64>, max_output_bytes: Option<u64>) -> Result<Self, String> {
+        let bound =
+            |flag: Option<u64>, var: &str, default: usize| -> Result<Option<usize>, String> {
+                let n = relate_serve::resolve_flag_or_env(flag, var, default as u64)?;
+                Ok(match n {
+                    0 => None,
+                    n => Some(relate_serve::count_cap_usize(var, n)?),
+                })
+            };
+        Ok(Self {
+            max_rows: bound(max_rows, "RELATE_MAX_ROWS", DEFAULT_MAX_ROWS)?,
+            max_bytes: bound(
+                max_output_bytes,
+                "RELATE_MAX_OUTPUT_BYTES",
+                DEFAULT_MAX_BYTES,
+            )?,
+        })
+    }
+
     /// This cap lowered by a call's own `max_rows`: a per-call limit can only
     /// go lower than the server's, never higher (ADR-0880).
     pub fn lowered_by(self, per_call: Option<usize>) -> Self {
@@ -148,6 +170,16 @@ mod tests {
         let capped = cap_rows(10, cap, row);
         assert_eq!(capped.rows.len(), 1);
         assert_eq!(capped.cut_by, Some(RowCapBy::Bytes));
+    }
+
+    #[test]
+    fn a_flag_wins_the_ladder_and_zero_lifts_the_bound() {
+        let cap = ResultCap::resolve(Some(7), Some(0)).expect("resolves");
+        assert_eq!(cap.max_rows, Some(7));
+        assert_eq!(cap.max_bytes, None);
+        let cap = ResultCap::resolve(Some(0), Some(4096)).expect("resolves");
+        assert_eq!(cap.max_rows, None);
+        assert_eq!(cap.max_bytes, Some(4096));
     }
 
     #[test]

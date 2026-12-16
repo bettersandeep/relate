@@ -316,25 +316,7 @@ struct Admission {
 /// ladder; `0` is unlimited, so a lifted bound is an explicit operator act.
 #[cfg(feature = "mcp")]
 pub(crate) fn resolve_result_cap(cmd: &ServeCmd) -> Result<relate_mcp::ResultCap, String> {
-    let bound = |flag: Option<u64>, var: &str, default: usize| -> Result<Option<usize>, String> {
-        let n = relate_serve::resolve_flag_or_env(flag, var, default as u64)?;
-        Ok(match n {
-            0 => None,
-            n => Some(relate_serve::count_cap_usize(var, n)?),
-        })
-    };
-    Ok(relate_mcp::ResultCap {
-        max_rows: bound(
-            cmd.max_rows,
-            "RELATE_MAX_ROWS",
-            relate_mcp::DEFAULT_MAX_ROWS,
-        )?,
-        max_bytes: bound(
-            cmd.max_output_bytes,
-            "RELATE_MAX_OUTPUT_BYTES",
-            relate_mcp::DEFAULT_MAX_BYTES,
-        )?,
-    })
+    relate_mcp::ResultCap::resolve(cmd.max_rows, cmd.max_output_bytes)
 }
 
 impl Admission {
