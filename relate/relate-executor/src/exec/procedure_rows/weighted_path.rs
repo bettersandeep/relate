@@ -221,11 +221,11 @@ pub(super) fn parse_common_args<'a>(
         "weightPropertyName",
         "STRING",
         |v| match v {
-            Value::String(s) if !s.is_empty() => Some(s.as_ref()),
-            Value::String(_) => None,
+            Value::String(s) => Some(s.as_ref()),
             _ => None,
         },
-    )?;
+    )?
+    .filter(|s| !s.is_empty());
     let default_weight = parse_optional_default_weight(proc_name, args.get("defaultWeight"))?;
     let filters = parse_rel_filters(graph, rel_spec.unwrap_or(""));
     Ok(Some(CommonAlgoArgs {

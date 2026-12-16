@@ -96,7 +96,7 @@ fn yen_k_paths(
     let mut next_seq: u64 = 0;
 
     for prev_idx in 0..(k - 1) {
-        let prev = accepted[prev_idx].clone();
+        let prev = &accepted[prev_idx];
         let mut root_weight: f64 = 0.0;
 
         for spur_idx in 0..prev.rels.len() {
