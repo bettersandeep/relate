@@ -24,6 +24,7 @@ mod schema;
 mod stats;
 #[cfg(test)]
 mod test_helpers;
+mod weighted_path;
 
 use schema::{
     apoc_meta_schema_rows, schema_node_type_rows, schema_rel_type_rows, schema_visualization_rows,

@@ -1,23 +1,23 @@
 //! Weighted k-shortest loopless paths procedure (`apoc.algo.kShortestPaths`,
 //! ADR-0934) via Yen's algorithm over the shared binary-heap Dijkstra search
-//! in [`super::dijkstra`].
+//! in [`super::weighted_path`].
 
 use std::cmp::Ordering as CmpOrdering;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use relate_core::tokens::{workspace_accounting, WorkspaceCharge};
+use relate_core::tokens::WorkspaceCharge;
 use relate_core::{Error, NodeId, RelId, Result, Value};
 use rustc_hash::FxHashSet;
 
-use super::dijkstra::{
-    edge_weight, materialize_path_row, parse_common_args, parse_rel_filters, run_dijkstra,
-    OrderedCost, SearchExclusions, WeightedPath,
+use super::weighted_path::{
+    edge_weight, materialize_path_row, parse_common_args, run_dijkstra, CommonAlgoArgs,
+    OrderedCost, SearchExclusions, SearchRequest, WeightedPath,
 };
 use crate::overlay::ExecGraph;
 
 const PROC: &str = "apoc.algo.kShortestPaths";
-const MAX_K: usize = 64;
+pub(crate) const MAX_K: usize = 64;
 
 /// Candidate path in Yen's min-heap `B`, ordered by `(weight, discovery_seq)`
 /// so equal-weight ties break deterministically by discovery order.
@@ -61,79 +61,39 @@ fn parse_k(val: Option<&Value>) -> Result<usize> {
     }
 }
 
-fn path_bytes(p: &WeightedPath) -> u64 {
-    let nodes_b = (p.nodes.len() as u64).saturating_mul(8);
-    let rels_b = (p.rels.len() as u64).saturating_mul(8);
-    nodes_b.saturating_add(rels_b).saturating_add(64)
-}
-
-/// Produce rows for `CALL apoc.algo.kShortestPaths(startNode, endNode, relTypesAndDirections, weightPropertyName, k [, defaultWeight]) YIELD path, weight`.
-pub(super) fn k_shortest_paths_rows(
+/// Run Yen's k-shortest loopless path search over `graph` for `common`.
+fn yen_k_paths(
     graph: &ExecGraph<'_>,
-    args: &BTreeMap<String, Value>,
-) -> Result<Vec<BTreeMap<String, Value>>> {
-    let k = parse_k(args.get("k"))?;
-    let Some(common) = parse_common_args(PROC, graph, args)? else {
-        return Ok(Vec::new());
-    };
-    if common.start_id == common.end_id {
-        if !graph.node_exists(common.start_id) {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![materialize_path_row(
-            PROC,
-            graph,
-            &[common.start_id],
-            &[],
-            0.0,
-        )?]);
-    }
-
-    let filters = parse_rel_filters(graph, common.rel_spec);
-    let account = workspace_accounting();
+    common: &CommonAlgoArgs<'_>,
+    k: usize,
+) -> Result<Vec<WeightedPath>> {
     let mut charge = WorkspaceCharge::empty();
-
     let Some(first) = run_dijkstra(
         PROC,
         graph,
-        common.start_id,
-        common.end_id,
-        &filters,
-        common.weight_prop,
-        common.default_weight,
-        None,
-        &mut charge,
-        0,
+        common,
+        SearchRequest {
+            start_id: common.start_id,
+            exclusions: None,
+            charge: &mut charge,
+            base_bytes: 0,
+        },
     )?
     else {
         return Ok(Vec::new());
     };
 
-    if k == 1 {
-        return Ok(vec![materialize_path_row(
-            PROC,
-            graph,
-            &first.nodes,
-            &first.rels,
-            first.weight,
-        )?]);
-    }
-
-    let mut retained_bytes: u64 = path_bytes(&first);
+    let mut retained_bytes: u64 = first.charged_bytes();
     let mut accepted: Vec<WeightedPath> = Vec::with_capacity(k);
     let mut seen_candidates: FxHashSet<Vec<RelId>> = FxHashSet::default();
     seen_candidates.insert(first.rels.clone());
-    retained_bytes = retained_bytes.saturating_add(path_bytes(&first));
     accepted.push(first);
+    charge.resize_with(|| retained_bytes)?;
 
     let mut candidates: BinaryHeap<Reverse<Candidate>> = BinaryHeap::new();
     let mut excluded_nodes: FxHashSet<NodeId> = FxHashSet::default();
     let mut excluded_edges: FxHashSet<(NodeId, RelId)> = FxHashSet::default();
     let mut next_seq: u64 = 0;
-
-    if account {
-        charge.resize(retained_bytes)?;
-    }
 
     for prev_idx in 0..(k - 1) {
         let prev = accepted[prev_idx].clone();
@@ -182,14 +142,13 @@ pub(super) fn k_shortest_paths_rows(
             let Some(spur) = run_dijkstra(
                 PROC,
                 graph,
-                spur_node,
-                common.end_id,
-                &filters,
-                common.weight_prop,
-                common.default_weight,
-                Some(&exclusions),
-                &mut charge,
-                retained_bytes,
+                common,
+                SearchRequest {
+                    start_id: spur_node,
+                    exclusions: Some(&exclusions),
+                    charge: &mut charge,
+                    base_bytes: retained_bytes,
+                },
             )?
             else {
                 continue;
@@ -216,11 +175,8 @@ pub(super) fn k_shortest_paths_rows(
                     rels: total_rels,
                     weight: total_weight,
                 };
-                retained_bytes =
-                    retained_bytes.saturating_add(path_bytes(&candidate_path).saturating_mul(2));
-                if account {
-                    charge.resize(retained_bytes)?;
-                }
+                retained_bytes = retained_bytes.saturating_add(candidate_path.charged_bytes());
+                charge.resize_with(|| retained_bytes)?;
                 candidates.push(Reverse(Candidate {
                     cost: OrderedCost(total_weight),
                     seq: next_seq,
@@ -236,11 +192,22 @@ pub(super) fn k_shortest_paths_rows(
         accepted.push(best.path);
     }
 
+    Ok(accepted)
+}
+
+/// Produce rows for `CALL apoc.algo.kShortestPaths(startNode, endNode, relTypesAndDirections, weightPropertyName, k [, defaultWeight]) YIELD path, weight`.
+pub(super) fn k_shortest_paths_rows(
+    graph: &ExecGraph<'_>,
+    args: &BTreeMap<String, Value>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    let k = parse_k(args.get("k"))?;
+    let Some(common) = parse_common_args(PROC, graph, args)? else {
+        return Ok(Vec::new());
+    };
+    let accepted = yen_k_paths(graph, &common, k)?;
     let mut out = Vec::with_capacity(accepted.len());
     for p in &accepted {
-        out.push(materialize_path_row(
-            PROC, graph, &p.nodes, &p.rels, p.weight,
-        )?);
+        out.push(materialize_path_row(PROC, graph, p)?);
     }
     Ok(out)
 }
