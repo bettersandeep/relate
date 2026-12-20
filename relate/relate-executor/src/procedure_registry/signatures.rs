@@ -309,6 +309,37 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
             ProcArgMeta::new("score", "FLOAT"),
         ])
         .deprecated_by(DeprecatedBy::clause("SEARCH")),
+    ProcSignature::read("db.index.fulltext.snippetNode")
+        .diverted()
+        .described(
+            "Highlight the exact terms of a full-text query in one node's indexed text. Returns one row per matching text with a marked excerpt and the highlighted byte ranges.\n\
+             Valid _key: value_ pairs for the `options` map are:\n\
+             \n\
+             * 'fragmentSize' -- the most characters per fragment (default 150).\n\
+             * 'maxFragments' -- the most fragments per text (default 3).\n\
+             * 'preTag' -- the marker before a highlighted run (default '<mark>').\n\
+             * 'postTag' -- the marker after a highlighted run (default '</mark>').\n\
+             * 'analyzer' -- to use the specified analyzer as a search analyzer for this query.\n\
+             \n\
+             The `options` map and any of the keys are optional.\n\
+             An example of the `options` map: `{fragmentSize: 80, maxFragments: 2, preTag: '**', postTag: '**'}`\n",
+        )
+        .args(&[
+            ProcArgMeta::new("indexName", "STRING"),
+            ProcArgMeta::new("query", "STRING"),
+            ProcArgMeta::new("node", "NODE"),
+            ProcArgMeta::with_default(
+                "options",
+                "The options map: `fragmentSize`, `maxFragments`, `preTag`, `postTag` and `analyzer`.",
+                "MAP",
+                "{}",
+            ),
+        ])
+        .returns(&[
+            ProcArgMeta::new("field", "STRING"),
+            ProcArgMeta::new("snippet", "STRING"),
+            ProcArgMeta::new("spans", "LIST<LIST<INTEGER>>"),
+        ]),
     // CIP-84/CIP-157: deprecated in favor of the CIP-224 `SEARCH` clause.
     ProcSignature::read("db.index.vector.queryNodes")
         .diverted()

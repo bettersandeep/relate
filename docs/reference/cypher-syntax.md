@@ -774,6 +774,55 @@ Use a node FULLTEXT index; a relationship index or a numeric node ID is
 an error. The score is for this source alone, before other filters or
 ranking windows. A cold call can build the whole index corpus.
 
+To show **which words matched** in one node's text, pass the node to the
+read-only
+`db.index.fulltext.snippetNode(indexName :: STRING, query :: STRING, node :: NODE [, options :: MAP])`
+procedure. It re-analyzes the node's stored text with the index analyzer, so
+a stemmed or folded match marks the word as written. For example, in an empty
+database:
+
+```cypher
+CREATE (:Doc {title:'Refunds', body:'The refunds were issued after a long review of the order and its refunding rules'});
+CREATE FULLTEXT INDEX ft FOR (n:Doc) ON EACH [n.title, n.body]
+  OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}};
+MATCH (n:Doc)
+CALL db.index.fulltext.snippetNode('ft', 'refund', n, {fragmentSize: 40, maxFragments: 2})
+YIELD field, snippet, spans
+RETURN field, snippet, spans;
+```
+
+The `title` row is `<mark>Refunds</mark>`. The `body` row is
+`The <mark>refunds</mark> were issued after a long rev… …r and its <mark>refunding</mark> rules`
+(two 40-character fragments), and its `spans` are the byte ranges of the two
+marked words in `n.body`. The columns, one row per matching text in index
+property order:
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `field` | STRING | Indexed property. A string-list property gives one row per matching element, in list order |
+| `snippet` | STRING | Fragments of the text, HTML-escaped, with each matched run wrapped in the markers; a cut edge is `…` and fragments are joined by one space |
+| `spans` | LIST<LIST<INTEGER>> | `[start, end)` UTF-8 byte ranges, in the stored text (the element's text for a list), of the matched runs in the fragments shown |
+
+The optional `options` map takes `fragmentSize` (characters per fragment,
+default 150), `maxFragments` (default 3), `preTag` and `postTag` (default
+`<mark>` and `</mark>`, empty allowed) and `analyzer` (the query-side
+analyzer, as for `queryNodes`). Any other key or a bad value is an argument
+error. The output is bounded by `maxFragments` times `fragmentSize`
+characters per text, however long the text is, and only the markers are
+markup. A run crossing the end of its fragment is cut there; fragment edges
+fall on characters, not grapheme clusters.
+
+Every boolean shape is accepted (groups, `AND`, `+`, field qualifiers,
+boosts) and marks the exact terms of the clauses that may match; a
+prohibited clause (`NOT`, `-`, `!`) marks nothing. Phrases, fuzzy terms and
+wildcards are an argument error, raised before the node is looked up. The
+procedure marks text; it does not decide whether the node is a hit, so run it
+after `SEARCH` or `queryNodes` for the hits. A null query or node, a node
+outside the index population, or no matching terms gives no rows. Use a node
+FULLTEXT index; a relationship index is an error. The procedure is specified
+by [ADR-0955](../adr/0955-fulltext-snippet-node-procedure.md) and is
+additive; no existing surface changes.
+
 Fulltext query syntax (shared by `SEARCH ... FULLTEXT INDEX` and the
 procedures):
 

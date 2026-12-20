@@ -190,44 +190,17 @@ fn a_large_explanation_obeys_the_expression_cap() {
     assert_eq!(run(&mut c, &query("relate")).rows[0][0], Value::Int(1));
 }
 
-/// Deterministic xorshift so the generated corpus is reproducible.
-fn next(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
-fn sentence(state: &mut u64, words: &[&str]) -> String {
-    let len = 1 + next(state) % 4;
-    (0..len)
-        .map(|_| words[(next(state) % words.len() as u64) as usize])
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// Differential: over a generated three-field corpus and every supported
 /// query shape, the explained total is SEARCH's score to the bit, the same
 /// nodes match, and the row contributions add up to that total.
 #[test]
 fn explained_totals_equal_search_scores_over_a_generated_corpus() {
     let mut c = connection();
-    let words = ["alpha", "beta", "gamma", "delta", "omega", "sigma"];
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    for id in 0..60 {
-        let (title, body, tags) = (
-            sentence(&mut state, &words),
-            sentence(&mut state, &words),
-            sentence(&mut state, &words),
-        );
-        run(
-            &mut c,
-            &format!("CREATE (:Doc {{id:{id}, title:'{title}', body:'{body}', tags:'{tags}'}})"),
-        );
-    }
-    run(
+    common::fulltext::generated_docs(
         &mut c,
-        "CREATE FULLTEXT INDEX gen FOR (n:Doc) ON EACH [n.title, n.body, n.tags]",
+        "gen",
+        &["alpha", "beta", "gamma", "delta", "omega", "sigma"],
+        4,
     );
     let mut explained_rows = 0;
     for query in [

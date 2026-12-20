@@ -27,7 +27,11 @@ use super::contract::CallSpec;
 /// The entity-kind mismatch rejection both scan bodies call —
 /// `queryNodes` on a relationship index (or the reverse) has no scan to
 /// run. The family word names the scan's own index kind.
-fn entity_kind_mismatch(kind: EntityKind, resolved: EntityKind, family: &str) -> Result<()> {
+pub(super) fn entity_kind_mismatch(
+    kind: EntityKind,
+    resolved: EntityKind,
+    family: &str,
+) -> Result<()> {
     if resolved != kind {
         return Err(Error::execution(format!(
             "WrongIndexType: {family} index entity type mismatch"
@@ -117,8 +121,9 @@ fn scan_call_source<'a>(
 /// procedures' answer when their `options` map omits `skip` and `limit`.
 const RANKING_ALL: (usize, usize) = (0, usize::MAX);
 
-/// The `options` keys the fulltext query procedures read — the one
-/// vocabulary the dispatch and the rejection text's list share.
+/// The `options` keys the fulltext procedures read — the one vocabulary
+/// every reader and the rejection text's list share; each procedure admits
+/// its own subset ([`QUERY_KEYS`], [`SNIPPET_KEYS`]).
 #[derive(Clone, Copy)]
 enum OptionKey {
     Skip,
@@ -127,87 +132,171 @@ enum OptionKey {
     /// [`fulltext::Analyzer::from_value`], the same reader `SEARCH`'s
     /// `WITH ANALYZER` uses.
     Analyzer,
+    FragmentSize,
+    MaxFragments,
+    PreTag,
+    PostTag,
+}
+
+/// The keys the `db.index.fulltext.query*` procedures admit.
+const QUERY_KEYS: [OptionKey; 3] = [OptionKey::Skip, OptionKey::Limit, OptionKey::Analyzer];
+
+/// The keys `db.index.fulltext.snippetNode` admits.
+const SNIPPET_KEYS: [OptionKey; 5] = [
+    OptionKey::FragmentSize,
+    OptionKey::MaxFragments,
+    OptionKey::PreTag,
+    OptionKey::PostTag,
+    OptionKey::Analyzer,
+];
+
+/// Everything an `options` map can set, each at its default until a key
+/// names it.
+struct CallOptions {
+    window: (usize, usize),
+    analyzer: Option<fulltext::Analyzer>,
+    snippet: fulltext::SnippetOptions,
+}
+
+impl Default for CallOptions {
+    /// The call without an `options` argument: the whole ranking, no
+    /// analyzer override, the default excerpt.
+    fn default() -> Self {
+        Self {
+            window: RANKING_ALL,
+            analyzer: None,
+            snippet: fulltext::SnippetOptions::default(),
+        }
+    }
+}
+
+/// The lower bound of a count key, and the word its rejection names it by.
+#[derive(Clone, Copy)]
+enum Bound {
+    NonNegative,
+    Positive,
+}
+
+impl Bound {
+    fn read(self, value: &Value) -> Option<usize> {
+        let Value::Int(count) = value else {
+            return None;
+        };
+        let count = usize::try_from(*count).ok()?;
+        (count > 0 || matches!(self, Self::NonNegative)).then_some(count)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::NonNegative => "non-negative",
+            Self::Positive => "positive",
+        }
+    }
 }
 
 impl OptionKey {
-    const ALL: [Self; 3] = [Self::Skip, Self::Limit, Self::Analyzer];
-
-    fn parse(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|option| option.name() == key)
-    }
-
     fn name(self) -> &'static str {
         match self {
             Self::Skip => "skip",
             Self::Limit => "limit",
             Self::Analyzer => "analyzer",
+            Self::FragmentSize => "fragmentSize",
+            Self::MaxFragments => "maxFragments",
+            Self::PreTag => "preTag",
+            Self::PostTag => "postTag",
         }
     }
 
     /// The admitted names, for the rejection text.
-    fn names() -> String {
-        let names: Vec<&str> = Self::ALL.iter().map(|option| option.name()).collect();
+    fn names(admitted: &[Self]) -> String {
+        let names: Vec<&str> = admitted.iter().map(|option| option.name()).collect();
         names.join(", ")
     }
 
-    /// Read this key's value: a ranking key assigns its window slot, the
+    /// Read this key's value into the slot it names: a ranking key its
+    /// window slot, a fragment key its count, a tag key its marker, the
     /// analyzer key its query-side override.
-    fn read(
-        self,
-        value: &Value,
-        window: &mut (usize, usize),
-        analyzer: &mut Option<fulltext::Analyzer>,
-        procedure: &str,
-    ) -> Result<()> {
-        let slot = match self {
-            Self::Skip => &mut window.0,
-            Self::Limit => &mut window.1,
-            Self::Analyzer => {
-                *analyzer = fulltext::Analyzer::from_value(value)?;
-                return Ok(());
-            }
+    fn read(self, value: &Value, into: &mut CallOptions, procedure: &str) -> Result<()> {
+        let count = |bound: Bound| {
+            bound.read(value).ok_or_else(|| {
+                Error::argument_error(format!(
+                    "{procedure} option `{}` expects a {} INTEGER",
+                    self.name(),
+                    bound.word()
+                ))
+            })
         };
-        let invalid = || {
-            Error::argument_error(format!(
-                "{procedure} option `{}` expects a non-negative INTEGER",
+        let tag = || match value {
+            Value::String(tag) => Ok(tag.to_string()),
+            _ => Err(Error::argument_error(format!(
+                "{procedure} option `{}` expects a STRING",
                 self.name()
-            ))
+            ))),
         };
-        let Value::Int(count) = value else {
-            return Err(invalid());
-        };
-        *slot = usize::try_from(*count).map_err(|_| invalid())?;
+        match self {
+            Self::Skip => into.window.0 = count(Bound::NonNegative)?,
+            Self::Limit => into.window.1 = count(Bound::NonNegative)?,
+            Self::Analyzer => into.analyzer = fulltext::Analyzer::from_value(value)?,
+            Self::FragmentSize => into.snippet.fragment_size = count(Bound::Positive)?,
+            Self::MaxFragments => into.snippet.max_fragments = count(Bound::Positive)?,
+            Self::PreTag => into.snippet.pre_tag = tag()?,
+            Self::PostTag => into.snippet.post_tag = tag()?,
+        }
         Ok(())
     }
+}
+
+/// One procedure's `options` map (absent: the defaults), read key by key
+/// from the `admitted` vocabulary: a non-map argument, a key outside the
+/// vocabulary and a bad value are typed rejections, never options accepted
+/// and ignored.
+fn read_options(
+    value: Option<&Value>,
+    procedure: &str,
+    admitted: &[OptionKey],
+) -> Result<CallOptions> {
+    let Some(value) = value else {
+        return Ok(CallOptions::default());
+    };
+    let Value::Map(options) = value else {
+        return Err(Error::invalid_argument_type(format!(
+            "{procedure} argument `options` expects MAP"
+        )));
+    };
+    let mut read = CallOptions::default();
+    for (key, value) in options.iter() {
+        let Some(option) = admitted.iter().find(|option| option.name() == key) else {
+            return Err(Error::argument_error(format!(
+                "{procedure} does not accept the `{key}` option (valid: {})",
+                OptionKey::names(admitted)
+            )));
+        };
+        option.read(value, &mut read, procedure)?;
+    }
+    Ok(read)
 }
 
 /// One `db.index.fulltext.query*` call's `options` map, read into the scan's
 /// whole ranking window and query-side analyzer: `skip` and `limit` are
 /// non-negative integers, absent meaning no skip and no cap; `analyzer` names
 /// the query-side analyzer exactly as `SEARCH`'s `WITH ANALYZER` does (NULL is
-/// no override). A key outside that vocabulary and a bad value are typed
-/// rejections, never options accepted and ignored.
+/// no override).
 fn query_options(
-    value: &Value,
+    value: Option<&Value>,
     procedure: &str,
 ) -> Result<((usize, usize), Option<fulltext::Analyzer>)> {
-    let Value::Map(options) = value else {
-        return Err(Error::invalid_argument_type(format!(
-            "{procedure} argument `options` expects MAP"
-        )));
-    };
-    let mut window = RANKING_ALL;
-    let mut analyzer = None;
-    for (key, value) in options.iter() {
-        let Some(option) = OptionKey::parse(key) else {
-            return Err(Error::argument_error(format!(
-                "{procedure} does not accept the `{key}` option (valid: {})",
-                OptionKey::names()
-            )));
-        };
-        option.read(value, &mut window, &mut analyzer, procedure)?;
-    }
-    Ok((window, analyzer))
+    let options = read_options(value, procedure, &QUERY_KEYS)?;
+    Ok((options.window, options.analyzer))
+}
+
+/// One `db.index.fulltext.snippetNode` call's `options` map, read into the
+/// excerpt tuning and the query-side analyzer.
+pub(super) fn snippet_options(
+    value: Option<&Value>,
+    procedure: &str,
+) -> Result<(fulltext::SnippetOptions, Option<fulltext::Analyzer>)> {
+    let options = read_options(value, procedure, &SNIPPET_KEYS)?;
+    Ok((options.snippet, options.analyzer))
 }
 
 /// The one fulltext scan for both `db.index.fulltext.query*` procedures:
@@ -235,13 +324,12 @@ pub(crate) fn fulltext_call_source<'a>(
         // The optional `options` map: `skip`/`limit` page the ranking (the
         // whole ranking without them) and `analyzer` overrides the query side
         // exactly as `SEARCH`'s `WITH ANALYZER` does.
-        let (window, query_analyzer) = match s.args.get(2) {
-            Some(expr) => query_options(
-                &eval(s.ctx.graph, input, expr, s.ctx.params)?,
-                signature.name,
-            )?,
-            None => (RANKING_ALL, None),
-        };
+        let options = s
+            .args
+            .get(2)
+            .map(|expr| eval(s.ctx.graph, input, expr, s.ctx.params))
+            .transpose()?;
+        let (window, query_analyzer) = query_options(options.as_ref(), signature.name)?;
         // The shared catalog-descriptor phase (the SEARCH orchestration's
         // one spelling, `fulltext::resolve_analyzers`): index resolution,
         // stored analyzer options, the two-sided analyzers with the
@@ -262,91 +350,6 @@ pub(crate) fn fulltext_call_source<'a>(
             ),
         )
     })
-}
-
-/// The column count `explainNode` produces per row — the registry row's
-/// `returns` length, asserted where the source is built.
-const EXPLAIN_NODE_COLUMNS: usize = 9;
-
-pub(super) fn explain_node_source<'a>(
-    ctx: ExecCtx<'a>,
-    call: CallSpec<'a>,
-    signature: &'static ProcSignature,
-) -> Result<ComposeSource<'a>> {
-    assert_eq!(
-        signature.returns.len(),
-        EXPLAIN_NODE_COLUMNS,
-        "the registry row and the produced cells share one column list"
-    );
-    let args = call.check_diverted_positional(signature)?;
-    let corpora = fulltext::CorpusMemo::new(ctx.graph);
-    let columns: Vec<_> = signature.return_columns().collect();
-    Ok(ComposeSource::new(
-        &columns,
-        call.yield_items,
-        call.optional,
-        call.where_clause,
-        move |input| {
-            let index =
-                super::contract::string_arg(ctx, input, call.source, 0, "indexName", call.name)?;
-            let query_value = eval(ctx.graph, input, &args[1], ctx.params)?;
-            let Some(query) = fulltext::operand(&query_value)? else {
-                return Ok(Produced::Rows(Vec::new()));
-            };
-            let node = match eval(ctx.graph, input, &args[2], ctx.params)? {
-                Value::Node(node) => node,
-                Value::Null => return Ok(Produced::Rows(Vec::new())),
-                _ => {
-                    return Err(Error::invalid_argument_type(format!(
-                        "{} expects a NODE",
-                        signature.name
-                    )))
-                }
-            };
-            let scan = fulltext::resolve_analyzers(ctx.graph, &index, None)?;
-            entity_kind_mismatch(EntityKind::Node, scan.detail.entity_kind(), "fulltext")?;
-            let Some(explained) =
-                fulltext::explain_node(&corpora, ctx.graph, &scan, query, node.id)?
-            else {
-                return Ok(Produced::Rows(Vec::new()));
-            };
-            // These maps are retained even for a streaming consumer.
-            let score = explained.score;
-            let fields = explained.matches;
-            let cells = fields.len().saturating_mul(EXPLAIN_NODE_COLUMNS);
-            ctx.graph.check_expression_allocation(
-                crate::workspace::map_entries_bytes(cells).saturating_add(
-                    crate::memory::vec_heap_exact(
-                        cells,
-                        std::mem::size_of::<(String, Value)>() as u64,
-                    ),
-                ),
-            )?;
-            Ok(Produced::Rows(
-                fields
-                    .into_iter()
-                    .map(|part| {
-                        let values: [Value; EXPLAIN_NODE_COLUMNS] = [
-                            Value::Int(part.clause as i64),
-                            Value::String(part.field),
-                            Value::String(part.term),
-                            Value::Int(part.tf as i64),
-                            Value::Int(part.df as i64),
-                            Value::Float(part.boost),
-                            Value::Float(part.field_score),
-                            Value::Float(part.contribution),
-                            Value::Float(score),
-                        ];
-                        signature
-                            .return_columns()
-                            .map(str::to_owned)
-                            .zip(values)
-                            .collect()
-                    })
-                    .collect(),
-            ))
-        },
-    ))
 }
 
 /// The vector scan call's composition source — over the shared scan-call
@@ -392,7 +395,7 @@ mod tests {
     fn the_options_map_reads_skip_limit_and_the_query_analyzer() {
         use crate::test_support::value_map;
         let procedure = "db.index.fulltext.queryNodes";
-        let read = |options: &[(&str, Value)]| query_options(&value_map(options), procedure);
+        let read = |options: &[(&str, Value)]| query_options(Some(&value_map(options)), procedure);
         assert_eq!(read(&[]).unwrap(), (RANKING_ALL, None));
         assert_eq!(read(&[("limit", Value::Int(2))]).unwrap(), ((0, 2), None));
         assert_eq!(
@@ -415,13 +418,38 @@ mod tests {
         );
         // Every admitted key is one of the table's rows: the ranking keys
         // read an integer, the analyzer its own value form.
-        for option in OptionKey::ALL {
+        for option in QUERY_KEYS {
             let value = match option {
                 OptionKey::Skip | OptionKey::Limit => Value::Int(1),
                 OptionKey::Analyzer => Value::Null,
+                other => unreachable!("`{}` is no query option", other.name()),
             };
             assert!(read(&[(option.name(), value)]).is_ok(), "{}", option.name());
         }
+        // The query procedures reject a snippet key, and the snippet
+        // procedure its ranking keys: each admits only its own vocabulary.
+        assert!(read(&[("fragmentSize", Value::Int(1))]).is_err());
+        let snippet = |options: &[(&str, Value)]| {
+            snippet_options(Some(&value_map(options)), "db.index.fulltext.snippetNode")
+        };
+        assert!(snippet(&[("limit", Value::Int(1))]).is_err());
+        for option in SNIPPET_KEYS {
+            let value = match option {
+                OptionKey::FragmentSize | OptionKey::MaxFragments => Value::Int(1),
+                OptionKey::PreTag | OptionKey::PostTag => Value::String("".into()),
+                OptionKey::Analyzer => Value::Null,
+                other => unreachable!("`{}` is no snippet option", other.name()),
+            };
+            assert!(
+                snippet(&[(option.name(), value)]).is_ok(),
+                "{}",
+                option.name()
+            );
+        }
+        // Fragment counts are positive; tags are strings.
+        assert!(snippet(&[("fragmentSize", Value::Int(0))]).is_err());
+        assert!(snippet(&[("maxFragments", Value::Int(-1))]).is_err());
+        assert!(snippet(&[("preTag", Value::Int(1))]).is_err());
         // A non-map argument, an unknown key and a bad value are rejections,
         // never options accepted and ignored.
         for bad in [
@@ -430,12 +458,15 @@ mod tests {
             value_map(&[("limit", Value::String("two".into()))]),
             value_map(&[("count", Value::Int(1))]),
         ] {
-            let error = query_options(&bad, procedure).expect_err("rejected");
+            let error = query_options(Some(&bad), procedure).expect_err("rejected");
             assert!(error.to_string().contains("option"), "{bad:?}: {error}");
         }
         // An unknown analyzer name is the analyzer reader's own rejection.
         let error = query_options(
-            &value_map(&[("analyzer", Value::String("not-a-real-analyzer".into()))]),
+            Some(&value_map(&[(
+                "analyzer",
+                Value::String("not-a-real-analyzer".into()),
+            )])),
             procedure,
         )
         .expect_err("rejected");

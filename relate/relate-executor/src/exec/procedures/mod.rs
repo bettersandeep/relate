@@ -20,6 +20,7 @@
 //! type strings it interprets).
 
 mod contract;
+mod node_calls;
 mod ontology;
 mod ontology_tools_lint;
 mod resolve;
@@ -71,6 +72,7 @@ pub(crate) enum CallDivert {
     /// vector variant.
     FulltextQuery(EntityKind),
     FulltextExplainNode,
+    FulltextSnippetNode,
 }
 
 /// The one classification step: decide [`CallDivert`] for one `CALL`
@@ -100,6 +102,7 @@ pub(crate) fn divert_call(
             "db.index.vector.queryNodes" => CallDivert::Vector(EntityKind::Node),
             "db.index.vector.queryRelationships" => CallDivert::Vector(EntityKind::Relationship),
             "db.index.fulltext.explainNode" => CallDivert::FulltextExplainNode,
+            "db.index.fulltext.snippetNode" => CallDivert::FulltextSnippetNode,
             "db.index.fulltext.queryNodes" => CallDivert::FulltextQuery(EntityKind::Node),
             "db.index.fulltext.queryRelationships" => {
                 CallDivert::FulltextQuery(EntityKind::Relationship)
@@ -171,7 +174,10 @@ pub(crate) fn resolve_call<'a>(ctx: ExecCtx<'a>, call: CallSpec<'a>) -> Result<C
             CallResolution::Compose(scans::vector_call_source(ctx, entity, call, signature)?)
         }
         Some((signature, CallDivert::FulltextExplainNode)) => {
-            CallResolution::Compose(scans::explain_node_source(ctx, call, signature)?)
+            CallResolution::Compose(node_calls::explain_node_source(ctx, call, signature)?)
+        }
+        Some((signature, CallDivert::FulltextSnippetNode)) => {
+            CallResolution::Compose(node_calls::snippet_node_source(ctx, call, signature)?)
         }
         Some((signature, CallDivert::FulltextQuery(kind))) => {
             CallResolution::Compose(scans::fulltext_call_source(ctx, kind, call, signature)?)

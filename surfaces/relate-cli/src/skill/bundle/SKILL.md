@@ -240,7 +240,12 @@ strings: bare terms are OR, `"a b"` is a phrase, `a AND b` / `NOT a`
 `field:(a OR b)` field groups, `field:term`, `term*`, `term~`, `term^B`; ranges
 (`[a TO b]`), regex (`/re/`), and phrase slop (`"a b"~N`) are refused with a
 syntax error (escape or quote them). Full grammar:
-`docs/reference/cypher-syntax.md`. There is no snippet/highlight output yet.
+`docs/reference/cypher-syntax.md`. For excerpts with the matched words marked
+(stemmed and folded matches included), call
+`CALL db.index.fulltext.snippetNode('ft', $query, n [, {fragmentSize: 150,
+maxFragments: 3, preTag: '<mark>', postTag: '</mark>'}]) YIELD field, snippet,
+spans` for a hit `n` (exact terms only; phrases, fuzzy and wildcards are
+refused).
 
 Extensions beyond openCypher: label expressions (`n:A|B&!C`), quantified
 path patterns and selectors (`SHORTEST 1`, `ANY`, `TRAIL`), `SEARCH`

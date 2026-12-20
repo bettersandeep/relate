@@ -84,6 +84,7 @@ pub(crate) use corpus::CorpusMemo;
 pub use corpus_build::take_fulltext_parallel_corpus_builds;
 pub(crate) use explain::explain_node;
 pub(crate) use restrict::pre_bound_id;
+pub(crate) use snippet::{snippet_node, FieldSnippet, SnippetOptions};
 
 mod analyzer;
 mod bool_tree;
@@ -97,6 +98,7 @@ mod merge;
 mod query;
 mod restrict;
 mod scoring;
+mod snippet;
 mod stemmer;
 mod wildcard;
 

@@ -1,7 +1,8 @@
-//! The fulltext analyzers: the one name table, the behaviours the engine
-//! differentiates, and the index/query pair one scan crosses.
+//! The fulltext analyzers: the behaviours the engine differentiates and the
+//! index/query pair one scan crosses. The one name table lives in
+//! [`catalog`].
 
-use relate_core::{bare_type_name, Error, Result, Value};
+use relate_core::{Error, Value};
 
 use super::fold::fold;
 use super::stemmer::porter_stem;
@@ -17,176 +18,9 @@ const ENGLISH_STOP_WORDS: [&str; 33] = [
 
 pub(crate) use crate::fulltext_corpus::Analyzer;
 
-/// The one analyzer vocabulary: every fulltext analyzer name live Neo4j
-/// admits (live-verified 2026-11-02 on neo4j:2026.09-enterprise) with the
-/// behaviour it selects and the description live's
-/// `db.index.fulltext.listAvailableAnalyzers` reports for it (live-verified
-/// 2026-11-16 on neo4j:2026.10-enterprise) — `english` drops English stop
-/// words and Porter-stems, `standard-folding` folds Latin diacritics, `cjk`
-/// bigrams its CJK runs, every other admitted name shares the standard
-/// tokenizer. The name admission,
-/// the rejection sentence's list, `exec::ddl_options`' `fulltext.analyzer`
-/// config validation and the `listAvailableAnalyzers` rows all read these
-/// rows; the name list, the name→behaviour and the name→description
-/// mappings are never split across modules again.
-const ANALYZERS: [(&str, Analyzer, &str); 45] = [
-    (
-        "arabic",
-        Analyzer::Standard,
-        "Arabic analyzer with light stemming, as specified by \"Light Stemming for Arabic Information Retrieval\".",
-    ),
-    ("armenian", Analyzer::Standard, "Armenian analyzer with stemming and stop word filtering."),
-    ("basque", Analyzer::Standard, "Basque analyzer with stemming and stop word filtering."),
-    (
-        "brazilian",
-        Analyzer::Standard,
-        "Brazilian Portuguese analyzer with stemming and stop word filtering.",
-    ),
-    (
-        "bulgarian",
-        Analyzer::Standard,
-        "Bulgarian analyzer with light stemming, as specified by \"Searching Strategies for the Bulgarian Language\", and stop word filtering.",
-    ),
-    ("catalan", Analyzer::Standard, "Catalan analyzer with stemming and stop word filtering."),
-    (
-        "cjk",
-        Analyzer::Cjk,
-        "CJK - Chinese/Japanese/Korean - analyzer. Terms are normalised and case-folded. Produces bi-grams, and filters out stop words.",
-    ),
-    (
-        "classic",
-        Analyzer::Standard,
-        "Classic Lucene analyzer. Similar to 'standard', but with worse unicode support.",
-    ),
-    ("czech", Analyzer::Standard, "Czech analyzer with stemming and stop word filtering."),
-    ("danish", Analyzer::Standard, "Danish analyzer with stemming and stop word filtering."),
-    ("dutch", Analyzer::Standard, "Dutch analyzer with stemming and stop word filtering."),
-    (
-        "email",
-        Analyzer::Standard,
-        "Tokenizes into sequences of alpha-numeric, numeric, URL, email, southeast asian terms, and into terms of individual ideographic and hiragana characters. English stop words are filtered out.",
-    ),
-    ("english", Analyzer::English, "English analyzer with stemming and stop word filtering."),
-    ("finnish", Analyzer::Standard, "Finnish analyzer with stemming and stop word filtering."),
-    ("french", Analyzer::Standard, "French analyzer with stemming and stop word filtering."),
-    ("galician", Analyzer::Standard, "Galician analyzer with stemming and stop word filtering."),
-    ("german", Analyzer::Standard, "German analyzer with stemming and stop word filtering."),
-    ("greek", Analyzer::Standard, "Greek analyzer with stemming and stop word filtering."),
-    (
-        "hindi",
-        Analyzer::Standard,
-        "Hindi analyzer with stemming, normalization, and stop word filtering.",
-    ),
-    ("hungarian", Analyzer::Standard, "Hungarian analyzer with stemming and stop word filtering."),
-    ("indonesian", Analyzer::Standard, "Indonesian analyzer with stemming and stop word filtering."),
-    ("irish", Analyzer::Standard, "Irish analyzer with stemming and stop word filtering."),
-    ("italian", Analyzer::Standard, "Italian analyzer with stemming and stop word filtering."),
-    (
-        "keyword",
-        Analyzer::Standard,
-        "Keyword analyzer \"tokenizes\" the text as a single term. Useful for zip-codes, ids, etc. Situations where complete and exact matches are desired.",
-    ),
-    ("latvian", Analyzer::Standard, "Latvian analyzer with stemming and stop word filtering."),
-    ("lithuanian", Analyzer::Standard, "Lithuanian analyzer with stemming and stop word filtering."),
-    ("norwegian", Analyzer::Standard, "Norwegian analyzer with stemming and stop word filtering."),
-    (
-        "persian",
-        Analyzer::Standard,
-        "Persian analyzer. Tokenizes with zero-width non-joiner characters in addition to whitespace. Persian-specific variants, such as the farsi 'yeh' and 'keheh', are standardized. Simple stemming is accomplished via stop words.",
-    ),
-    ("portuguese", Analyzer::Standard, "Portuguese analyzer with stemming and stop word filtering."),
-    ("romanian", Analyzer::Standard, "Romanian analyzer with stemming and stop word filtering."),
-    ("russian", Analyzer::Standard, "Russian analyzer with stemming and stop word filtering."),
-    (
-        "simple",
-        Analyzer::Standard,
-        "A simple analyzer that tokenizes at non-letter boundaries. No stemming or filtering. Works okay for most European languages, but is terrible for languages where words are not separated by spaces, such as many Asian languages.",
-    ),
-    ("sorani", Analyzer::Standard, "Sorani Kurdish analyzer with stemming and stop word filtering."),
-    ("spanish", Analyzer::Standard, "Spanish analyzer with stemming and stop word filtering."),
-    (
-        "standard",
-        Analyzer::Standard,
-        "The standard analyzer. Tokenizes on non-letter and filters out English stop words and punctuation. Does no stemming, but takes care to keep likely product names, URLs and email addresses as single terms.",
-    ),
-    (
-        "standard-folding",
-        Analyzer::StandardFolding,
-        "Analyzer that uses ASCIIFoldingFilter to remove accents (diacritics). Otherwise behaves as standard english analyzer. Note! This Analyser may have unexpected behaviour, such as tokenizing, for all non ASCII numbers and symbols.",
-    ),
-    (
-        "standard-no-stop-words",
-        Analyzer::Standard,
-        "The default analyzer. Similar to the 'standard' analyzer, but filters no stop words. Tokenizes on non-letter boundaries filters out punctuation. Does no stemming, but takes care to keep likely product names, URLs and email addresses as single terms.",
-    ),
-    (
-        "stop",
-        Analyzer::Standard,
-        "Stop analyzer tokenizes at non-letter characters, and filters out English stop words. This differs from the 'classic' and 'standard' analyzers in that it makes no effort to recognize special terms, like likely product names, URLs or email addresses.",
-    ),
-    ("swedish", Analyzer::Standard, "Swedish analyzer with stemming and stop word filtering."),
-    (
-        "thai",
-        Analyzer::Standard,
-        "Thai analyzer with stop word filtering. It relies on the Java built-in localization support for the Thai locale in order to break apart and tokenize words, which might not be available depending on Java version and JRE vendor.",
-    ),
-    ("turkish", Analyzer::Standard, "Turkish analyzer with stemming and stop word filtering."),
-    (
-        "unicode_whitespace",
-        Analyzer::Standard,
-        "Breaks text into terms by characters that have the unicode WHITESPACE property.",
-    ),
-    (
-        "url",
-        Analyzer::Standard,
-        "Tokenizes into sequences of alpha-numeric, numeric, URL, email, southeast asian terms, and into terms of individual ideographic and hiragana characters. English stop words are filtered out.",
-    ),
-    (
-        "url_or_email",
-        Analyzer::Standard,
-        "Tokenizes into sequences of alpha-numeric, numeric, URL, email, southeast asian terms, and into terms of individual ideographic and hiragana characters. English stop words are filtered out.",
-    ),
-    (
-        "whitespace",
-        Analyzer::Standard,
-        "Breaks text into terms by characters that are considered \"Java whitespace\".",
-    ),
-];
+mod catalog;
 
-impl Analyzer {
-    /// Resolve one evaluated `WITH ANALYZER` value against the canonical
-    /// analyzer-name table. A NULL value is no override — live 2026.10.1
-    /// probed a NULL analyzer on a default index, where the hits are the
-    /// same either way — so the query follows the index's own analyzer
-    /// (ADR-0636). A STRING must name a live-admitted analyzer (live
-    /// 22N27), and every other type is live's 22NB1 string type mismatch.
-    pub(crate) fn from_value(value: &Value) -> Result<Option<Self>> {
-        match value {
-            Value::Null => Ok(None),
-            Value::String(name) => Self::from_name(name).map(Some).ok_or_else(|| {
-                Error::argument_error(format!(
-                    "Invalid input '{name}' for analyzer name. Expected to be {}.",
-                    analyzer_names()
-                ))
-            }),
-            other => Err(Error::ty(format!(
-                "Type mismatch: expected to be STRING but was '{}'.",
-                bare_type_name(other)
-            ))),
-        }
-    }
-
-    /// The known-name lookup against the one [`ANALYZERS`] table: a name
-    /// is admitted exactly when it has a row, and the row's behaviour is
-    /// the analyzer it selects (case-insensitive, like the config side).
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        let name = name.to_ascii_lowercase();
-        ANALYZERS
-            .iter()
-            .find(|(admitted, _, _)| *admitted == name.as_str())
-            .map(|(_, behavior, _)| *behavior)
-    }
-}
+pub(crate) use catalog::analyzer_catalog;
 
 /// The kind of one tokenizer segment — the runs [`tokenize`] and
 /// [`cjk_bigrams`] classify a text into.
@@ -256,7 +90,7 @@ fn is_kana_mark(c: char) -> bool {
 
 /// Whether `c` attaches to the open run instead of ending it: the one
 /// decomposed-kana rule, a combining sound mark after an Ideographic or
-/// Katakana run. [`clusters`] asks this same predicate for the characters
+/// Katakana run. [`cluster_spans`] asks this same predicate for the characters
 /// inside such a run.
 fn attaches_to_run(c: char, open: Option<Kind>) -> bool {
     is_kana_mark(c) && matches!(open, Some(Kind::Ideographic | Kind::Katakana))
@@ -264,26 +98,33 @@ fn attaches_to_run(c: char, open: Option<Kind>) -> bool {
 
 /// The characters of an `kind` run (Ideographic or Katakana), each with any
 /// trailing combining kana sound marks attached. A run is never empty and
-/// never starts with a sound mark (see [`attaches_to_run`]).
-fn clusters(run: &str, kind: Kind) -> Vec<&str> {
+/// never starts with a sound mark (see [`attaches_to_run`]). Answered as
+/// `(start, end)` byte ranges of `run`.
+fn cluster_spans(run: &str, kind: Kind) -> Vec<(usize, usize)> {
     let mut chars = run.char_indices();
     chars.next().expect("a run is never empty");
     let mut out = Vec::new();
     let mut start = 0;
     for (at, c) in chars {
         if !attaches_to_run(c, Some(kind)) {
-            out.push(&run[start..at]);
+            out.push((start, at));
             start = at;
         }
     }
-    out.push(&run[start..]);
+    out.push((start, run.len()));
     out
 }
 
 /// Walk `text`, lowercased, as its tokenizer segments: the runs of word
 /// characters, Katakana, and Han/Hiragana; every other character separates.
 fn for_each_segment(text: &str, mut each: impl FnMut(Kind, &str)) {
-    let lower = text.to_lowercase();
+    walk_segments(&text.to_lowercase(), |kind, _, run| each(kind, run));
+}
+
+/// The one segment walk over already-lowercased text: each run beside its
+/// byte offset in `lower`. [`for_each_segment`] and the span-tracking
+/// analysis both read it, so the two never split text differently.
+fn walk_segments(lower: &str, mut each: impl FnMut(Kind, usize, &str)) {
     let mut open: Option<Kind> = None;
     let mut start = 0;
     for (at, c) in lower.char_indices() {
@@ -292,14 +133,61 @@ fn for_each_segment(text: &str, mut each: impl FnMut(Kind, &str)) {
             continue;
         }
         if let Some(previous) = open {
-            each(previous, &lower[start..at]);
+            each(previous, start, &lower[start..at]);
         }
         open = kind;
         start = at;
     }
     if let Some(previous) = open {
-        each(previous, &lower[start..]);
+        each(previous, start, &lower[start..]);
     }
+}
+
+/// One tokenizer term beside its byte span in the lowercased text.
+struct RawToken {
+    term: String,
+    start: usize,
+    end: usize,
+}
+
+/// How the tokenizer's runs become terms: [`tokenize`]'s words, or the
+/// `cjk` analyzer's overlapping bigrams over its ideographic runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Words,
+    Bigrams,
+}
+
+/// The tokenizer's terms over lowercased text, each with its span there.
+fn raw_tokens(lower: &str, shape: Shape) -> Vec<RawToken> {
+    let mut tokens = Vec::new();
+    walk_segments(lower, |kind, at, run| {
+        let mut push = |start: usize, end: usize| {
+            tokens.push(RawToken {
+                term: run[start..end].to_string(),
+                start: at + start,
+                end: at + end,
+            })
+        };
+        match (kind, shape) {
+            (Kind::Word, _) | (Kind::Katakana, Shape::Words) => push(0, run.len()),
+            (_, Shape::Words) => cluster_spans(run, kind)
+                .into_iter()
+                .for_each(|(start, end)| push(start, end)),
+            (_, Shape::Bigrams) => cluster_spans(run, kind)
+                .windows(2)
+                .for_each(|pair| push(pair[0].0, pair[1].1)),
+        }
+    });
+    tokens
+}
+
+/// [`raw_tokens`]'s terms alone.
+fn terms(lower: &str, shape: Shape) -> Vec<String> {
+    raw_tokens(lower, shape)
+        .into_iter()
+        .map(|token| token.term)
+        .collect()
 }
 
 /// Lowercase and split the way the reference tokenizer does. Latin text
@@ -312,12 +200,7 @@ fn for_each_segment(text: &str, mut each: impl FnMut(Kind, &str)) {
 /// Hiragana character, a whole Katakana run as one token — so `中文` is
 /// searchable inside `中文搜索引擎`.
 pub(super) fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for_each_segment(text, |kind, run| match kind {
-        Kind::Word | Kind::Katakana => tokens.push(run.to_string()),
-        Kind::Ideographic => tokens.extend(clusters(run, kind).into_iter().map(String::from)),
-    });
-    tokens
+    terms(&text.to_lowercase(), Shape::Words)
 }
 
 /// Whether `text` holds at least one term [`tokenize`] would emit — the
@@ -333,15 +216,9 @@ pub(super) fn has_token(text: &str) -> bool {
 /// elsewhere. A one-character run contributes no bigram — the reference
 /// analyzer's output is the same, so a lone ideograph is not searchable
 /// under `cjk`.
+#[cfg(test)]
 fn cjk_bigrams(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for_each_segment(text, |kind, run| match kind {
-        Kind::Word => tokens.push(run.to_string()),
-        Kind::Katakana | Kind::Ideographic => {
-            tokens.extend(clusters(run, kind).windows(2).map(|pair| pair.concat()));
-        }
-    });
-    tokens
+    terms(&text.to_lowercase(), Shape::Bigrams)
 }
 
 /// One analyzed token beside its pre-stop-filter position inside the text
@@ -351,6 +228,86 @@ fn cjk_bigrams(text: &str) -> Vec<String> {
 pub(super) struct PositionedToken {
     pub(super) term: String,
     pub(super) pos: u32,
+}
+
+/// A [`PositionedToken`] beside the byte span `start..end` of its raw term in
+/// the *lowercased* text: the analysis's own coordinates, before
+/// [`Analyzer::analyze_spanned`] maps them onto the original text.
+struct LoweredToken {
+    token: PositionedToken,
+    start: usize,
+    end: usize,
+}
+
+/// A [`PositionedToken`] beside the byte span `start..end` of the original
+/// (not lowercased) text it was analyzed from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SpannedToken {
+    pub(super) term: String,
+    pub(super) pos: u32,
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+/// A forward-only walk over the original text's characters, each beside the
+/// byte range its lowercase form takes in `text.to_lowercase()`: it answers
+/// which original character a lowercased byte belongs to. Lowercasing is
+/// per character (`str::to_lowercase` only reads context for the final
+/// sigma, which keeps its byte length), so the ranges tile the lowercased
+/// text. Queries must ask for non-decreasing offsets.
+struct OriginalChars<'a> {
+    chars: std::str::CharIndices<'a>,
+    /// The current character's original byte range.
+    original: (usize, usize),
+    /// The end of the current character's lowercase form.
+    lower_end: usize,
+}
+
+impl<'a> OriginalChars<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            chars: text.char_indices(),
+            original: (0, 0),
+            lower_end: 0,
+        }
+    }
+
+    /// The original byte range of the character whose lowercase form holds
+    /// lowercased byte `at`.
+    fn containing(&mut self, at: usize) -> relate_core::Result<(usize, usize)> {
+        while self.lower_end <= at {
+            let Some((start, c)) = self.chars.next() else {
+                return Err(Error::execution(
+                    "fulltext span mapping read past the end of the text",
+                ));
+            };
+            let next = self.chars.offset();
+            self.original = (start, next);
+            self.lower_end += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        }
+        Ok(self.original)
+    }
+}
+
+/// Every string a property value holds, in order: the string itself, or each
+/// element of a string list, recursively (Neo4j fulltext indexes string
+/// arrays); anything else holds no text. The one reading of which parts of a
+/// value are indexed text, shared by the index build and the highlight. The
+/// recursion is unreachable for stored data — a nested list cannot be a
+/// property value at all (live 2026.10.1 rejects it with 22N39, "cannot be
+/// stored in properties") — but it keeps the walker total over the value
+/// model instead of silently dropping an inner list.
+pub(super) fn for_each_text(
+    value: &Value,
+    each: &mut impl FnMut(&str) -> relate_core::Result<()>,
+) -> relate_core::Result<()> {
+    match value {
+        Value::String(text) => each(text),
+        Value::List(items) => items
+            .iter()
+            .try_for_each(|item| for_each_text(item, &mut *each)),
+        _ => Ok(()),
+    }
 }
 
 /// A field's positioned tokens beside the position each non-first,
@@ -402,64 +359,87 @@ impl Analyzer {
         self,
         text: &str,
     ) -> relate_core::Result<Vec<PositionedToken>> {
-        let (raw, transform): (Vec<String>, fn(String) -> String) = match self {
-            Self::Standard => (tokenize(text), |token| token),
-            Self::StandardFolding => (tokenize(text), |token| fold(&token)),
-            Self::English => (tokenize(text), |token| porter_stem(&token)),
-            Self::Cjk => (cjk_bigrams(text), |token| token),
+        self.positioned_spans(&text.to_lowercase())
+            .map(|token| token.map(|lowered| lowered.token))
+            .collect()
+    }
+
+    /// The one analysis behind [`Self::analyze_positioned`] and
+    /// [`Self::analyze_spanned`]: each kept token beside the byte span of
+    /// its raw term in the lowercased text.
+    fn positioned_spans(
+        self,
+        lower: &str,
+    ) -> impl Iterator<Item = relate_core::Result<LoweredToken>> {
+        let (shape, transform): (Shape, fn(String) -> String) = match self {
+            Self::Standard => (Shape::Words, |token| token),
+            Self::StandardFolding => (Shape::Words, |token| fold(&token)),
+            Self::English => (Shape::Words, |token| porter_stem(&token)),
+            Self::Cjk => (Shape::Bigrams, |token| token),
         };
         let stop_words = self.stop_words();
-        raw.into_iter()
+        raw_tokens(lower, shape)
+            .into_iter()
             .enumerate()
-            .filter(|(_, token)| !stop_words.contains(&token.as_str()))
-            .map(|(pos, token)| {
-                Ok(PositionedToken {
-                    term: transform(token),
-                    pos: position_of(pos)?,
+            .filter(move |(_, token)| !stop_words.contains(&token.term.as_str()))
+            .map(move |(pos, token)| {
+                position_of(pos).map(|pos| LoweredToken {
+                    token: PositionedToken {
+                        term: transform(token.term),
+                        pos,
+                    },
+                    start: token.start,
+                    end: token.end,
+                })
+            })
+    }
+
+    /// [`Self::analyze_positioned`]'s tokens, each beside the byte span of
+    /// the text it came from in the *original* `text` (what a highlight
+    /// marks): a span is widened to whole characters, so a character that
+    /// lowercases into several (`İ`) is covered whole.
+    pub(super) fn analyze_spanned(self, text: &str) -> relate_core::Result<Vec<SpannedToken>> {
+        let lower = text.to_lowercase();
+        let (mut starts, mut ends) = (OriginalChars::new(text), OriginalChars::new(text));
+        self.positioned_spans(&lower)
+            .map(|token| {
+                let LoweredToken { token, start, end } = token?;
+                Ok(SpannedToken {
+                    term: token.term,
+                    pos: token.pos,
+                    start: starts.containing(start)?.0,
+                    end: ends.containing(end - 1)?.1,
                 })
             })
             .collect()
     }
 
     fn push_value_tokens(self, value: &Value, out: &mut FieldTokens) -> relate_core::Result<()> {
-        match value {
-            Value::String(text) => {
-                let tokens = self.analyze_positioned(text)?;
-                if tokens.is_empty() {
-                    return Ok(());
-                }
-                let offset = if let Some(last) = out.tokens.last() {
-                    let start = offset_position(last.pos, 1 + POSITION_INCREMENT_GAP)?;
-                    out.element_starts.push(start);
-                    start
-                } else {
-                    0
-                };
-                for token in tokens {
-                    out.tokens.push(PositionedToken {
-                        term: token.term,
-                        pos: offset_position(offset, token.pos)?,
-                    });
-                }
+        for_each_text(value, &mut |text| {
+            let tokens = self.analyze_positioned(text)?;
+            if tokens.is_empty() {
+                return Ok(());
             }
-            Value::List(values) => {
-                for item in values.iter() {
-                    self.push_value_tokens(item, out)?;
-                }
+            let offset = if let Some(last) = out.tokens.last() {
+                let start = offset_position(last.pos, 1 + POSITION_INCREMENT_GAP)?;
+                out.element_starts.push(start);
+                start
+            } else {
+                0
+            };
+            for token in tokens {
+                out.tokens.push(PositionedToken {
+                    term: token.term,
+                    pos: offset_position(offset, token.pos)?,
+                });
             }
-            _ => {}
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// The positioned tokens a value contributes to a fulltext field: a string
-    /// through this analyzer, a list element-wise with a
-    /// [`POSITION_INCREMENT_GAP`] between non-empty elements, recursively
-    /// (Neo4j fulltext indexes string arrays), anything else nothing. The
-    /// recursion is unreachable for stored data — a nested list cannot be a
-    /// property value at all (live 2026.10.1 rejects it with 22N39, "cannot be
-    /// stored in properties") — but it keeps the walker total over the value
-    /// model instead of silently dropping an inner list.
+    /// The positioned tokens a value contributes to a fulltext field: its
+    /// texts ([`for_each_text`]) through this analyzer, with a
+    /// [`POSITION_INCREMENT_GAP`] between non-empty elements.
     pub(super) fn value_positioned_tokens(self, value: &Value) -> relate_core::Result<FieldTokens> {
         let mut out = FieldTokens::default();
         self.push_value_tokens(value, &mut out)?;
@@ -517,34 +497,8 @@ impl Analyzers {
     }
 }
 
-/// The admitted analyzer names, rendered as the rejection sentence's list
-/// in the one [`ANALYZERS`] table's order.
-pub(super) fn analyzer_names() -> String {
-    let names: Vec<&str> = ANALYZERS.iter().map(|(name, _, _)| *name).collect();
-    let (last, rest) = names.split_last().expect("the analyzer table is non-empty");
-    format!("{} or {last}", rest.join(", "))
-}
-
-/// One row of the `db.index.fulltext.listAvailableAnalyzers` catalogue.
-pub(crate) struct AnalyzerCatalogEntry {
-    pub(crate) name: &'static str,
-    pub(crate) description: &'static str,
-    /// The set this engine's analyzer applies — never a per-language Lucene
-    /// list the engine does not use.
-    pub(crate) stopwords: &'static [&'static str],
-}
-
-/// The `db.index.fulltext.listAvailableAnalyzers` catalogue: one row per
-/// admitted name in the table's order.
-pub(crate) fn analyzer_catalog() -> impl Iterator<Item = AnalyzerCatalogEntry> {
-    ANALYZERS
-        .iter()
-        .map(|(name, behavior, description)| AnalyzerCatalogEntry {
-            name,
-            description,
-            stopwords: behavior.stop_words(),
-        })
-}
+#[cfg(test)]
+mod span_tests;
 
 #[cfg(test)]
 mod tests {
@@ -714,7 +668,7 @@ mod tests {
             Analyzer::from_value(&Value::String("not-a-real-analyzer".into())).unwrap_err(),
             Error::argument_error(format!(
                 "Invalid input 'not-a-real-analyzer' for analyzer name. Expected to be {}.",
-                analyzer_names()
+                catalog::analyzer_names()
             ))
         );
         assert_eq!(

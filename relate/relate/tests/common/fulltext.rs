@@ -312,3 +312,47 @@ pub fn profile_search(
     let result = run_with_params(c, &text, source.bindings(query));
     (super::plan::fulltext_scan(&result), result.rows)
 }
+
+/// The seed of the generated fulltext corpus, so both differential suites
+/// read the same documents for the same parameters.
+const GENERATED_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Deterministic xorshift step so the generated corpus is reproducible.
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// A space-joined sentence of `1..=max_words` words drawn from `words`.
+fn sentence(state: &mut u64, words: &[&str], max_words: u64) -> String {
+    let len = 1 + xorshift(state) % max_words;
+    (0..len)
+        .map(|_| words[(xorshift(state) % words.len() as u64) as usize])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Build the generated corpus the fulltext differential suites query: 60
+/// `Doc` nodes carrying `id` and three sentence properties (`title`,
+/// `body`, `tags`, each of up to `max_words` words from `words`), and the
+/// three-field FULLTEXT index `index` over them, in property order.
+pub fn generated_docs(c: &mut relate::Connection, index: &str, words: &[&str], max_words: u64) {
+    let mut state = GENERATED_SEED;
+    for id in 0..60 {
+        let (title, body, tags) = (
+            sentence(&mut state, words, max_words),
+            sentence(&mut state, words, max_words),
+            sentence(&mut state, words, max_words),
+        );
+        run(
+            c,
+            &format!("CREATE (:Doc {{id:{id}, title:'{title}', body:'{body}', tags:'{tags}'}})"),
+        );
+    }
+    run(
+        c,
+        &format!("CREATE FULLTEXT INDEX {index} FOR (n:Doc) ON EACH [n.title, n.body, n.tags]"),
+    );
+}
