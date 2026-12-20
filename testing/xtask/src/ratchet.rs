@@ -36,7 +36,7 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// A NUL-delimited git listing (`-z`) as its entries.
-fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+pub(crate) fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
     Ok(git(root, args)?
         .split('\0')
         .filter(|p| !p.is_empty())
@@ -71,4 +71,22 @@ pub(crate) fn tracked_sources(root: &Path) -> Result<Vec<Source>, String> {
         out.push(Source { path: rel, text });
     }
     Ok(out)
+}
+
+/// The shrink-only comparison every counted ratchet shares: a key `now`
+/// has that `base` lacks goes to `on_added`, a count raised past the
+/// base's goes to `on_raised(key, old, new)`; lowered or equal passes.
+pub(crate) fn raised<K: Ord>(
+    base: &std::collections::BTreeMap<K, usize>,
+    now: &std::collections::BTreeMap<K, usize>,
+    on_added: impl Fn(&K) -> String,
+    on_raised: impl Fn(&K, usize, usize) -> String,
+) -> Vec<String> {
+    now.iter()
+        .filter_map(|(key, &n)| match base.get(key) {
+            None => Some(on_added(key)),
+            Some(&old) if n > old => Some(on_raised(key, old, n)),
+            Some(_) => None,
+        })
+        .collect()
 }

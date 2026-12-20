@@ -12,6 +12,7 @@ cargo xtask check-boundaries
 cargo xtask check-package
 cargo xtask shape
 cargo xtask check-unsafe
+cargo xtask lint-baseline
 ```
 
 ```text
@@ -24,6 +25,7 @@ Usage: cargo xtask <COMMAND> [OPTIONS]
 | `check-unsafe` | Check the unsafe-code policy (ADR-0959): `forbid(unsafe_code)` on unsafe-free crates, the workspace lint seam |
 | `check-package` | Package the `relate` facade and build the extracted crate against the workspace |
 | `shape` | Code-shape gate: file-length ratchet and double public path (ADR-0958) |
+| `lint-baseline` | Lint-waiver gate: the `#[expect]` count per crate and lint only shrinks (ADR-0963) |
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -211,4 +213,31 @@ read/parse error.
 ```sh
 cargo xtask shape
 cargo xtask shape --base origin/main
+```
+
+## `lint-baseline`
+
+```text
+Usage: cargo xtask lint-baseline [OPTIONS]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--base <REF>` | `origin/main` | Ref whose merge base the baseline ratchet compares against; a ref that does not resolve exits 2 |
+| `--update` | off | Rewrite `testing/xtask/lint-baseline.txt` from the tree; the ratchet still fails a new or raised entry |
+| `-h`, `--help` | off | Print help and exit 0 |
+
+Counts every `#[expect(..)]` in a tracked `.rs` file on the parsed syntax
+tree (ADR-0963), keyed by crate directory and lint, including `#![expect]`
+and `cfg_attr(.., expect(..))`, and compares the counts with the committed
+`testing/xtask/lint-baseline.txt` (`<crate-dir> <lint> <count>`). A waiver
+the file does not record fails; a recorded count the tree no longer reaches
+fails until the file is lowered; against the file at the merge base, a new
+entry or a raised count fails. `testing/relate-vortex-lab/` is outside the
+scan. Output is one `<crate> <lint>: <reason>` line per violation, then a
+summary line. Exit 0 clean, 1 violations, 2 usage or read/parse error.
+
+```sh
+cargo xtask lint-baseline
+cargo xtask lint-baseline --update
 ```

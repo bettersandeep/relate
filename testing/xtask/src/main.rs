@@ -3,6 +3,7 @@
 mod boundaries;
 mod committed_list;
 mod fixture_sync;
+mod lint_baseline;
 mod package_check;
 mod publish_closure;
 mod ratchet;
@@ -27,6 +28,7 @@ Usage: cargo xtask <COMMAND> [OPTIONS]
 Commands:
   check-boundaries  Check workspace dependency edges against ADR-0103 rules R1-R5, R7-R9
   check-package     Package the `relate` facade and build the extracted crate against the workspace
+  lint-baseline     Hold the `#[expect]` waiver count to the committed baseline (ADR-0963)
   shape             Check the code-shape rules: file-length ratchet, double public path (ADR-0958)
   check-unsafe      Check the unsafe-code policy: forbid(unsafe_code) on unsafe-free crates, workspace lint seam
 
@@ -117,6 +119,7 @@ fn main() -> ExitCode {
         Some("check-package") => subcommand(&args, CHECK_PACKAGE_HELP, check_package),
         Some("shape") => shape::run(&args),
         Some("check-unsafe") => subcommand(&args, CHECK_UNSAFE_HELP, check_unsafe),
+        Some("lint-baseline") => lint_baseline::run(&args),
         Some(other) => usage_error(&format!("unknown command '{other}'")),
         None => usage_error("missing command"),
     }

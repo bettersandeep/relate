@@ -76,18 +76,18 @@ impl Allowlist {
 /// did not. A new entry, or a recorded line count raised past the base's,
 /// is an exception added; the list only shrinks, so each is a violation.
 pub(super) fn ratchet(base: &Allowlist, now: &Allowlist) -> Vec<String> {
-    let mut out = Vec::new();
-    for (path, max) in &now.file_length {
-        match base.file_length.get(path) {
-            None => out.push(format!(
+    let mut out = crate::ratchet::raised(
+        &base.file_length,
+        &now.file_length,
+        |path| {
+            format!(
                 "{path}: file-length entry added; the allowlist only shrinks (split the file instead)"
-            )),
-            Some(old) if max > old => out.push(format!(
-                "{path}: recorded max raised {old} -> {max}; the allowlist only shrinks"
-            )),
-            Some(_) => {}
-        }
-    }
+            )
+        },
+        |path, old, max| {
+            format!("{path}: recorded max raised {old} -> {max}; the allowlist only shrinks")
+        },
+    );
     for site in now.double_path.difference(&base.double_path) {
         out.push(format!(
             "{site}: double-path entry added; the allowlist only shrinks (drop the re-export or the `pub mod`)"

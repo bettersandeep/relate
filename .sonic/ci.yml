@@ -176,6 +176,8 @@ stages:
       # the merge base, so the lint job checks out full history (ci.yml).
       - cargo xtask shape --base origin/main
       - cargo xtask check-unsafe
+      # Lint-waiver gate (ADR-0963): the #[expect] count only shrinks.
+      - cargo xtask lint-baseline --base origin/main
       - python3 scripts/keyword_symbolic_name_probe.py --summary
       - python3 scripts/check-os-matrix.py
 
