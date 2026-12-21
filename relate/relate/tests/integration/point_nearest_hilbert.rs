@@ -450,8 +450,16 @@ fn random_origins_and_edits_match_the_scan() {
         }
         let (x, y) = (rng.coord(), rng.coord());
         let k = [1, 2, 5, 10, 50][(rng.next() % 5) as usize];
-        let tail = if rng.next().is_multiple_of(2) { ", id" } else { "" };
-        let skip = if rng.next().is_multiple_of(4) { "SKIP 3 " } else { "" };
+        let tail = if rng.next().is_multiple_of(2) {
+            ", id"
+        } else {
+            ""
+        };
+        let skip = if rng.next().is_multiple_of(4) {
+            "SKIP 3 "
+        } else {
+            ""
+        };
         let filter = if rng.next().is_multiple_of(3) {
             "WHERE n.i < 1500 "
         } else {
