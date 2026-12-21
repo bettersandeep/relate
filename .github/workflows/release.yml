@@ -105,8 +105,11 @@ jobs:
     # commit (the tag target). scripts/release-bump.sh runs on GNU sed,
     # its designed CI platform.
     runs-on: ubuntu-latest
+    # The push to main is made with a deploy key, never the workflow token:
+    # the token cannot bypass the main ruleset (ADR-0998). No fallback.
+    environment: release-push
     permissions:
-      contents: write
+      contents: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
@@ -134,9 +137,14 @@ jobs:
             exit 1
           fi
           dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - name: Require the release push key
+        env:
+          KEY: ${{ secrets.RELEASE_PUSH_KEY }}
+        run: test -n "$KEY" || { echo "::error::RELEASE_PUSH_KEY is not set (environment release-push)"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # release-next-version.sh needs full tag history
+          ssh-key: ${{ secrets.RELEASE_PUSH_KEY }}
 
       - name: Compute next version
         id: version
@@ -284,14 +292,20 @@ jobs:
     name: Stamp Swift package
     needs: [release-owner, version, xcframework]
     runs-on: macos-latest
+    environment: release-push
     permissions:
-      contents: write
+      contents: read
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     steps:
+      - name: Require the release push key
+        env:
+          KEY: ${{ secrets.RELEASE_PUSH_KEY }}
+        run: test -n "$KEY" || { echo "::error::RELEASE_PUSH_KEY is not set (environment release-push)"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.version.outputs.sha }}
+          ssh-key: ${{ secrets.RELEASE_PUSH_KEY }}
 
       # The xcframework legs' libraries. Only those five artifacts exist
       # in the run at this point; the staging loop below copies exactly
@@ -1895,9 +1909,14 @@ jobs:
     name: Advance main past the release
     needs: [version, tag]
     runs-on: ubuntu-latest
+    environment: release-push
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Require the release push key
+        env:
+          KEY: ${{ secrets.RELEASE_PUSH_KEY }}
+        run: test -n "$KEY" || { echo "::error::RELEASE_PUSH_KEY is not set (environment release-push)"; exit 1; }
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         run: |
           sudo apt-get update
@@ -1921,6 +1940,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_PUSH_KEY }}
       # Keep @rev in sync with rust-toolchain.toml (channel = "1.99.1"):
       # scripts/release-bump.sh runs `cargo metadata` to refresh Cargo.lock
       # after the sweep rewrites the workspace version pins.

@@ -1,0 +1,87 @@
+name: Release push canary
+
+# The release pushes its version commits to main with a deploy key, because
+# the workflow token cannot bypass the main ruleset. This canary proves, on a
+# branch carrying the same ruleset shape, that the key still bypasses it and
+# that the workflow token still does not: both outcomes are asserted, so a
+# ruleset that stopped enforcing fails the canary instead of passing it.
+# Never on pull_request: a pull request must not exercise the key.
+#
+# Prerequisites (repository owner): environment `release-push` with secret
+# RELEASE_PUSH_KEY, a write deploy key, and the ruleset on
+# refs/heads/release-push-canary (required check that never reports; bypass
+# actor DeployKey). Until they exist the guard step fails with a message.
+on:
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-push-canary.yml"
+
+permissions: {}
+
+concurrency:
+  group: release-push-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Deploy key bypasses, workflow token does not
+    if: github.repository == 'relatedb/relate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-push
+    permissions:
+      contents: write
+    env:
+      CANARY_BRANCH: release-push-canary
+    steps:
+      - name: Require the release push key
+        env:
+          KEY: ${{ secrets.RELEASE_PUSH_KEY }}
+        run: test -n "$KEY" || { echo "::error::RELEASE_PUSH_KEY is not set (environment release-push)"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Push with the deploy key (must succeed)
+        env:
+          KEY: ${{ secrets.RELEASE_PUSH_KEY }}
+        run: |
+          set -euo pipefail
+          # The key is used for this step only, from a file in RUNNER_TEMP, with
+          # GitHub's published ed25519 host key pinned (not trust-on-first-use).
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          ssh-keyscan -t ed25519 github.com 2>/dev/null > "$RUNNER_TEMP/known_hosts"
+          ssh-keygen -lf "$RUNNER_TEMP/known_hosts" | grep -q 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU' \
+            || { echo "::error::github.com host key does not match the published fingerprint"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          remote="git@github.com:${GITHUB_REPOSITORY}.git"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          git config user.name "release-bot"
+          git config user.email "actions@github.com"
+          # Build on the canary branch's tip so the push is a fast-forward;
+          # a first run starts it from this checkout.
+          if git fetch --depth 1 "$remote" "$CANARY_BRANCH" 2>/dev/null; then
+            git checkout -B "$CANARY_BRANCH" FETCH_HEAD
+          fi
+          git commit --allow-empty -m "chore(canary): deploy key push $GITHUB_RUN_ID"
+          git push "$remote" "HEAD:refs/heads/$CANARY_BRANCH"
+      - name: Push with the workflow token (must be rejected by the ruleset)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          git commit --allow-empty -m "chore(canary): token push $GITHUB_RUN_ID"
+          if out="$(git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$CANARY_BRANCH" 2>&1)"; then
+            echo "::error::the workflow token pushed to $CANARY_BRANCH: the canary ruleset does not enforce"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          # A rejection by repository rules, not a network or permission error.
+          printf '%s\n' "$out" | grep -q 'GH013' || { echo "::error::the token push failed, but not on a repository rule (no GH013)"; exit 1; }
+          echo "token push rejected by the ruleset, as required"
