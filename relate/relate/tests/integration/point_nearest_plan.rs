@@ -316,7 +316,7 @@ fn an_edit_in_view_is_the_nearest_and_a_rollback_forgets_it() {
     let (after, serves) = checked(&mut c, prop, &statement, &BTreeMap::new());
     assert_eq!(serves, 1);
     assert_eq!(after.rows[0][0], Value::Int(777));
-    common::rows::run(&mut c, &format!("MATCH (p:Place {{i: 777}}) DELETE p"));
+    common::rows::run(&mut c, "MATCH (p:Place {i: 777}) DELETE p");
     let (gone, _) = checked(&mut c, prop, &statement, &BTreeMap::new());
     assert!(gone.rows.iter().all(|r| r[0] != Value::Int(777)));
 }
