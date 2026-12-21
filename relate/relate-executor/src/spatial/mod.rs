@@ -525,6 +525,14 @@ fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     max * scaled_sum.sqrt()
 }
 
+/// The Cartesian-2D distance core on bare coordinates: what
+/// `distance_between` computes for two finite 2D Cartesian points. The
+/// nearest walk bounds a tree branch by this over the branch box's closest
+/// point.
+pub(crate) fn cartesian_2d_norm(a: &[f64; 2], b: &[f64; 2]) -> f64 {
+    pythagoras(a, b)
+}
+
 /// Neo4j's haversine earth radius in meters (LABS-256). The distance
 /// seek's envelope geometry consumes the same constant — one fact, never
 /// re-derived.

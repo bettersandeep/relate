@@ -126,9 +126,6 @@ impl PairBacking {
 /// One declared index's postings for a `(label, property)` pair. The
 /// graph wiring below is written once against this trait.
 pub(super) trait DrainState: Default {
-    fn for_build(_ts: u64) -> Self {
-        Self::default()
-    }
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId>;
     /// Post one version's value for `id`. A value of another type posts
     /// nothing.
@@ -363,7 +360,7 @@ impl Graph {
         property: &str,
     ) {
         let (lid, kid) = self.intern_pair(label, property);
-        let mut st = St::for_build(self.read_ts());
+        let mut st = St::default();
         for id in self.pair_candidate_ids(lid) {
             self.post_pair_node(&mut st, id, lid, kid);
         }

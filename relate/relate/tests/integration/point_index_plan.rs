@@ -212,17 +212,24 @@ const NEAREST: &str = "MATCH (p:Place) RETURN p.i AS id, \
 const PLACES: &str = "CREATE POINT INDEX places FOR (p:Place) ON (p.p)";
 
 fn check_nearest(conn: &mut relate::Connection, query: &str, reads: u64) -> relate::QueryResult {
+    check_nearest_within(conn, query, reads..=reads)
+}
+
+/// Rows equal the `:Plain` scan twin's, and the plan read a node count in
+/// `reads` (a served walk reads its page plus any stale leaf it skipped).
+fn check_nearest_within(
+    conn: &mut relate::Connection,
+    query: &str,
+    reads: std::ops::RangeInclusive<u64>,
+) -> relate::QueryResult {
     let scan = query.replace(":Place", ":Plain");
     let expected = run(conn, &scan).rows;
     assert_eq!(run(conn, query).rows, expected, "{query}");
     let profiled = run(conn, &format!("PROFILE {query}"));
     assert_eq!(profiled.rows, expected, "{query}");
     let tree = plan(&profiled);
-    assert_eq!(
-        common::plan::tree_metric(tree, |m| m.reads.node_reads),
-        reads,
-        "{tree:?}"
-    );
+    let seen = common::plan::tree_metric(tree, |m| m.reads.node_reads);
+    assert!(reads.contains(&seen), "{seen} not in {reads:?}: {tree:?}");
     profiled
 }
 
@@ -296,7 +303,11 @@ fn nearest_point_window_rebinds_the_origin_and_limit() {
 }
 
 #[test]
-fn nearest_point_window_declines_partial_or_incompatible_indexes() {
+fn nearest_point_window_pages_real_distances_over_null_ones() {
+    // A missing, foreign-type or foreign-CRS value has a null distance that
+    // sorts last, so a full page of real distances is exact; asking for more
+    // rows than real distances exist makes the null rows part of the
+    // answer, and the scan answers.
     for props in [
         "",
         ", p:'bad'",
@@ -310,19 +321,20 @@ fn nearest_point_window_declines_partial_or_incompatible_indexes() {
         );
         run(&mut conn, &format!("CREATE (:Place:Plain {{i:0{props}}})"));
         run(&mut conn, PLACES);
-        check_nearest(&mut conn, NEAREST, 21);
+        check_nearest_within(&mut conn, NEAREST, 3..=8);
         check_nearest(&mut conn, &NEAREST.replace("LIMIT 3", "LIMIT 22"), 21);
     }
 }
 
 #[test]
-fn nearest_point_window_respects_edits_and_transaction_visibility() {
+fn nearest_point_window_serves_through_edits_and_sees_transactions() {
     let mut conn = connection();
     run(
         &mut conn,
         "UNWIND range(1,20) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
     );
     run(&mut conn, PLACES);
+    check_nearest(&mut conn, NEAREST, 3);
     conn.begin().unwrap();
     run(
         &mut conn,
@@ -334,18 +346,146 @@ fn nearest_point_window_respects_edits_and_transaction_visibility() {
     );
     conn.rollback().unwrap();
     check_nearest(&mut conn, NEAREST, 3);
+    // Writes elsewhere, then every edit kind: the walk keeps serving and
+    // keeps matching the scan twin.
+    run(&mut conn, "CREATE (:Other {n:1})");
+    check_nearest(&mut conn, NEAREST, 3);
     run(
         &mut conn,
         "MATCH (p:Place {i:20}) SET p.p = point({x:0,y:0})",
     );
-    check_nearest(&mut conn, NEAREST, 20);
+    check_nearest_within(&mut conn, NEAREST, 3..=3);
     run(&mut conn, "MATCH (p:Place {i:1}) REMOVE p.p");
-    check_nearest(&mut conn, NEAREST, 20);
+    check_nearest_within(&mut conn, NEAREST, 3..=8);
     run(&mut conn, "MATCH (p:Place {i:2}) DELETE p");
-    assert_eq!(
-        run(&mut conn, NEAREST).rows,
-        run(&mut conn, &NEAREST.replace(":Place", ":Plain")).rows
+    check_nearest_within(&mut conn, NEAREST, 3..=9);
+    run(
+        &mut conn,
+        "CREATE (:Place:Plain {i:99, p:point({x:0.5,y:0.0})})",
     );
+    check_nearest_within(&mut conn, NEAREST, 3..=9);
+    run(&mut conn, "MATCH (p:Place {i:3}) REMOVE p:Place:Plain");
+    check_nearest_within(&mut conn, NEAREST, 3..=12);
+}
+
+#[test]
+fn nearest_point_window_serves_past_many_dead_leaves() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,400) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
+    );
+    run(&mut conn, PLACES);
+    check_nearest(&mut conn, NEAREST, 3);
+    // The 120 nearest die without a dirty mark; the walk finds them once,
+    // remembers them, and the next run reads the page alone.
+    run(
+        &mut conn,
+        "MATCH (p:Place) WHERE p.i <= 120 DETACH DELETE p",
+    );
+    check_nearest_within(&mut conn, NEAREST, 3..=400);
+    check_nearest(&mut conn, NEAREST, 3);
+    run(
+        &mut conn,
+        "CREATE (:Place:Plain {i:500, p:point({x:0.0,y:0.5})})",
+    );
+    check_nearest_within(&mut conn, NEAREST, 3..=3);
+}
+
+#[test]
+fn nearest_point_window_matches_the_scan_for_every_foreign_value_type() {
+    for value in [
+        "'bad'",
+        "7",
+        "7.5",
+        "true",
+        "[1,2]",
+        "datetime()",
+        "duration('P1D')",
+        "date()",
+    ] {
+        let mut conn = connection();
+        run(
+            &mut conn,
+            "UNWIND range(1,20) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
+        );
+        run(
+            &mut conn,
+            &format!("CREATE (:Place:Plain {{i:0, p:{value}}})"),
+        );
+        run(&mut conn, PLACES);
+        let scan = conn.query(&NEAREST.replace(":Place", ":Plain"));
+        let nearest = conn.query(NEAREST);
+        assert_eq!(scan.is_ok(), nearest.is_ok(), "{value}");
+        if let (Ok(scan), Ok(nearest)) = (scan, nearest) {
+            assert_eq!(scan.rows, nearest.rows, "{value}");
+        }
+    }
+}
+
+#[test]
+fn nearest_point_window_serves_skip_and_a_single_distance_key() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,200) AS i CREATE (:Place:Plain {i:i,p:point({x:i%10,y:i%7})})",
+    );
+    run(&mut conn, PLACES);
+    for query in [
+        NEAREST.replace("LIMIT 3", "SKIP 2 LIMIT 3"),
+        NEAREST.replace("d, id", "d"),
+        NEAREST.replace("LIMIT 3", "SKIP 0 LIMIT 3"),
+    ] {
+        check_nearest_within(&mut conn, &query, 3..=40);
+    }
+}
+
+#[test]
+fn nearest_point_window_matches_the_scan_over_random_edit_sequences() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,300) AS i CREATE (:Place:Plain {i:i,p:point({x:i%17,y:i%13})})",
+    );
+    run(&mut conn, PLACES);
+    let mut next = 0x9e3779b97f4a7c15u64;
+    let mut roll = |n: u64| {
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        next % n
+    };
+    let mut fresh = 1000;
+    for step in 0..120 {
+        let i = 1 + roll(300);
+        let (x, y) = (roll(17), roll(13));
+        let edit = match roll(6) {
+            0 | 1 => format!("MATCH (p:Place {{i:{i}}}) SET p.p = point({{x:{x},y:{y}}})"),
+            2 => {
+                fresh += 1;
+                format!("CREATE (:Place:Plain {{i:{fresh}, p:point({{x:{x},y:{y}}})}})")
+            }
+            3 => format!("MATCH (p:Place {{i:{i}}}) DETACH DELETE p"),
+            4 => format!("MATCH (p:Place {{i:{i}}}) REMOVE p.p"),
+            _ => "CREATE (:Other)".to_string(),
+        };
+        run(&mut conn, &edit);
+        let k = 1 + roll(12);
+        let skip = roll(3);
+        let query = format!(
+            "MATCH (p:Place) RETURN p.i AS id, point.distance(p.p,point({{x:{},y:{}}})) AS d \
+             ORDER BY d, id SKIP {skip} LIMIT {k}",
+            roll(17),
+            roll(13)
+        );
+        let scan = query.replace(":Place", ":Plain");
+        let expected = run(&mut conn, &scan).rows;
+        assert_eq!(
+            run(&mut conn, &query).rows,
+            expected,
+            "step {step}: {edit} / {query}"
+        );
+    }
 }
 
 #[test]
@@ -358,7 +498,6 @@ fn nearest_point_window_keeps_filters_other_orders_and_short_labels_on_the_scan(
     run(&mut conn, PLACES);
     for query in [
         NEAREST.replace("LIMIT 3", "LIMIT 21"),
-        NEAREST.replace("LIMIT 3", "SKIP 2 LIMIT 3"),
         NEAREST.replace("d, id", "d DESC, id"),
         NEAREST.replace(" RETURN", " WHERE p.i > 10 RETURN"),
         NEAREST.replace(":Place)", ":Place WHERE p.i > 10)"),

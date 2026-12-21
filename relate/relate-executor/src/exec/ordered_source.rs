@@ -157,12 +157,7 @@ fn nearest_target(
         return None;
     }
     let lid = graph.base().smallest_interned_pattern_bucket(&np.labels)?;
-    let count = graph.exact_clean_label_count(lid)?;
-    let kid = key.with_str(|name| {
-        graph
-            .base()
-            .nearest_point_pair(lid, name, graph.snapshot_ts(), count)
-    })?;
+    let kid = key.with_str(|name| graph.base().nearest_point_pair(lid, name))?;
     Some((lid, kid))
 }
 
@@ -183,7 +178,7 @@ pub(super) fn nearest_arm(
     };
     let ids = graph
         .base()
-        .nearest_point_ids(lid, kid, graph.snapshot_ts(), &origin, *k)?;
+        .nearest_point_ids(lid, kid, graph.snapshot_ts(), &origin, *k, epoch)?;
     graph.exact_degree_still_valid(epoch).then_some(ids)
 }
 

@@ -1,32 +1,55 @@
 //! Exact nearest-neighbour walk over the POINT index's R*-tree: a
 //! best-first queue with a lower bound per branch and the engine's own
-//! distance per leaf (REL8-3564). Serves only a complete, finite,
-//! Cartesian-2D index at its build snapshot; everything else declines to the
-//! ordinary scan.
+//! distance per leaf (REL8-3564). It serves only finite Cartesian-2D
+//! origins and declines to the ordinary scan otherwise.
+//!
+//! Staleness model: the tree is maintained by the pair's dirty drain, which
+//! runs before every walk, so it holds each live node's live position.
+//! The only entries it can hold wrongly are those of nodes that died without
+//! dirty-marking the pair (a delete, a label or property removal); the walk
+//! revalidates every leaf it returns against the snapshot and walks again
+//! without any leaf that fails. No edit disables the walk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{NodeId, PointValue, Value};
 use relate_names::{LabelId, PropKeyId};
 use rstar::RTreeNode;
 
 use super::{PointIndex, PointLeaf};
-use crate::spatial::finite_cartesian_2d;
+use crate::spatial::{cartesian_2d_norm, distance_between, finite_cartesian_2d};
+
+/// Leaves whose revalidation may fail (stale entries) before the walk
+/// gives up and declines.
+const REVALIDATION_ROUNDS: usize = 8;
+/// Largest `k` (skip + limit) the walk serves.
+const MAX_K: usize = 8192;
+/// Tree entries one walk may enqueue: a floor for tiny `k`, then a
+/// multiple of `k` (a branch of `k` leaves enqueues its siblings too).
+const MIN_VISITS: usize = 1024;
+const VISITS_PER_K: usize = 16;
+/// Parent bounds shrink by this factor: the engine's scaled norm is not
+/// exactly monotone in the last bit, a lower bound must never exceed it.
+const BOUND_SLACK: f64 = 1.0 - 1e-12;
 
 impl crate::graph::Graph {
-    pub(crate) fn nearest_point_pair(
-        &self,
-        lid: LabelId,
-        key: &str,
-        ts: u64,
-        count: usize,
-    ) -> Option<PropKeyId> {
+    /// The key id when the pair can order by distance: a POINT index over
+    /// `(lid, key)`, drained and built. A value of another type, or none,
+    /// gives a null distance (sorted last, and a full page of real distances
+    /// never reaches it), so no totality proof over the label is needed.
+    pub(crate) fn nearest_point_pair(&self, lid: LabelId, key: &str) -> Option<PropKeyId> {
         let kid = self.prop_key_id(key)?;
-        let st = self.indexes.point_pairs.get(&(lid, kid))?;
-        (st.nearest_snapshot == Some(ts) && st.dirty.is_empty() && st.tree.size() == count)
-            .then_some(kid)
+        if !self.drain_pair(&self.indexes.point_pairs, lid, kid) {
+            return None;
+        }
+        self.indexes.point_pairs.get(&(lid, kid))?.tree.as_built()?;
+        Some(kid)
     }
 
+    /// The ids of the `k` nearest live points to `origin`, plus every point
+    /// tied with the `k`-th, ascending by id. `None` declines. `epoch` is the
+    /// write epoch the caller read before the drain: dead leaves are only
+    /// remembered while no write has run since.
     pub(crate) fn nearest_point_ids(
         &self,
         lid: LabelId,
@@ -34,43 +57,83 @@ impl crate::graph::Graph {
         ts: u64,
         origin: &PointValue,
         k: usize,
+        epoch: u64,
     ) -> Option<Vec<NodeId>> {
         if !finite_cartesian_2d(origin) {
             return None;
         }
-        let st = self.indexes.point_pairs.get(&(lid, kid))?;
-        if st.nearest_snapshot != Some(ts) || !st.dirty.is_empty() {
-            return None;
+        let mut found_stale: HashSet<NodeId> = HashSet::new();
+        let mut ask = k;
+        for _ in 0..REVALIDATION_ROUNDS {
+            let leaves = {
+                let st = self.indexes.point_pairs.get(&(lid, kid))?;
+                st.nearest(origin, ask, &found_stale)?
+            };
+            let before = found_stale.len();
+            let mut ids = Vec::with_capacity(leaves.len());
+            for leaf in leaves {
+                crate::ctx::count_node_reads(1);
+                let holds = self.raw_node_matches(
+                    leaf.id,
+                    &[lid],
+                    kid,
+                    ts,
+                    &|v| matches!(v, Value::Point(p) if finite_cartesian_2d(p) && [p.x, p.y] == leaf.pos),
+                );
+                if holds {
+                    ids.push(leaf.id);
+                } else {
+                    found_stale.insert(leaf.id);
+                }
+            }
+            if found_stale.len() == before {
+                self.remember_stale(lid, kid, found_stale, epoch);
+                ids.sort_unstable();
+                return Some(ids);
+            }
+            // Dead leaves hid some of the page: fetch past them, doubling.
+            ask = k + 2 * found_stale.len();
         }
-        let leaves = st.nearest(origin, k)?;
-        let mut ids = Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            crate::ctx::count_node_reads(1);
-            if !self.raw_node_matches(
-            leaf.id,
-            &[lid],
-            kid,
-            ts,
-            &|v| matches!(v, Value::Point(p) if finite_cartesian_2d(p) && [p.x, p.y] == leaf.pos),
-        ) {
-            return None;
+        None
+    }
+
+    /// Record dead leaves, only when no write has run since `epoch` and
+    /// the node has no pending dirty mark (either could revive it).
+    fn remember_stale(&self, lid: LabelId, kid: PropKeyId, found: HashSet<NodeId>, epoch: u64) {
+        if found.is_empty() {
+            return;
         }
-            ids.push(leaf.id);
+        let Some(mut st) = self.indexes.point_pairs.get_mut(&(lid, kid)) else {
+            return;
+        };
+        if self.write_epoch_snapshot() != epoch {
+            return;
         }
-        ids.sort_unstable();
-        Some(ids)
+        for id in found {
+            if !st.dirty.contains(&id) {
+                st.nearest_stale.insert(id);
+            }
+        }
     }
 }
 
 impl PointIndex {
-    /// Parents use the largest axis gap, a lower bound even for Cypher's
-    /// scaled norm. Squared distances could overflow, underflow or split ties.
-    fn nearest(&self, origin: &PointValue, k: usize) -> Option<Vec<PointLeaf>> {
-        const MAX_VISITS: usize = 1024;
+    /// Best-first walk. A branch's bound is the engine's norm over the gap
+    /// to its box, a leaf's is the engine's distance, so a popped entry is
+    /// never beaten by anything still queued. Entries in `skip` are ignored.
+    /// Returns the `k` nearest leaves and every leaf tied with the last,
+    /// or `None` when fewer than `k` exist or the walk outgrew its budget.
+    fn nearest(
+        &self,
+        origin: &PointValue,
+        k: usize,
+        skip: &HashSet<NodeId>,
+    ) -> Option<Vec<PointLeaf>> {
         let tree = self.tree.as_built()?;
-        if k == 0 || k > MAX_VISITS || k > tree.size() {
+        if k == 0 || k > MAX_K || k > tree.size() {
             return None;
         }
+        let max_visits = MIN_VISITS.max(VISITS_PER_K * k);
         let pos = [origin.x, origin.y];
         let mut queue = BTreeMap::new();
         let mut hits = Vec::with_capacity(k);
@@ -80,17 +143,22 @@ impl PointIndex {
         loop {
             for child in parent.children() {
                 visited += 1;
-                if visited > MAX_VISITS {
+                if visited > max_visits {
                     return None;
                 }
                 let bound = match child {
                     RTreeNode::Parent(p) => {
-                        let [x, y] = p.envelope().min_point(&pos);
-                        (x - pos[0]).abs().max((y - pos[1]).abs())
+                        let gap = p.envelope().min_point(&pos);
+                        let axis = (gap[0] - pos[0]).abs().max((gap[1] - pos[1]).abs());
+                        // Both are lower bounds; the norm is the tighter.
+                        axis.max(cartesian_2d_norm(&gap, &pos) * BOUND_SLACK)
                     }
                     RTreeNode::Leaf(leaf) => {
+                        if skip.contains(&leaf.id) || self.nearest_stale.contains(&leaf.id) {
+                            continue;
+                        }
                         let point = PointValue::cartesian_2d(leaf.pos[0], leaf.pos[1]);
-                        crate::spatial::distance_between(&point, origin).ok()??
+                        distance_between(&point, origin).ok()??
                     }
                 };
                 // Nonnegative distances sort in bit order. The sequence
