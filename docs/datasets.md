@@ -1605,3 +1605,111 @@ import lane shape, timeout policy),
 `workloads/agg-stress/README.md` (LABS-685/733 rationale, stream and
 group measurements, bound-tuning record, dialect check, timeout and
 memory policy).
+
+## Nearest-strategy harness: `point-nearest-loadtest` (REL8-3564)
+
+`testing/relate-datasets/src/bin/point-nearest-loadtest.rs` compares
+strategies for the exact-nearest query
+`MATCH (p:Place) RETURN p.i AS id, point.distance(p.p, ORIGIN) AS d
+ORDER BY d, id LIMIT k` on a POINT-indexed label. It loads seeded points
+into `:memory:` (`(:Place {i, p})`, a `POINT INDEX` created over the loaded
+data and timed, plus 100 `:Hub` nodes that every 100th place links to with
+`:NEAR` for the 1-hop shape), runs the query matrix, and checks every answer
+against a full-scan reference. Ids are exact and ties come out as a full
+scan orders them; a strategy may decline to the normal path but must stay
+correct. It is a measurement tool, not a gate: the report goes to the
+`--out` path (default under `target/`), the binary refuses any path under a
+`baselines` directory, and nothing here is frozen (ADR-0071).
+
+Datasets (one per SRID x distribution x size, named
+`<srid>-<distribution>-<size>`):
+
+| Axis | Values |
+| --- | --- |
+| Size | `10k`, `1m`, `10m` (any integer, `k`/`m` suffixes) |
+| Distribution | `uniform`; `metro` (90% in a small box, 10% uniform: the `spatial_profile.rs` model); `ties` (positions snapped to a grid, about 8 points per cell, so almost every point shares its coordinates) |
+| SRID | 7203 Cartesian 2D (first slice, the default), 9157 Cartesian 3D, 4326 WGS-84, 4979 WGS-84 3D. Cartesian domain is a 1,000,000 x 1,000,000 square (heights 0-1000); WGS-84 domain is lon -2.5..1.8, lat 50.5..53.0 |
+
+Points come from `relate_test_support::rng::Rng`: the same `--seed` gives
+the same points on every host.
+
+Query matrix per dataset (names are the report keys and the `--only`
+filter):
+
+| Name | Shape | Expectation |
+| --- | --- | --- |
+| `core/k{k}/{literal,param}/{dense,sparse,outside}` | the base query; origin as a literal or `$o`, in the dense cluster, in a sparse area, or outside the data extent | serve |
+| `filter/{selective,unselective}/{clause,inline}` | extra `p.i % 1000 = 0` / `p.i >= 0`, as a clause `WHERE` or the node pattern's inline `WHERE` | either |
+| `filter/bounded-radius` | a `point.distance(...) < 50000.0` window with the same order | either |
+| `perturb/mirrored-args`, `perturb/param-mirrored` | `point.distance(ORIGIN, p.p)` | serve |
+| `perturb/no-id-tiebreak` | `ORDER BY d` | serve |
+| `perturb/skip-limit` | `SKIP 5 LIMIT k` | serve |
+| `decline/order-desc` | `ORDER BY d DESC, id` | decline |
+| `decline/expression-key` | `ORDER BY point.distance(...) + 0, id` | decline |
+| `decline/one-hop` | `(p:Place)-[:NEAR]->(:Hub)` with the window on `p` | either |
+
+The filter, perturbation and decline rows run at k = 10 with the dense
+literal origin. The oracle reference is the same statement with the order
+key `point.distance(...) * 1.0`, a key no recognition matches; rows must be
+identical in order and value (ids and distances, ties included). A mismatch
+is recorded in the report and fails the run (exit 1) after the report is
+written, as does a `decline` row a strategy served.
+
+```bash
+# the full-scan baseline, 10k and 1M, all distributions, Cartesian 2D
+cargo run --release -p relate-datasets --bin point-nearest-loadtest -- \
+  --sizes 10k,1m --out target/point-nearest-scan.json
+# 10M, one dataset per process (peak RSS is a process high-water mark)
+cargo run --release -p relate-datasets --bin point-nearest-loadtest -- \
+  --sizes 10m --distributions metro --min-time-ms 0 --min-iters 1 \
+  --out target/point-nearest-10m-metro.json
+# all four SRIDs, one query group
+cargo run --release -p relate-datasets --bin point-nearest-loadtest -- \
+  --sizes 10k --srids 7203,9157,4326,4979 --only core/k10/
+```
+
+Flags (every flag has an environment variable of the same meaning where
+shown; a flag overrides its variable):
+
+| Flag | Env | Default | Meaning |
+| --- | --- | --- | --- |
+| `--sizes LIST` | `POINT_NEAREST_SIZES` | `10k` | Dataset sizes, comma-separated |
+| `--distributions LIST` | `POINT_NEAREST_DISTRIBUTIONS` | `uniform,metro,ties` | Point distributions |
+| `--srids LIST` | `POINT_NEAREST_SRIDS` | `7203` | Point SRIDs: 7203, 9157, 4326, 4979 |
+| `--strategy NAME` | `POINT_NEAREST_STRATEGY` | `scan` | Strategy under test; `scan` = today's label scan with the top-k window |
+| `--k LIST` | `POINT_NEAREST_KS` | `1,10,1000` | LIMIT values of the `core/` rows |
+| `--seed N` | `POINT_NEAREST_SEED` | `13668` (`0x3564`) | Generator seed |
+| `--only TEXT` | | all | Keep queries whose name contains TEXT |
+| `--no-point-index` | | index on | Skip `CREATE POINT INDEX` |
+| `--min-time-ms N` | `POINT_NEAREST_MIN_TIME_MS` | `1000` | Keep timing a query until N ms have passed and `--min-iters` runs are done |
+| `--min-iters N` | | `3` | Fewest timed runs per query |
+| `--max-iters N` | | `200` | Most timed runs per query |
+| `--warmup N` | | `1` | Untimed runs before timing |
+| `--out PATH` | `POINT_NEAREST_OUT` | `target/point-nearest-loadtest.json` | Report JSON; refused under a `baselines` directory |
+
+`RELATE_HOST_CLASS` (no flag) names the host class recorded in the report
+(a CI runner label; `unspecified` when unset).
+
+Report JSON (`schema: "point-nearest-loadtest/1"`): `strategy`, `seed`,
+`repro_command`, `host` (class, hardware, cpus, os, arch), `started` and
+`finished` load stamps (`uptime` line and 1/5/15-minute load), then per
+dataset: `load_ms`, `index_build_ms`, `index_logical_bytes` and
+`index_bytes_per_point` (engine logical bytes, `Database::memory_usage`
+delta across the index build), `logical_bytes_total`, RSS after load and
+after the index, peak RSS (process high-water, cumulative across the
+datasets of one process), a per-dataset load stamp, and per query: `min`,
+`p50`, `p95`, `max` in ms over `iterations`, `rows`, `plan` (operators
+pre-order, chosen kernel rung, node reads, db hits from PROFILE), `served`
+and `oracle` (`ok`, `reference_ms`, `mismatch`). The top level carries
+`oracle_failures` and `declined_violations`. Numbers from a shared machine
+are shape checks; compare runs only on a quiet host with matching load
+stamps.
+
+A new strategy adds a `Strategy` variant (`point_nearest/strategy.rs`):
+`served` reads the PROFILE facts, and the generators, matrix and oracle do
+not change.
+
+Tests: unit tests for the generators and matrix sit next to the code
+(`cargo test -p relate-datasets --lib point_nearest`); the 10k, k = 10 smoke
+that runs the whole matrix with the oracle is
+`cargo test -p relate-datasets --test point_nearest_smoke`.
