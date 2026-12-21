@@ -478,8 +478,18 @@ mod tests {
                 z: None,
             })
             .collect();
-        let cart_origin = PointValue { srid: 7203, x: 5e5, y: 5e5, z: None };
-        let geo_origin = PointValue { srid: 4326, x: -0.1, y: 51.5, z: None };
+        let cart_origin = PointValue {
+            srid: 7203,
+            x: 5e5,
+            y: 5e5,
+            z: None,
+        };
+        let geo_origin = PointValue {
+            srid: 4326,
+            x: -0.1,
+            y: 51.5,
+            z: None,
+        };
         let ns = |label: &str, f: &mut dyn FnMut() -> u64| {
             let mut best = f64::MAX;
             for _ in 0..5 {
@@ -491,7 +501,12 @@ mod tests {
         };
         ns("cartesian distance_between", &mut || {
             cart.iter()
-                .map(|p| distance_between(p, &cart_origin).unwrap().unwrap().to_bits())
+                .map(|p| {
+                    distance_between(p, &cart_origin)
+                        .unwrap()
+                        .unwrap()
+                        .to_bits()
+                })
                 .fold(0, |a, b| a ^ b)
         });
         ns("geographic distance_between", &mut || {
@@ -509,7 +524,8 @@ mod tests {
                 fold.cutoff().unwrap_or(0)
             });
         }
-        let values: Vec<Option<Value>> = cart.iter().map(|p| Some(Value::point(p.clone()))).collect();
+        let values: Vec<Option<Value>> =
+            cart.iter().map(|p| Some(Value::point(p.clone()))).collect();
         ns("distance_of over Option<Value>", &mut || {
             values
                 .iter()
