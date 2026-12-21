@@ -168,7 +168,10 @@ impl StartSource {
             StartSource::NodeIdWalk(walk) => walk.next_chunk(graph),
             StartSource::Nearest(walk) => {
                 graph.cancel_tick()?;
-                Ok(graph.base().next_nearest_chunk(walk)?.map(|chunk| chunk.ids))
+                Ok(graph
+                    .base()
+                    .next_nearest_chunk(walk)?
+                    .map(|chunk| chunk.ids))
             }
         }
     }

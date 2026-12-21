@@ -123,7 +123,13 @@ const SERVED: Reads = Reads::AtMost(400);
 #[test]
 fn the_served_shape_equals_the_scan_at_every_origin_and_k() {
     let mut c = seeded();
-    for (x, y) in [(50.0, 50.0), (3.5, 97.25), (-500.0, 7.0), (1e6, 1e6), (0.0, 0.0)] {
+    for (x, y) in [
+        (50.0, 50.0),
+        (3.5, 97.25),
+        (-500.0, 7.0),
+        (1e6, 1e6),
+        (0.0, 0.0),
+    ] {
         for k in [1, 10, 100] {
             check(
                 &mut c,
@@ -228,8 +234,14 @@ fn shapes_that_must_decline_stay_on_the_scan_and_stay_correct() {
 #[test]
 fn a_hop_pattern_keeps_the_scan() {
     let mut c = seeded();
-    run(&mut c, "MATCH (n:Near) WITH n LIMIT 50 CREATE (n)-[:E]->(:Hub)");
-    run(&mut c, "MATCH (n:Plain) WITH n LIMIT 50 CREATE (n)-[:E]->(:Hub)");
+    run(
+        &mut c,
+        "MATCH (n:Near) WITH n LIMIT 50 CREATE (n)-[:E]->(:Hub)",
+    );
+    run(
+        &mut c,
+        "MATCH (n:Plain) WITH n LIMIT 50 CREATE (n)-[:E]->(:Hub)",
+    );
     let t = "MATCH (n:LABEL)-[:E]->(:Hub) RETURN n.i AS id, \
              point.distance(n.p, point({x: 10.0, y: 10.0})) AS d ORDER BY d, id LIMIT 5";
     let (indexed, plain) = pair(t);
@@ -241,7 +253,10 @@ fn a_node_without_a_point_keeps_the_scan_and_sorts_last() {
     let mut c = seeded();
     for label in ["Near", "Plain"] {
         run(&mut c, &format!("CREATE (:{label} {{i: -1}})"));
-        run(&mut c, &format!("CREATE (:{label} {{i: -2, p: 'not a point'}})"));
+        run(
+            &mut c,
+            &format!("CREATE (:{label} {{i: -2, p: 'not a point'}})"),
+        );
     }
     // Fewer rows than the window need the null-distance nodes too.
     for k in [3, 5000] {
@@ -273,26 +288,44 @@ fn edits_keep_the_walk_served_and_exact() {
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // insert near the origin, in range
     eprintln!("step 2");
-    edit_both(&mut c, "CREATE (:LABEL {i: 900001, p: point({x: 20.0, y: 20.0})})");
+    edit_both(
+        &mut c,
+        "CREATE (:LABEL {i: 900001, p: point({x: 20.0, y: 20.0})})",
+    );
     eprintln!("step 3");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // insert far outside the extent (clamped to an edge cell)
     eprintln!("step 4");
-    edit_both(&mut c, "CREATE (:LABEL {i: 900002, p: point({x: -1.0e7, y: 1.0e7})})");
+    edit_both(
+        &mut c,
+        "CREATE (:LABEL {i: 900002, p: point({x: -1.0e7, y: 1.0e7})})",
+    );
     eprintln!("step 5");
-    edit_both(&mut c, "CREATE (:LABEL {i: 900003, p: point({x: 19.5, y: 20.5})})");
+    edit_both(
+        &mut c,
+        "CREATE (:LABEL {i: 900003, p: point({x: 19.5, y: 20.5})})",
+    );
     eprintln!("step 6");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // move a node (set-prop) next to the origin, and one away from it
     eprintln!("step 7");
-    edit_both(&mut c, "MATCH (n:LABEL {i: 1500}) SET n.p = point({x: 20.1, y: 20.1})");
+    edit_both(
+        &mut c,
+        "MATCH (n:LABEL {i: 1500}) SET n.p = point({x: 20.1, y: 20.1})",
+    );
     eprintln!("step 8");
-    edit_both(&mut c, "MATCH (n:LABEL {i: 100000 + 1}) SET n.p = point({x: 0.0, y: 0.0})");
+    edit_both(
+        &mut c,
+        "MATCH (n:LABEL {i: 100000 + 1}) SET n.p = point({x: 0.0, y: 0.0})",
+    );
     eprintln!("step 9");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // delete the current nearest ones
     eprintln!("step 10");
-    edit_both(&mut c, "MATCH (n:LABEL) WHERE n.i IN [900001, 900003, 1500] DETACH DELETE n");
+    edit_both(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.i IN [900001, 900003, 1500] DETACH DELETE n",
+    );
     eprintln!("step 11");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // a query from the clamped corner
@@ -305,12 +338,18 @@ fn edits_keep_the_walk_served_and_exact() {
     );
     // making one point unkeyable (a geographic value) declines, still exact
     eprintln!("step 13");
-    edit_both(&mut c, "MATCH (n:LABEL {i: 77}) SET n.p = point({longitude: 1.0, latitude: 2.0})");
+    edit_both(
+        &mut c,
+        "MATCH (n:LABEL {i: 77}) SET n.p = point({longitude: 1.0, latitude: 2.0})",
+    );
     eprintln!("step 14");
     check(&mut c, NEAREST_TO_CENTRE, Reads::Scan);
     // and putting it back serves again
     eprintln!("step 15");
-    edit_both(&mut c, "MATCH (n:LABEL {i: 77}) SET n.p = point({x: 21.0, y: 21.0})");
+    edit_both(
+        &mut c,
+        "MATCH (n:LABEL {i: 77}) SET n.p = point({x: 21.0, y: 21.0})",
+    );
     eprintln!("step 16");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
 }
@@ -341,7 +380,10 @@ fn an_explicit_transaction_sees_its_own_writes() {
     // The view is not the committed base inside a write scratch: the arm
     // declines and the scan reads the transaction's own writes.
     c.begin().expect("begin");
-    run(&mut c, "CREATE (:Near {i: 777001, p: point({x: 20.0, y: 20.0})})");
+    run(
+        &mut c,
+        "CREATE (:Near {i: 777001, p: point({x: 20.0, y: 20.0})})",
+    );
     let t = NEAREST_TO_CENTRE.replace("LABEL", "Near");
     let got = run(&mut c, &t);
     assert_eq!(got.rows[0][0], Value::Int(777001));
@@ -399,7 +441,10 @@ fn random_origins_and_edits_match_the_scan() {
             }
             2 => {
                 let i = 1 + (rng.next() % LATTICE as u64);
-                edit_both(&mut c, &format!("MATCH (n:LABEL {{i: {i}}}) DETACH DELETE n"));
+                edit_both(
+                    &mut c,
+                    &format!("MATCH (n:LABEL {{i: {i}}}) DETACH DELETE n"),
+                );
             }
             _ => {}
         }
@@ -407,7 +452,11 @@ fn random_origins_and_edits_match_the_scan() {
         let k = [1, 2, 5, 10, 50][(rng.next() % 5) as usize];
         let tail = if rng.next() % 2 == 0 { ", id" } else { "" };
         let skip = if rng.next() % 4 == 0 { "SKIP 3 " } else { "" };
-        let filter = if rng.next() % 3 == 0 { "WHERE n.i < 1500 " } else { "" };
+        let filter = if rng.next() % 3 == 0 {
+            "WHERE n.i < 1500 "
+        } else {
+            ""
+        };
         let q = format!(
             "MATCH (n:LABEL) {filter}RETURN n.i AS id, point.distance(n.p, point({{x: {x:?}, y: {y:?}}})) \
              AS d ORDER BY d{tail} {skip}LIMIT {k}"

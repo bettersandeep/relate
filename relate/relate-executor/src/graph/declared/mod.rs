@@ -32,13 +32,13 @@ pub(crate) use order::{Extremum, SpatialSeek, StringSeek};
 #[cfg(test)]
 pub(crate) use ordered_walk::WalkOutcome;
 pub(crate) use ordered_walk::{OrderedPostedWalk, OrderedWalkStart};
-pub(crate) use point_nearest::NearestWalk;
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;
 /// Profile-only: the bench harness drives the point backend directly
 /// (the R-tree vs. grid comparison of record lives there).
 #[cfg(test)]
 pub(super) use point::{point_insert, spatial_ids};
+pub(crate) use point_nearest::NearestWalk;
 pub(crate) use text::trigram_count;
 pub(super) use text::GramIndex;
 

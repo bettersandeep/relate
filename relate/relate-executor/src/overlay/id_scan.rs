@@ -62,9 +62,10 @@ impl ExecGraph<'_> {
             return None;
         }
         let label_name = self.base.label_name(lid).to_string();
-        let exact = self
-            .base
-            .windowed_stats_count(|| self.sees_exact_base_stats(), CountProbe::Label(label_name))?;
+        let exact = self.base.windowed_stats_count(
+            || self.sees_exact_base_stats(),
+            CountProbe::Label(label_name),
+        )?;
         usize::try_from(exact).ok()
     }
 

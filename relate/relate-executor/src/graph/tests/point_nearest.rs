@@ -168,7 +168,10 @@ fn edits_across_and_beyond_the_extent_keep_the_walk_exact() {
         let origin = pv(rng.unit() * 100.0, rng.unit() * 100.0);
         let mut walk = begin(&g, &origin, pts.len());
         let got: Vec<NodeId> = drain(&g, &mut walk).into_iter().flatten().collect();
-        let want: Vec<NodeId> = oracle(&pts, &origin).into_iter().map(|(_, id)| id).collect();
+        let want: Vec<NodeId> = oracle(&pts, &origin)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
         assert_eq!(got, want, "round {round}");
     }
 }
@@ -201,11 +204,18 @@ fn a_clamped_flood_rebuilds_the_keys_for_the_new_extent() {
     assert!(clamped(&g) > 64, "the posts clamped to an edge cell");
     // The next nearest request sees the policy trip and rebuilds.
     let _ = g.nearest_pair("P", "loc", pts.len()).unwrap();
-    assert_eq!(clamped(&g), 0, "rebuilt with an extent that covers the data");
+    assert_eq!(
+        clamped(&g),
+        0,
+        "rebuilt with an extent that covers the data"
+    );
     let origin = pv(5100.0, -3010.0);
     let mut walk = begin(&g, &origin, pts.len());
     let got: Vec<NodeId> = drain(&g, &mut walk).into_iter().flatten().collect();
-    let want: Vec<NodeId> = oracle(&pts, &origin).into_iter().map(|(_, id)| id).collect();
+    let want: Vec<NodeId> = oracle(&pts, &origin)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
     assert_eq!(got, want);
 }
 
@@ -222,7 +232,8 @@ fn a_write_mid_walk_degrades_to_the_snapshot_remainder() {
     add(&g, 40.0, 60.0);
     let later = pts.last().unwrap().0;
     g.begin_write().unwrap();
-    g.set_property_node(later, "loc", point(7203, 40.0, 60.5)).unwrap();
+    g.set_property_node(later, "loc", point(7203, 40.0, 60.5))
+        .unwrap();
     g.commit_write();
     let mut rest = Vec::new();
     while let Some(chunk) = g.next_nearest_chunk(&mut walk).unwrap() {
@@ -247,7 +258,8 @@ fn unkeyable_posts_decline_and_recover() {
     g.materialize_point_index("P", "loc");
     assert!(g.nearest_pair("P", "loc", 2).is_some());
     g.begin_write().unwrap();
-    g.set_property_node(a, "loc", point(4326, 1.0, 1.0)).unwrap();
+    g.set_property_node(a, "loc", point(4326, 1.0, 1.0))
+        .unwrap();
     g.commit_write();
     assert!(g.nearest_pair("P", "loc", 2).is_none(), "a geographic post");
     g.begin_write().unwrap();
@@ -255,8 +267,12 @@ fn unkeyable_posts_decline_and_recover() {
     g.commit_write();
     assert!(g.nearest_pair("P", "loc", 2).is_none(), "count mismatch");
     g.begin_write().unwrap();
-    g.set_property_node(a, "loc", point(7203, 3.0, 3.0)).unwrap();
+    g.set_property_node(a, "loc", point(7203, 3.0, 3.0))
+        .unwrap();
     g.commit_write();
     assert!(g.nearest_pair("P", "loc", 2).is_some());
-    assert!(g.nearest_pair("P", "loc", 3).is_none(), "label has a node more");
+    assert!(
+        g.nearest_pair("P", "loc", 3).is_none(),
+        "label has a node more"
+    );
 }

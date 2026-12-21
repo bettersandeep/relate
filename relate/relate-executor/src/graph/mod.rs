@@ -146,8 +146,8 @@ pub use declared::StringIndex;
 #[cfg(test)]
 pub(crate) use declared::WalkOutcome;
 pub(crate) use declared::{
-    spatial_holds, trigram_count, Extremum, NearestWalk, OrderedPostedWalk, OrderedWalkStart, SpatialSeek,
-    StringSeek,
+    spatial_holds, trigram_count, Extremum, NearestWalk, OrderedPostedWalk, OrderedWalkStart,
+    SpatialSeek, StringSeek,
 };
 use declared::{GramIndex, PointIndex, RangeIndex};
 use fulltext_corpus_cache::FulltextWriteScope;

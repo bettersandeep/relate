@@ -225,7 +225,9 @@ enum WalkState {
     Walking(Frontier),
     /// The index stopped mirroring the snapshot: one unordered chunk of
     /// every label node farther than `after` is still owed.
-    Degraded { after: Option<u64> },
+    Degraded {
+        after: Option<u64>,
+    },
     Done,
 }
 
@@ -311,7 +313,10 @@ impl Graph {
 
     /// The next chunk of `walk`: the next tie group in exact distance
     /// order, or (degraded) the remainder; `None` once it is exhausted.
-    pub(crate) fn next_nearest_chunk(&self, walk: &mut NearestWalk) -> Result<Option<NearestChunk>> {
+    pub(crate) fn next_nearest_chunk(
+        &self,
+        walk: &mut NearestWalk,
+    ) -> Result<Option<NearestChunk>> {
         loop {
             match &mut walk.state {
                 WalkState::Done => return Ok(None),
@@ -395,7 +400,8 @@ impl Graph {
                 let few = range(start, end).take(LEAF_KEYS + 1).count() <= LEAF_KEYS;
                 if few || level == 0 {
                     raw.extend(
-                        range(start, end).filter_map(|&(_, id)| st.posted_xy(id).map(|(x, y)| (id, x, y))),
+                        range(start, end)
+                            .filter_map(|&(_, id)| st.posted_xy(id).map(|(x, y)| (id, x, y))),
                     );
                 } else {
                     for child in CURVE_2D.children(cube) {
@@ -559,5 +565,113 @@ impl PointIndex {
 
     fn record_nearest_read(&self) {
         crate::graph::index_reads::CountedIndex::record_read(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use relate_test_support::rng::Rng;
+
+    use super::*;
+
+    fn index_of(n: usize, rng: &mut Rng) -> PointIndex {
+        let mut st = PointIndex::default();
+        for i in 0..n {
+            super::super::point::point_insert(
+                &mut st,
+                i as NodeId,
+                SRID_CARTESIAN_2D,
+                rng.unit() * 1.0e6,
+                rng.unit() * 1.0e6,
+                None,
+            );
+        }
+        super::super::DrainState::seal(&mut st);
+        st
+    }
+
+    #[test]
+    fn keys_follow_inserts_and_removals() {
+        let mut rng = Rng(5);
+        let mut st = index_of(500, &mut rng);
+        assert_eq!(st.nearest_stats().unwrap().keys, 500);
+        super::super::point::point_insert(&mut st, 7, SRID_CARTESIAN_2D, 1.0, 2.0, None);
+        assert_eq!(st.nearest_stats().unwrap().keys, 500, "a re-post replaces");
+        super::super::point::point_insert(&mut st, 9_000, SRID_CARTESIAN_2D, 1.0e12, 2.0, None);
+        let stats = st.nearest_stats().unwrap();
+        assert_eq!((stats.keys, stats.clamped), (501, 1));
+        super::super::DrainState::remove_node(&mut st, 9_000);
+        let stats = st.nearest_stats().unwrap();
+        assert_eq!((stats.keys, stats.clamped), (500, 0));
+        // A geographic post is unkeyed and blocks serving until it leaves.
+        super::super::point::point_insert(&mut st, 8, 4326, 1.0, 2.0, None);
+        assert_eq!(st.nearest_stats().unwrap().unkeyed, 1);
+        super::super::point::point_insert(&mut st, 8, SRID_CARTESIAN_2D, 1.0, 2.0, None);
+        assert_eq!(st.nearest_stats().unwrap().unkeyed, 0);
+        // A height on a 2D SRID is a conflict that survives a re-post of
+        // other ids and clears when its own id is re-posted.
+        super::super::point::point_insert(&mut st, 6, SRID_CARTESIAN_2D, 1.0, 2.0, Some(3.0));
+        assert_eq!(st.nearest_stats().unwrap().unkeyed, 1);
+        super::super::DrainState::remove_node(&mut st, 6);
+        assert_eq!(st.nearest_stats().unwrap().unkeyed, 0);
+    }
+
+    /// Key maintenance cost against index size: the O(log n) claim.
+    ///
+    /// ```text
+    /// cargo test -p relate-executor --release --lib profile_key_maintenance -- \
+    ///     --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "profile: run explicitly with --ignored --nocapture"]
+    fn profile_key_maintenance() {
+        for n in [10_000usize, 100_000, 1_000_000] {
+            let mut rng = Rng(11);
+            let t = Instant::now();
+            let mut st = index_of(n, &mut rng);
+            let build = t.elapsed();
+            let edits = 200_000usize;
+            let mut with = std::time::Duration::ZERO;
+            let t = Instant::now();
+            for i in 0..edits {
+                let id = (rng.below(n as u64)) as NodeId;
+                super::super::point::point_insert(
+                    &mut st,
+                    id,
+                    SRID_CARTESIAN_2D,
+                    rng.unit() * 1.0e6,
+                    rng.unit() * 1.0e6,
+                    None,
+                );
+                let _ = i;
+            }
+            with += t.elapsed();
+            // The same edits with the keys switched off (no Hilbert state):
+            // the R-tree + map cost alone.
+            let mut base = index_of(n, &mut Rng(11));
+            base.nearest = NearestKeys::Unbuilt;
+            let t = Instant::now();
+            for _ in 0..edits {
+                let id = (rng.below(n as u64)) as NodeId;
+                super::super::point::point_insert(
+                    &mut base,
+                    id,
+                    SRID_CARTESIAN_2D,
+                    rng.unit() * 1.0e6,
+                    rng.unit() * 1.0e6,
+                    None,
+                );
+            }
+            let without = t.elapsed();
+            println!(
+                "n={n:>8} build(keys+tree) {:>8.1} ms  re-post with keys {:>7.0} ns  without {:>7.0} ns  keys-only {:>6.0} ns",
+                build.as_secs_f64() * 1e3,
+                with.as_secs_f64() * 1e9 / edits as f64,
+                without.as_secs_f64() * 1e9 / edits as f64,
+                (with.as_secs_f64() - without.as_secs_f64()).max(0.0) * 1e9 / edits as f64,
+            );
+        }
     }
 }

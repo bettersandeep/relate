@@ -382,7 +382,10 @@ fn edit_point(spec: &DatasetSpec, n: u64) -> Value {
     })
 }
 
-fn timed_per_op(ops: usize, mut each: impl FnMut(usize) -> Result<(), String>) -> Result<f64, String> {
+fn timed_per_op(
+    ops: usize,
+    mut each: impl FnMut(usize) -> Result<(), String>,
+) -> Result<f64, String> {
     let t = Instant::now();
     for i in 0..ops {
         each(i)?;
@@ -401,7 +404,10 @@ fn measure_edits(
     let none = BTreeMap::new();
     let ids = exec(
         conn,
-        &format!("MATCH (p:Place) RETURN id(p) AS id ORDER BY id LIMIT {}", 3 * ops),
+        &format!(
+            "MATCH (p:Place) RETURN id(p) AS id ORDER BY id LIMIT {}",
+            3 * ops
+        ),
         &none,
     )?;
     let ids: Vec<i64> = ids
@@ -413,7 +419,10 @@ fn measure_edits(
         })
         .collect();
     if ids.len() < 3 * ops {
-        return Err(format!("{}: too few nodes to time {ops} edits", spec.name()));
+        return Err(format!(
+            "{}: too few nodes to time {ops} edits",
+            spec.name()
+        ));
     }
     let bind = |pairs: Vec<(&str, Value)>| {
         pairs
