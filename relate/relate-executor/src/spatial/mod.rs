@@ -437,6 +437,10 @@ fn required_coordinate(keys: &Keys, key: &str) -> Result<f64> {
     coordinate(keys, key)?.ok_or_else(|| coordinate_type_error(key))
 }
 
+pub(crate) fn finite_cartesian_2d(p: &relate_core::PointValue) -> bool {
+    p.srid == Srid::Cartesian2D.code() && p.z.is_none() && p.x.is_finite() && p.y.is_finite()
+}
+
 /// A point's two horizontal coordinates, `[x, y]` (longitude, latitude).
 fn xy(p: &relate_core::PointValue) -> [f64; 2] {
     [p.x, p.y]
@@ -577,7 +581,7 @@ fn has_null_argument(vals: &[Value], arity: usize) -> bool {
 /// CRS-family mismatch is null, not a number). The one distance core: the
 /// `point.distance` builtin and the `SpatialSeek::Distance` index seek over
 /// its comparison form both ride it.
-fn distance_between(
+pub(crate) fn distance_between(
     a: &relate_core::PointValue,
     b: &relate_core::PointValue,
 ) -> Result<Option<f64>> {

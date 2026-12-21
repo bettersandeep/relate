@@ -99,7 +99,9 @@ impl RowFold for BoundedSink<'_> {
 
     fn window_basis(&self) -> Option<OrderBasis> {
         if self.container.borrow().is_window() {
-            self.projection.basis().cloned()
+            self.projection.basis().cloned().or_else(|| {
+                super::order_basis::nearest_basis(self.projection.fields(), self.params)
+            })
         } else {
             None
         }

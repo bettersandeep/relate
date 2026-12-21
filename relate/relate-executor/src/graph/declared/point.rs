@@ -13,7 +13,7 @@ use rstar::{RTree, RTreeObject, AABB};
 
 use super::order::SpatialSeek;
 use super::DrainState;
-use crate::spatial::{bbox_longitude_wraps, EARTH_RADIUS_METERS};
+use crate::spatial::{bbox_longitude_wraps, finite_cartesian_2d, EARTH_RADIUS_METERS};
 
 /// Deferred R\*-tree build state for [`PointIndex`] (ADR-0063): during bulk
 /// loading (`BulkLoading`), `PointIndex::pts` is the whole truth so per-point
@@ -70,12 +70,15 @@ impl PointTree {
         }
     }
 
-    #[cfg(test)]
     fn size(&self) -> usize {
         match self {
             Self::BulkLoading => 0,
             Self::Built(tree) => tree.size(),
         }
+    }
+
+    fn is_bulk_loading(&self) -> bool {
+        matches!(self, Self::BulkLoading)
     }
 }
 
@@ -88,6 +91,9 @@ pub(crate) struct PointIndex {
     /// arm falls back to the full posting set.
     pts: HashMap<NodeId, (i32, f64, f64)>,
     tree: PointTree,
+    /// A removal can leave a stale posting without dirtying the pair.
+    /// Only a complete, freshly built snapshot can order by distance.
+    nearest_snapshot: Option<u64>,
     dirty: HashSet<NodeId>,
     /// Sticky: a posted point carried a negative height. Heights enter the
     /// residual's distance with a +height radial multiplier, so a negative
@@ -144,6 +150,12 @@ fn leaf_of(id: NodeId, x: f64, y: f64) -> Option<PointLeaf> {
 }
 
 impl DrainState for PointIndex {
+    fn for_build(ts: u64) -> Self {
+        Self {
+            nearest_snapshot: Some(ts),
+            ..Self::default()
+        }
+    }
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }
@@ -157,6 +169,14 @@ impl DrainState for PointIndex {
     }
     fn remove_node(&mut self, id: NodeId) {
         point_remove_node(self, id);
+        if !self.tree.is_bulk_loading() {
+            self.nearest_snapshot = None;
+        }
+    }
+    fn reconcile_live(&mut self, _id: NodeId, live: Option<&Value>) {
+        if !matches!(live, Some(Value::Point(p)) if finite_cartesian_2d(p)) {
+            self.nearest_snapshot = None;
+        }
     }
 }
 
@@ -188,6 +208,9 @@ pub(crate) fn point_insert(
         st.tree.insert_leaf(leaf);
     }
 }
+
+#[path = "point_nearest.rs"]
+mod nearest;
 
 struct TreeSeek<'a> {
     tree: &'a RTree<PointLeaf>,

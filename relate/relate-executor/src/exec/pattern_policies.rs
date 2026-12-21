@@ -734,6 +734,9 @@ impl MatchTail<'_> {
     pub(crate) fn window_basis(&self) -> Option<OrderBasis> {
         let (reduce, fold) = self.single_input_fold()?;
         fold.window_basis().filter(|basis| {
+            if matches!(basis, OrderBasis::Nearest { .. }) && reduce.where_clause.is_some() {
+                return false;
+            }
             is_bare_node_scan_of(
                 reduce.patterns,
                 reduce.where_clause,

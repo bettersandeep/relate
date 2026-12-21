@@ -206,3 +206,192 @@ fn a_range_seek_outranks_a_point_window() {
         seek.details
     );
 }
+
+const NEAREST: &str = "MATCH (p:Place) RETURN p.i AS id, \
+    point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d, id LIMIT 3";
+const PLACES: &str = "CREATE POINT INDEX places FOR (p:Place) ON (p.p)";
+
+fn check_nearest(conn: &mut relate::Connection, query: &str, reads: u64) -> relate::QueryResult {
+    let scan = query.replace(":Place", ":Plain");
+    let expected = run(conn, &scan).rows;
+    assert_eq!(run(conn, query).rows, expected, "{query}");
+    let profiled = run(conn, &format!("PROFILE {query}"));
+    assert_eq!(profiled.rows, expected, "{query}");
+    let tree = plan(&profiled);
+    assert_eq!(
+        common::plan::tree_metric(tree, |m| m.reads.node_reads),
+        reads,
+        "{tree:?}"
+    );
+    profiled
+}
+
+#[test]
+fn nearest_point_window_reads_only_the_page_without_a_radius() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1000) AS i CREATE (:Place:Plain {i:i, p:point({x:toFloat(i), y:0.0})})",
+    );
+    check_nearest(&mut conn, NEAREST, 1000);
+    run(&mut conn, PLACES);
+    for query in [
+        NEAREST.to_owned(),
+        NEAREST.replace("p.p,point({x:0.0,y:0.0})", "point({x:0.0,y:0.0}),p.p"),
+    ] {
+        let result = check_nearest(&mut conn, &query, 3);
+        let node =
+            common::plan::served(plan(&result)).expect("the ordered source runs in the walker");
+        assert_eq!(common::plan::rung(node), Some(relate::KernelRung::Walker));
+        let metrics = common::plan::metrics(node).unwrap();
+        assert_eq!(metrics.rows, Some(3));
+        assert_eq!(metrics.db_hits, 3);
+    }
+}
+
+#[test]
+fn nearest_point_window_finishes_all_ties_before_ordering_ids() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,64) AS i CREATE (:Place:Plain {i:65-i, p:point({x:3,y:4})})",
+    );
+    run(
+        &mut conn,
+        "CREATE (:Place:Plain {i:0, p:point({x:0,y:5})}), \
+        (:Place:Plain {i:99, p:point({x:1,y:1})}), (:Place:Plain {i:100, p:point({x:4,y:4})})",
+    );
+    run(&mut conn, PLACES);
+    check_nearest(&mut conn, NEAREST, 66);
+    assert_eq!(
+        common::rows::first_column_ints(&run(&mut conn, NEAREST)),
+        [99, 0, 1]
+    );
+}
+
+#[test]
+fn nearest_point_window_rebinds_the_origin_and_limit() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,5000) AS i CREATE (:Place:Plain {i:i, p:point({x:i%100,y:i/100})})",
+    );
+    run(&mut conn, PLACES);
+    let query = NEAREST
+        .replace("0.0,y:0.0", "$x,y:17.25")
+        .replace("LIMIT 3", "LIMIT $k");
+    for (x, k) in [(2.1, 1), (71.0, 11), (98.5, 4)] {
+        let params = BTreeMap::from([("x".into(), Value::Float(x)), ("k".into(), Value::Int(k))]);
+        let expected = run_with_params(
+            &mut conn,
+            &query.replace(":Place", ":Plain"),
+            params.clone(),
+        )
+        .rows;
+        let result = run_with_params(&mut conn, &format!("PROFILE {query}"), params);
+        assert_eq!(result.rows, expected);
+        let reads = common::plan::tree_metric(plan(&result), |m| m.reads.node_reads);
+        assert!((k as u64..=24).contains(&reads), "{x}: {reads}");
+    }
+}
+
+#[test]
+fn nearest_point_window_declines_partial_or_incompatible_indexes() {
+    for props in [
+        "",
+        ", p:'bad'",
+        ", p:point({x:0,y:0,z:0})",
+        ", p:point({latitude:0,longitude:0})",
+    ] {
+        let mut conn = connection();
+        run(
+            &mut conn,
+            "UNWIND range(1,20) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
+        );
+        run(&mut conn, &format!("CREATE (:Place:Plain {{i:0{props}}})"));
+        run(&mut conn, PLACES);
+        check_nearest(&mut conn, NEAREST, 21);
+        check_nearest(&mut conn, &NEAREST.replace("LIMIT 3", "LIMIT 22"), 21);
+    }
+}
+
+#[test]
+fn nearest_point_window_respects_edits_and_transaction_visibility() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,20) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
+    );
+    run(&mut conn, PLACES);
+    conn.begin().unwrap();
+    run(
+        &mut conn,
+        "MATCH (p:Place {i:20}) SET p.p = point({x:0,y:0})",
+    );
+    assert_eq!(
+        common::rows::first_column_ints(&run(&mut conn, NEAREST)),
+        [20, 1, 2]
+    );
+    conn.rollback().unwrap();
+    check_nearest(&mut conn, NEAREST, 3);
+    run(
+        &mut conn,
+        "MATCH (p:Place {i:20}) SET p.p = point({x:0,y:0})",
+    );
+    check_nearest(&mut conn, NEAREST, 20);
+    run(&mut conn, "MATCH (p:Place {i:1}) REMOVE p.p");
+    check_nearest(&mut conn, NEAREST, 20);
+    run(&mut conn, "MATCH (p:Place {i:2}) DELETE p");
+    assert_eq!(
+        run(&mut conn, NEAREST).rows,
+        run(&mut conn, &NEAREST.replace(":Place", ":Plain")).rows
+    );
+}
+
+#[test]
+fn nearest_point_window_keeps_filters_other_orders_and_short_labels_on_the_scan() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,20) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
+    );
+    run(&mut conn, PLACES);
+    for query in [
+        NEAREST.replace("LIMIT 3", "LIMIT 21"),
+        NEAREST.replace("LIMIT 3", "SKIP 2 LIMIT 3"),
+        NEAREST.replace("d, id", "d DESC, id"),
+        NEAREST.replace(" RETURN", " WHERE p.i > 10 RETURN"),
+        NEAREST.replace(":Place)", ":Place WHERE p.i > 10)"),
+        NEAREST.replace("x:0.0", "x:p.i"),
+        NEAREST.replace("x:0.0,y:0.0", "longitude:0.0,latitude:0.0"),
+    ] {
+        check_nearest(&mut conn, &query, 20);
+    }
+}
+
+#[test]
+fn nearest_point_window_falls_back_instead_of_cutting_a_large_tie() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1500) AS i CREATE (:Place:Plain {i:1501-i,p:point({x:1,y:1})})",
+    );
+    run(&mut conn, PLACES);
+    check_nearest(&mut conn, NEAREST, 1500);
+}
+
+#[test]
+fn nearest_point_window_uses_cypher_distances_at_extreme_scales() {
+    for scale in ["1.0e-200", "1.0e200"] {
+        let mut conn = connection();
+        run(
+            &mut conn,
+            &format!(
+                "UNWIND range(1,200) AS i CREATE (:Place:Plain {{i:201-i, \
+             p:point({{x:i*{scale}, y:i*{scale}}})}})"
+            ),
+        );
+        run(&mut conn, PLACES);
+        check_nearest(&mut conn, NEAREST, 3);
+    }
+}

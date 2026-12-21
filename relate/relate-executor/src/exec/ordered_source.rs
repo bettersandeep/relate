@@ -8,7 +8,7 @@ use relate_core::{NodeId, Result, Value};
 use relate_ir::{
     rejects_null_property, where_cannot_fail_over_vars, Expr, NodePattern, PathPattern,
 };
-use relate_names::SmallName;
+use relate_names::{LabelId, PropKeyId, SmallName};
 
 use super::expr_safety::is_bare_node_scan_of;
 use super::order_basis::OrderBasis;
@@ -50,7 +50,7 @@ pub(crate) fn ordered_arm(
 fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
     match basis {
         OrderBasis::Property { key, .. } => Some(key),
-        OrderBasis::Id { .. } => None,
+        OrderBasis::Id { .. } | OrderBasis::Nearest { .. } => None,
     }
 }
 
@@ -141,6 +141,52 @@ fn with_ordered_target<R>(
     label.with_str(|label| key.with_str(|key| serve(label, key, *direction)))
 }
 
+fn nearest_target(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    basis: &OrderBasis,
+) -> Option<(LabelId, PropKeyId)> {
+    let OrderBasis::Nearest { var, key, .. } = basis else {
+        return None;
+    };
+    if np.labels.len() != 1
+        || np.where_clause.is_some()
+        || !id_walk::id_walk_eligible(graph, np, row, var)
+    {
+        return None;
+    }
+    let lid = graph.base().smallest_interned_pattern_bucket(&np.labels)?;
+    let count = graph.exact_clean_label_count(lid)?;
+    let kid = key.with_str(|name| {
+        graph
+            .base()
+            .nearest_point_pair(lid, name, graph.snapshot_ts(), count)
+    })?;
+    Some((lid, kid))
+}
+
+pub(super) fn nearest_arm(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> Option<Vec<NodeId>> {
+    let OrderBasis::Nearest { origin, k, .. } = basis else {
+        return None;
+    };
+    let epoch = graph.base().write_epoch_snapshot();
+    let (lid, kid) = nearest_target(graph, np, row, basis)?;
+    let Value::Point(origin) = crate::eval::eval_bound(origin, graph, row, params)? else {
+        return None;
+    };
+    let ids = graph
+        .base()
+        .nearest_point_ids(lid, kid, graph.snapshot_ts(), &origin, *k)?;
+    graph.exact_degree_still_valid(epoch).then_some(ids)
+}
+
 /// Where the start-node loop's candidates come from (ADR-0853): an id list
 /// the clause's own funnel produced, a range index read in key order, or an
 /// id-ordered chunked node walk.
@@ -196,6 +242,9 @@ pub(crate) fn is_ordered_node_scan(
             direction: Extremum::Max,
             extra_vars,
         } => extra_vars.is_empty() && id_walk::id_walk_eligible(graph, node, row, &var),
+        OrderBasis::Nearest { .. } => {
+            where_clause.is_none() && nearest_target(graph, node, row, &basis).is_some()
+        }
         OrderBasis::Property { .. } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             serves_ordered(graph, node, row, &conjuncts, &basis)

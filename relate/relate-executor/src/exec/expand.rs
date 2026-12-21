@@ -26,7 +26,7 @@ use relate_ir::{Direction, NodePattern, PathPattern};
 
 use crate::ctx::ExecCtx;
 use crate::exec::order_basis::OrderBasis;
-use crate::exec::ordered_source::{ordered_arm, ordered_node_id_arm, StartSource};
+use crate::exec::ordered_source::{nearest_arm, ordered_arm, ordered_node_id_arm, StartSource};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
     node_candidates_for_want, rel_list_binding, Binding, PathRow, RelFilter, RelHop, Selection,
@@ -423,6 +423,12 @@ fn resolve_start_source(
     let window = (start_scan && forced.is_none())
         .then(|| sink.node_window_basis())
         .flatten();
+    if let Some(basis @ OrderBasis::Nearest { .. }) = &window {
+        let candidates = crate::ctx::phase_seek(|| Ok(nearest_arm(graph, np, row, params, basis)))?;
+        if let Some(ids) = candidates {
+            return Ok(Some((StartSource::Ids(ids), window)));
+        }
+    }
     let walk = window
         .as_ref()
         .and_then(|basis| ordered_arm(graph, np, row, residual.conjuncts, params, basis));
