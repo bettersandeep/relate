@@ -272,6 +272,7 @@ mod plus_operand_types;
 mod point_distance_parity;
 mod point_index;
 mod point_index_plan;
+mod point_nearest_plan;
 mod point_list_crs;
 mod pokec_fixture;
 mod predicate_list_coercion;

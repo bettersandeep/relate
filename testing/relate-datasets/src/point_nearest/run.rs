@@ -191,7 +191,12 @@ fn time_query(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<T
     Ok(Timing { samples, rows })
 }
 
-fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<QueryReport, String> {
+fn measure(
+    conn: &mut Connection,
+    q: &QuerySpec,
+    cfg: &RunConfig,
+    size: u64,
+) -> Result<QueryReport, String> {
     let timing = time_query(conn, q, cfg)?;
     let profiled = exec(conn, &format!("PROFILE {}", q.text), &q.params)?;
     let plan = plan_facts(&profiled);
@@ -216,7 +221,7 @@ fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<Quer
         p95_ms: ms(lat.p95),
         max_ms: ms(lat.max),
         rows: timing.rows.len(),
-        served: cfg.strategy.served(&plan),
+        served: cfg.strategy.served(&plan, size),
         plan,
         oracle: OracleOutcome {
             ok: mismatch.is_none(),
@@ -258,7 +263,7 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
     let load_stamp = super::load_stamp();
     let mut queries = Vec::new();
     for q in matrix(spec, &cfg.ks, cfg.only.as_deref()) {
-        let r = measure(&mut conn, &q, cfg)?;
+        let r = measure(&mut conn, &q, cfg, spec.size)?;
         eprintln!(
             "  {:<34} p50 {:>9.3} ms  p95 {:>9.3} ms  reads {:>9}  oracle {}",
             r.name,
