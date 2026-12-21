@@ -4,17 +4,17 @@
 use std::collections::HashSet;
 
 use relate_ir::{
-    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, var_prop, Expr, OrderItem,
-    Projection,
+    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, var_prop, var_prop_named,
+    Expr, OrderItem, Projection,
 };
-use relate_names::SmallName;
+use relate_names::{NamedToken, PropKeyId, SmallName};
 
 use super::scope::{names_output, reads_incoming_only};
 use crate::graph::Extremum;
 
 /// What a start-node or relationship candidate stream is ordered by — the first
 /// sort key of a window the walk may stop once it is full.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum OrderBasis {
     /// `id(var)` ascending (`Min`) or descending (`Max`): the order an
     /// id-ordered node or relationship scan delivers. A full window stops the
@@ -35,13 +35,43 @@ pub(crate) enum OrderBasis {
         key: SmallName,
         direction: Extremum,
     },
+    /// `point.distance(var.key, origin)` ascending, `origin` a row-invariant
+    /// expression: no stream arrives in this order, so the basis does not
+    /// stop a walk — it names the key a nearest candidate source narrows the
+    /// label scan by ([`super::nearest`]), ahead of the unchanged window.
+    /// `keep` is the window's `skip + limit`, filled in by the sink that owns
+    /// the window ([`Self::with_keep`]); `None` until then.
+    Nearest {
+        var: SmallName,
+        key: NamedToken<PropKeyId>,
+        origin: Expr,
+        keep: Option<std::num::NonZeroUsize>,
+    },
 }
 
 impl OrderBasis {
     /// The node variable the basis orders.
     pub(crate) fn var(&self) -> &SmallName {
         match self {
-            OrderBasis::Id { var, .. } | OrderBasis::Property { var, .. } => var,
+            OrderBasis::Id { var, .. }
+            | OrderBasis::Property { var, .. }
+            | OrderBasis::Nearest { var, .. } => var,
+        }
+    }
+
+    /// A nearest basis carrying the window's `keep`; any other basis is
+    /// unchanged.
+    pub(crate) fn with_keep(self, window_keep: std::num::NonZeroUsize) -> Self {
+        match self {
+            OrderBasis::Nearest {
+                var, key, origin, ..
+            } => OrderBasis::Nearest {
+                var,
+                key,
+                origin,
+                keep: Some(window_keep),
+            },
+            other => other,
         }
     }
 }
@@ -77,6 +107,9 @@ pub(crate) fn order_basis_of(
         .map(|k| resolve_projected_order_expr(&k.expr, items, shadowed))
         .collect::<Option<Vec<_>>>()?;
     let first_expr = *resolved.first()?;
+    if let Some(args) = crate::eval::named_call(first_expr, "point.distance", 2) {
+        return nearest_basis_of(first.ascending, first_expr, args, items, &resolved);
+    }
     if let Some(var) = id_call_variable(first_expr) {
         return id_basis_of(var, direction, items, &resolved);
     }
@@ -152,5 +185,42 @@ fn property_basis_of(
             key: key.clone(),
             direction,
         }
+    })
+}
+
+/// The nearest basis of a clause ordered ascending by the distance between a
+/// node's point property and a row-invariant origin. Every later key and every
+/// projected item other than the distance itself must be raise-free over the
+/// node, as the property basis demands: the narrowed stream reads fewer rows
+/// than the scan, so an expression that could raise keeps the full scan.
+fn nearest_basis_of(
+    ascending: bool,
+    distance: &Expr,
+    args: &[Expr],
+    items: &[Projection],
+    order: &[&Expr],
+) -> Option<OrderBasis> {
+    if !ascending {
+        return None;
+    }
+    // The distance is operand-symmetric: the side carrying the node's
+    // property decides, the other is the origin.
+    let (var, key, origin) = args.iter().enumerate().find_map(|(at, arg)| {
+        let (var, key) = var_prop_named(arg)?;
+        Some((var, key, &args[1 - at]))
+    })?;
+    if !crate::eval::bound_is_row_invariant(origin) {
+        return None;
+    }
+    let safe = |expr: &Expr| cannot_fail_over_node(expr, var);
+    let items_ok = items
+        .iter()
+        .all(|item| &item.expr == distance || safe(&item.expr));
+    let later_ok = order.iter().skip(1).all(|k| safe(k));
+    (items_ok && later_ok).then(|| OrderBasis::Nearest {
+        var: var.clone(),
+        key,
+        origin: origin.clone(),
+        keep: None,
     })
 }

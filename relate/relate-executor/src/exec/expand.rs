@@ -449,14 +449,22 @@ fn resolve_start_source(
         }
     } else {
         let plain_want = start_scan.then_some(caps.plain_want).flatten();
-        StartSource::Ids(node_candidates_for_want(
+        let ids = node_candidates_for_want(
             graph,
             np,
             row,
             params,
             residual.conjuncts,
             plain_want,
-        )?)
+        )?;
+        // A nearest window narrows the scan's own candidates ahead of the
+        // unchanged window (REL8-3564); every other basis is untouched.
+        StartSource::Ids(match &window {
+            Some(basis) if residual.conjuncts.is_empty() => {
+                crate::exec::nearest::narrow(graph, params, basis, ids)?
+            }
+            _ => ids,
+        })
     };
     Ok(Some((source, window)))
 }

@@ -142,6 +142,7 @@ mod morsel_pipeline_sink;
 mod morsel_two_hop_intersect;
 mod morsel_zero_hop_kit;
 pub(crate) mod named_path;
+pub(crate) mod nearest;
 pub(crate) mod order_basis;
 pub(crate) mod ordered_distinct;
 pub(crate) mod ordered_source;

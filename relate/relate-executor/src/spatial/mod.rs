@@ -577,7 +577,7 @@ fn has_null_argument(vals: &[Value], arity: usize) -> bool {
 /// CRS-family mismatch is null, not a number). The one distance core: the
 /// `point.distance` builtin and the `SpatialSeek::Distance` index seek over
 /// its comparison form both ride it.
-fn distance_between(
+pub(crate) fn distance_between(
     a: &relate_core::PointValue,
     b: &relate_core::PointValue,
 ) -> Result<Option<f64>> {

@@ -98,10 +98,16 @@ impl RowFold for BoundedSink<'_> {
     }
 
     fn window_basis(&self) -> Option<OrderBasis> {
-        if self.container.borrow().is_window() {
-            self.projection.basis().cloned()
-        } else {
-            None
+        let container = self.container.borrow();
+        if !container.is_window() {
+            return None;
+        }
+        let basis = self.projection.basis()?.clone();
+        // A nearest basis narrows the stream to the window's own bound, which
+        // only an untouched window can state.
+        match basis {
+            OrderBasis::Nearest { .. } => Some(basis.with_keep(container.window_keep()?)),
+            other => Some(other),
         }
     }
 

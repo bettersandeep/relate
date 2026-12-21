@@ -467,6 +467,26 @@ pub(super) fn vector_scan_budget(n_ids: usize, dim: usize, limit: usize) -> (Par
     )
 }
 
+/// Rough work units one nearest-scan candidate costs: the point read, the
+/// distance core and the heap offer (REL8-3564), about one exact vector
+/// candidate's fixed cost.
+const NEAREST_CANDIDATE_WORK_UNITS: u64 = 8;
+
+/// Budget for the nearest candidate source's distance passes over `n_ids`
+/// candidates, with the per-worker retained bytes floored at the ledger's
+/// charge quantum so an empty charge never escapes reservation.
+pub(super) fn nearest_scan_budget(n_ids: usize, worker_bytes: u64) -> (ParallelBudget, u64) {
+    let n_ids = u64::try_from(n_ids).unwrap_or(u64::MAX);
+    (
+        ParallelBudget {
+            est_work_units: n_ids.saturating_mul(NEAREST_CANDIDATE_WORK_UNITS),
+            min_chunk: 64,
+            max_chunk: BATCH_ROWS,
+        },
+        worker_bytes.max(relate_core::tokens::CHARGE_QUANTUM_BYTES),
+    )
+}
+
 /// Budget for multi-seed GPM / frontier VLP count walks: each seed performs a
 /// multi-hop traversal, with fine chunks (`min_chunk = 4`, `max_chunk = 256`)
 /// to rebalance skewed reply/reachability trees across workers.

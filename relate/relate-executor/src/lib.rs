@@ -182,6 +182,11 @@ pub use exec::vector::take_vector_companion_reranked_rows;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use exec::vector::take_vector_parallel_scans;
+// The nearest candidate source's serve count (REL8-3564), read by the
+// facade's tests to prove a nearest window narrowed its scan.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use exec::nearest::take_nearest_serves;
 // The filter-first engagement count, read by the facade's differential
 // tests to prove a filtered search took the pre-filtered pass (or, under
 // the deny-list override, provably did not).

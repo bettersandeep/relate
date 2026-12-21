@@ -351,6 +351,18 @@ impl<'k, 'a> WindowState<'k, 'a> {
         }
     }
 
+    /// The entries the window will hold (`skip + limit`) while nothing has
+    /// landed in it yet; `None` once a candidate has entered, when a
+    /// candidate source can no longer be narrowed ahead of it.
+    fn fresh_keep(&self) -> Option<std::num::NonZeroUsize> {
+        match self {
+            Self::Fresh {
+                limit, skip_left, ..
+            } => Some(limit.saturating_add(*skip_left)),
+            Self::Active { .. } => None,
+        }
+    }
+
     fn finish(self) -> Vec<Row> {
         match self {
             Self::Fresh { .. } => Vec::new(),
@@ -524,6 +536,15 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
         match self {
             OutputContainer::Window { window } => window.is_full(),
             OutputContainer::Page { .. } | OutputContainer::Collected { .. } => false,
+        }
+    }
+
+    /// The `skip + limit` entries an untouched top-k window will keep: the
+    /// bound a nearest candidate source narrows its stream to (ADR-0853).
+    pub(crate) fn window_keep(&self) -> Option<std::num::NonZeroUsize> {
+        match self {
+            OutputContainer::Window { window } => window.fresh_keep(),
+            OutputContainer::Page { .. } | OutputContainer::Collected { .. } => None,
         }
     }
 

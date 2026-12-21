@@ -50,7 +50,7 @@ pub(crate) fn ordered_arm(
 fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
     match basis {
         OrderBasis::Property { key, .. } => Some(key),
-        OrderBasis::Id { .. } => None,
+        OrderBasis::Id { .. } | OrderBasis::Nearest { .. } => None,
     }
 }
 
@@ -199,6 +199,15 @@ pub(crate) fn is_ordered_node_scan(
         OrderBasis::Property { .. } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             serves_ordered(graph, node, row, &conjuncts, &basis)
+        }
+        // Nothing arrives in this order, but the walker's start-node loop is
+        // where the narrowed candidate stream is consumed (REL8-3564): a
+        // finished-container rung would project a row per candidate first.
+        OrderBasis::Nearest { var, .. } => {
+            where_clause.is_none()
+                && node.properties.is_none()
+                && node.where_clause.is_none()
+                && row.get_name(&var).is_none()
         }
     }
 }
