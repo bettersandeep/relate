@@ -91,7 +91,8 @@ fn load(conn: &mut Connection, spec: &DatasetSpec) -> Result<(), String> {
         if rows.is_empty() {
             return Ok(());
         }
-        let params = BTreeMap::from([("rows".to_string(), Value::List(std::mem::take(rows).into()))]);
+        let params =
+            BTreeMap::from([("rows".to_string(), Value::List(std::mem::take(rows).into()))]);
         exec(conn, cypher, &params).map(|_| ())
     };
     for (i, pt) in spec.points().enumerate() {
@@ -151,11 +152,16 @@ fn plan_facts(profiled: &QueryResult) -> PlanFacts {
 /// The first difference between the measured rows and the reference rows.
 fn diff_rows(got: &[Vec<Value>], want: &[Vec<Value>]) -> Option<String> {
     if got.len() != want.len() {
-        return Some(format!("row count {} != reference {}", got.len(), want.len()));
+        return Some(format!(
+            "row count {} != reference {}",
+            got.len(),
+            want.len()
+        ));
     }
-    got.iter().zip(want).enumerate().find_map(|(i, (g, w))| {
-        (g != w).then(|| format!("row {i}: {g:?} != reference {w:?}"))
-    })
+    got.iter()
+        .zip(want)
+        .enumerate()
+        .find_map(|(i, (g, w))| (g != w).then(|| format!("row {i}: {g:?} != reference {w:?}")))
 }
 
 struct Timing {
@@ -185,11 +191,7 @@ fn time_query(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<T
     Ok(Timing { samples, rows })
 }
 
-fn measure(
-    conn: &mut Connection,
-    q: &QuerySpec,
-    cfg: &RunConfig,
-) -> Result<QueryReport, String> {
+fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<QueryReport, String> {
     let timing = time_query(conn, q, cfg)?;
     let profiled = exec(conn, &format!("PROFILE {}", q.text), &q.params)?;
     let plan = plan_facts(&profiled);
@@ -232,7 +234,11 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
     load(&mut conn, spec)?;
     let load_ms = t.elapsed().as_secs_f64() * 1000.0;
     let rss_after_load = process_rss_bytes();
-    let counted = exec(&mut conn, "MATCH (p:Place) RETURN count(p) AS n", &BTreeMap::new())?;
+    let counted = exec(
+        &mut conn,
+        "MATCH (p:Place) RETURN count(p) AS n",
+        &BTreeMap::new(),
+    )?;
     if counted.rows.first().and_then(|r| r.first()) != Some(&Value::Int(spec.size as i64)) {
         return Err(format!("{}: loaded count != {}", spec.name(), spec.size));
     }

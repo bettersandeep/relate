@@ -122,8 +122,11 @@ pub enum Distribution {
 }
 
 impl Distribution {
-    pub const ALL: [Distribution; 3] =
-        [Distribution::Uniform, Distribution::Metro, Distribution::Ties];
+    pub const ALL: [Distribution; 3] = [
+        Distribution::Uniform,
+        Distribution::Metro,
+        Distribution::Ties,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -233,9 +236,8 @@ impl PointStream {
         let x = cell(&mut self.rng, d.x);
         let y = cell(&mut self.rng, d.y);
         let levels = self.grid.levels;
-        let z = d
-            .z
-            .map(|range| lerp(range, (self.rng.below(levels) as f64 + 0.5) / levels as f64));
+        let z =
+            d.z.map(|range| lerp(range, (self.rng.below(levels) as f64 + 0.5) / levels as f64));
         GenPoint { x, y, z }
     }
 }
@@ -295,7 +297,8 @@ impl Origins {
             }
             Distribution::Ties => {
                 let g = TiesGrid::of(spec);
-                let centre = |range: (f64, f64)| lerp(range, ((g.side / 2) as f64 + 0.5) / g.side as f64);
+                let centre =
+                    |range: (f64, f64)| lerp(range, ((g.side / 2) as f64 + 0.5) / g.side as f64);
                 let levels = g.levels;
                 GenPoint {
                     x: centre(d.x),

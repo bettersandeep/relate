@@ -52,7 +52,12 @@ struct Args {
     #[arg(long, env = "POINT_NEAREST_SRIDS", value_delimiter = ',', value_parser = parse_srid, default_value = "7203")]
     srids: Vec<Srid>,
     /// Nearest strategy under test.
-    #[arg(long, env = "POINT_NEAREST_STRATEGY", value_enum, default_value = "scan")]
+    #[arg(
+        long,
+        env = "POINT_NEAREST_STRATEGY",
+        value_enum,
+        default_value = "scan"
+    )]
     strategy: Strategy,
     /// The LIMIT values of the core matrix, comma-separated.
     #[arg(long, env = "POINT_NEAREST_KS", value_delimiter = ',', default_values_t = DEFAULT_KS)]
@@ -80,7 +85,11 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     warmup: usize,
     /// Report JSON path. Refuses any path under a `baselines` directory.
-    #[arg(long, env = "POINT_NEAREST_OUT", default_value = "target/point-nearest-loadtest.json")]
+    #[arg(
+        long,
+        env = "POINT_NEAREST_OUT",
+        default_value = "target/point-nearest-loadtest.json"
+    )]
     out: PathBuf,
 }
 
