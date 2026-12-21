@@ -14,7 +14,6 @@ mod index_lookup;
 mod label_set_counts;
 mod pattern_stats;
 mod point;
-mod point_nearest;
 mod poisoned;
 mod prop_capacity;
 mod prop_store;

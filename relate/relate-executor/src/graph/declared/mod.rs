@@ -22,6 +22,8 @@ mod order;
 mod ordered_walk;
 mod point;
 mod point_nearest;
+#[cfg(test)]
+mod point_nearest_tests;
 mod seek;
 mod text;
 
