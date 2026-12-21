@@ -760,6 +760,11 @@ test-zizmor-ratchet:
 test-advisories-new:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_advisories_new.py
 
+## test-repo-policy: scripts/repo_policy.py — drift is reported, an unreadable
+##   setting is never a pass, drift outranks unreadable
+test-repo-policy:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_repo_policy.py
+
 ## test-gitleaks-scan: scripts/gitleaks-scan.sh on a throwaway repository — a
 ##   committed token fails redacted, a clean or empty range passes (skips
 ##   loudly without gitleaks)
@@ -825,7 +830,7 @@ test-load-perf-scripts:
 ## test-scripts: Every scripts/tests suite through one owner — the CI lanes
 ##   run this aggregate; membership is enforced by test_makefile_targets.sh
 test-scripts: test-compare-loadtest test-install-sh test-release-dryrun test-sign-repo-metadata \
-	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-advisories-new test-gitleaks-scan test-nextest-timing-report \
+	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-advisories-new test-repo-policy test-gitleaks-scan test-nextest-timing-report \
 	test-stage-setup-scripts \
 	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts test-api-gate-scripts \
 	test-release-scripts test-front-bench-scripts test-opencode-review-post \

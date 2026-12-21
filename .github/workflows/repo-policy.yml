@@ -1,0 +1,77 @@
+name: Repository policy
+
+# Repository settings as code: the live protection settings of the default
+# branch and the Actions token are compared with .github/repo-policy.json
+# every night, and drift is reported on one issue. Not a PR gate: it reads
+# settings no pull request can change.
+#
+# What the default token can read: the main-branch rules (rulesets). The
+# workflow-token default and classic branch protection need
+# Administration: read, so they come from the secret REPO_POLICY_TOKEN; without
+# it those items are reported UNREADABLE, which fails the run like drift does
+# (scripts/repo_policy.py: exit 1 drift, 2 unreadable). Unknown is never a pass.
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: repo-policy
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    name: Repository policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The reader token and the issue token are different on purpose: the
+      # policy secret is a read-only Administration token and cannot write
+      # issues; the workflow token cannot read Administration settings.
+      - name: Check the settings against the policy
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.REPO_POLICY_TOKEN || github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          rc=0
+          python3 scripts/repo_policy.py --markdown "$RUNNER_TEMP/report.md" || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Report on the one policy issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RC: ${{ steps.check.outputs.rc }}
+          TITLE: Repository policy drift
+        run: |
+          number=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          if [ "$RC" = 0 ]; then
+            [ -n "$number" ] && gh issue close "$number" --comment "Clean run: every item matches .github/repo-policy.json."
+            exit 0
+          fi
+          if [ -z "$number" ]; then
+            gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/report.md"
+          elif ! diff -q <(gh issue view "$number" --json body --jq .body) "$RUNNER_TEMP/report.md" >/dev/null; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/report.md"
+            gh issue comment "$number" --body "The report changed in the run $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID; the body above is current."
+          fi
+
+      - name: Fail the run on drift or unreadable settings
+        if: steps.check.outputs.rc != '0'
+        env:
+          RC: ${{ steps.check.outputs.rc }}
+        run: |
+          echo "::error::repo policy: exit $RC (1 drift, 2 unreadable or unusable); see the report on the issue"
+          exit "$RC"

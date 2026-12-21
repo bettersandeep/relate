@@ -1,0 +1,18 @@
+{
+  "repository": "relatedb/relate",
+  "branch": "main",
+  "rules": {
+    "required_status_checks": [
+      "CI gate"
+    ],
+    "pull_request": true,
+    "deletion": "blocked",
+    "non_fast_forward": "blocked"
+  },
+  "actions": {
+    "default_workflow_permissions": "read"
+  },
+  "write_deploy_keys": [
+    "release-push"
+  ]
+}
