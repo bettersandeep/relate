@@ -38,7 +38,9 @@ fn add(g: &Graph, x: f64, y: f64) -> NodeId {
     id
 }
 
-fn seeded(n: usize, seed: u64) -> (Graph, Vec<(NodeId, (f64, f64))>) {
+type Placed = Vec<(NodeId, (f64, f64))>;
+
+fn seeded(n: usize, seed: u64) -> (Graph, Placed) {
     let g = Graph::default();
     let mut rng = Rng(seed);
     let mut pts = Vec::new();

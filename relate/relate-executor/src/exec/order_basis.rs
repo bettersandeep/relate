@@ -42,7 +42,7 @@ pub(crate) enum OrderBasis {
     Nearest {
         var: SmallName,
         key: SmallName,
-        origin: Expr,
+        origin: Box<Expr>,
     },
 }
 
@@ -197,7 +197,7 @@ fn nearest_basis_of(
         OrderBasis::Nearest {
             var: var.clone(),
             key: key.clone(),
-            origin: origin.clone(),
+            origin: Box::new(origin.clone()),
         }
     })
 }

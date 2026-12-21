@@ -368,7 +368,7 @@ fn edit_point(spec: &DatasetSpec, n: u64) -> Value {
     };
     let d = spec.srid.domain();
     let at = |(lo, hi): (f64, f64), f: f64| {
-        if n % 10 == 0 {
+        if n.is_multiple_of(10) {
             hi + (hi - lo) * (1.0 + f)
         } else {
             lo + (hi - lo) * f

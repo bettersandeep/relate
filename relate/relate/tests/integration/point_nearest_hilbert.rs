@@ -419,7 +419,7 @@ impl Lcg {
 #[test]
 fn random_origins_and_edits_match_the_scan() {
     let mut c = seeded();
-    let mut rng = Lcg(0x3564_71_50);
+    let mut rng = Lcg(0x3564_7150);
     let mut next_i = 800_000;
     for round in 0..60 {
         match rng.next() % 4 {
@@ -450,9 +450,9 @@ fn random_origins_and_edits_match_the_scan() {
         }
         let (x, y) = (rng.coord(), rng.coord());
         let k = [1, 2, 5, 10, 50][(rng.next() % 5) as usize];
-        let tail = if rng.next() % 2 == 0 { ", id" } else { "" };
-        let skip = if rng.next() % 4 == 0 { "SKIP 3 " } else { "" };
-        let filter = if rng.next() % 3 == 0 {
+        let tail = if rng.next().is_multiple_of(2) { ", id" } else { "" };
+        let skip = if rng.next().is_multiple_of(4) { "SKIP 3 " } else { "" };
+        let filter = if rng.next().is_multiple_of(3) {
             "WHERE n.i < 1500 "
         } else {
             ""

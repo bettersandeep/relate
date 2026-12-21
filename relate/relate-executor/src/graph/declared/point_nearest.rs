@@ -597,6 +597,8 @@ mod tests {
         let mut rng = Rng(5);
         let mut st = index_of(500, &mut rng);
         assert_eq!(st.nearest_stats().unwrap().keys, 500);
+        let stats = st.nearest_stats().unwrap();
+        assert_eq!((stats.posted, stats.ghosts), (500, 0));
         super::super::point::point_insert(&mut st, 7, SRID_CARTESIAN_2D, 1.0, 2.0, None);
         assert_eq!(st.nearest_stats().unwrap().keys, 500, "a re-post replaces");
         super::super::point::point_insert(&mut st, 9_000, SRID_CARTESIAN_2D, 1.0e12, 2.0, None);
