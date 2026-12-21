@@ -454,6 +454,73 @@ mod tests {
         assert_eq!(fold_of(3, &[(1.0, 1)]).cutoff(), None);
     }
 
+    /// Per-point cost of the pass's kernel stages, release only:
+    /// `cargo test -p relate-executor --release --lib nearest_kernel_cost -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "microbench: run in release on a quiet box"]
+    fn nearest_kernel_cost() {
+        use relate_test_support::rng::Rng;
+        const N: usize = 2_000_000;
+        let mut rng = Rng(0x3564);
+        let cart: Vec<PointValue> = (0..N)
+            .map(|_| PointValue {
+                srid: 7203,
+                x: rng.unit() * 1e6,
+                y: rng.unit() * 1e6,
+                z: None,
+            })
+            .collect();
+        let geo: Vec<PointValue> = (0..N)
+            .map(|_| PointValue {
+                srid: 4326,
+                x: -2.5 + rng.unit() * 4.3,
+                y: 50.5 + rng.unit() * 2.5,
+                z: None,
+            })
+            .collect();
+        let cart_origin = PointValue { srid: 7203, x: 5e5, y: 5e5, z: None };
+        let geo_origin = PointValue { srid: 4326, x: -0.1, y: 51.5, z: None };
+        let ns = |label: &str, f: &mut dyn FnMut() -> u64| {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                std::hint::black_box(f());
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / N as f64);
+            }
+            println!("{label:<34} {best:>7.2} ns/point (best of 5)");
+        };
+        ns("cartesian distance_between", &mut || {
+            cart.iter()
+                .map(|p| distance_between(p, &cart_origin).unwrap().unwrap().to_bits())
+                .fold(0, |a, b| a ^ b)
+        });
+        ns("geographic distance_between", &mut || {
+            geo.iter()
+                .map(|p| distance_between(p, &geo_origin).unwrap().unwrap().to_bits())
+                .fold(0, |a, b| a ^ b)
+        });
+        for keep in [10usize, 1000] {
+            ns(&format!("cartesian + heap offer keep={keep}"), &mut || {
+                let mut fold = Fold::new(keep);
+                for (i, p) in cart.iter().enumerate() {
+                    let d = distance_between(p, &cart_origin).unwrap().unwrap();
+                    fold.offer(d.to_bits(), i as NodeId);
+                }
+                fold.cutoff().unwrap_or(0)
+            });
+        }
+        let values: Vec<Option<Value>> = cart.iter().map(|p| Some(Value::point(p.clone()))).collect();
+        ns("distance_of over Option<Value>", &mut || {
+            values
+                .iter()
+                .map(|v| match distance_of(v.as_ref(), &cart_origin) {
+                    Distance::Bits(b) => b,
+                    _ => 0,
+                })
+                .fold(0, |a, b| a ^ b)
+        });
+    }
+
     #[test]
     fn non_negative_distance_bits_order_as_the_numbers_do() {
         let ds = [0.0, 1e-300, 0.5, 1.0, 1e300, f64::INFINITY];
