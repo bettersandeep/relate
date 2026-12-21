@@ -1681,7 +1681,7 @@ shown; a flag overrides its variable):
 | `--k LIST` | `POINT_NEAREST_KS` | `1,10,1000` | LIMIT values of the `core/` rows |
 | `--seed N` | `POINT_NEAREST_SEED` | `13668` (`0x3564`) | Generator seed |
 | `--only TEXT` | | all | Keep queries whose name contains TEXT |
-| `--no-point-index` | | index on | Skip `CREATE POINT INDEX` |
+| `--no-point-index` | | index on | Skip `CREATE POINT INDEX` (the baseline for today's behavior: the engine's nearest walk never engages without the index, whatever `--strategy` says; `--strategy` only labels the report and decides `served`) |
 | `--min-time-ms N` | `POINT_NEAREST_MIN_TIME_MS` | `1000` | Keep timing a query until N ms have passed and `--min-iters` runs are done |
 | `--min-iters N` | | `3` | Fewest timed runs per query |
 | `--max-iters N` | | `200` | Most timed runs per query |

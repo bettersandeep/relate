@@ -28,6 +28,8 @@ const MAX_K: usize = 8192;
 /// multiple of `k` (a branch of `k` leaves enqueues its siblings too).
 const MIN_VISITS: usize = 1024;
 const VISITS_PER_K: usize = 16;
+/// Remembered dead leaves that trigger unposting them.
+const PURGE_AT: usize = 256;
 /// Parent bounds shrink by this factor: the engine's scaled norm is not
 /// exactly monotone in the last bit, a lower bound must never exceed it.
 const BOUND_SLACK: f64 = 1.0 - 1e-12;
@@ -67,7 +69,15 @@ impl crate::graph::Graph {
         for _ in 0..REVALIDATION_ROUNDS {
             let leaves = {
                 let st = self.indexes.point_pairs.get(&(lid, kid))?;
-                st.nearest(origin, ask, &found_stale)?
+                let walked = st.nearest(origin, ask, &found_stale);
+                drop(st);
+                match walked {
+                    Some(leaves) => leaves,
+                    None => {
+                        self.remember_stale(lid, kid, found_stale, epoch);
+                        return None;
+                    }
+                }
             };
             let before = found_stale.len();
             let mut ids = Vec::with_capacity(leaves.len());
@@ -91,9 +101,10 @@ impl crate::graph::Graph {
                 ids.sort_unstable();
                 return Some(ids);
             }
-            // Dead leaves hid some of the page: fetch past them, doubling.
-            ask = k + 2 * found_stale.len();
+            // Dead leaves hid some of the page: fetch past them, growing.
+            ask = (ask * 4).max(k + 2 * found_stale.len());
         }
+        self.remember_stale(lid, kid, found_stale, epoch);
         None
     }
 
@@ -114,10 +125,31 @@ impl crate::graph::Graph {
                 st.nearest_stale.insert(id);
             }
         }
+        st.purge_stale_leaves();
     }
 }
 
 impl PointIndex {
+    /// The refresh: once enough dead leaves are remembered, unpost them from
+    /// the tree for good, so a delete-heavy workload costs a bounded number
+    /// of walks, not every walk after it. A dead node that is dirty again may
+    /// be live; it stays until its drain decides.
+    fn purge_stale_leaves(&mut self) {
+        if self.nearest_stale.len() < PURGE_AT {
+            return;
+        }
+        let dead: Vec<NodeId> = self
+            .nearest_stale
+            .iter()
+            .copied()
+            .filter(|id| !self.dirty.contains(id))
+            .collect();
+        for id in dead {
+            self.nearest_stale.remove(&id);
+            super::point_remove_node(self, id);
+        }
+    }
+
     /// Best-first walk. A branch's bound is the engine's norm over the gap
     /// to its box, a leaf's is the engine's distance, so a popped entry is
     /// never beaten by anything still queued. Entries in `skip` are ignored.
@@ -142,6 +174,11 @@ impl PointIndex {
         let mut parent = tree.root();
         loop {
             for child in parent.children() {
+                // A remembered dead leaf costs the loop, not the budget.
+                if matches!(child, RTreeNode::Leaf(leaf) if skip.contains(&leaf.id) || self.nearest_stale.contains(&leaf.id))
+                {
+                    continue;
+                }
                 visited += 1;
                 if visited > max_visits {
                     return None;
@@ -154,9 +191,6 @@ impl PointIndex {
                         axis.max(cartesian_2d_norm(&gap, &pos) * BOUND_SLACK)
                     }
                     RTreeNode::Leaf(leaf) => {
-                        if skip.contains(&leaf.id) || self.nearest_stale.contains(&leaf.id) {
-                            continue;
-                        }
                         let point = PointValue::cartesian_2d(leaf.pos[0], leaf.pos[1]);
                         distance_between(&point, origin).ok()??
                     }

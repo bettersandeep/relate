@@ -373,23 +373,85 @@ fn nearest_point_window_serves_past_many_dead_leaves() {
     let mut conn = connection();
     run(
         &mut conn,
-        "UNWIND range(1,400) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
+        "UNWIND range(1,2000) AS i CREATE (:Place:Plain {i:i,p:point({x:i,y:i})})",
     );
     run(&mut conn, PLACES);
     check_nearest(&mut conn, NEAREST, 3);
-    // The 120 nearest die without a dirty mark; the walk finds them once,
-    // remembers them, and the next run reads the page alone.
+    // The 1500 nearest die without a dirty mark: one walk finds them (or
+    // declines to the scan and remembers them), the refresh unposts them,
+    // and from then on the walk reads the page alone.
     run(
         &mut conn,
-        "MATCH (p:Place) WHERE p.i <= 120 DETACH DELETE p",
+        "MATCH (p:Place) WHERE p.i <= 1500 DETACH DELETE p",
     );
-    check_nearest_within(&mut conn, NEAREST, 3..=400);
+    check_nearest_within(&mut conn, NEAREST, 3..=2000);
     check_nearest(&mut conn, NEAREST, 3);
     run(
         &mut conn,
-        "CREATE (:Place:Plain {i:500, p:point({x:0.0,y:0.5})})",
+        "CREATE (:Place:Plain {i:5000, p:point({x:0.0,y:0.5})})",
     );
     check_nearest_within(&mut conn, NEAREST, 3..=3);
+    // A smaller dead set stays remembered, below the unposting threshold.
+    run(
+        &mut conn,
+        "MATCH (p:Place) WHERE p.i <= 1520 DETACH DELETE p",
+    );
+    check_nearest_within(&mut conn, NEAREST, 3..=100);
+    check_nearest(&mut conn, NEAREST, 3);
+}
+
+#[test]
+fn nearest_point_window_plan_shape_is_one_walk_across_perturbations() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,500) AS i CREATE (:Place:Plain {i:i,p:point({x:i%25,y:i/25})})",
+    );
+    run(
+        &mut conn,
+        "MATCH (p:Place) WHERE p.i % 5 = 0 CREATE (p)-[:NEAR]->(:Hub)",
+    );
+    run(&mut conn, PLACES);
+    let origin = relate::Value::point(relate_core::PointValue::cartesian_2d(3.0, 3.0));
+    let params = BTreeMap::from([
+        ("o".to_string(), origin),
+        ("k".to_string(), relate::Value::Int(3)),
+    ]);
+    // (query, served): served ones read about a page, declined ones the label.
+    let cases = [
+        (NEAREST.to_string(), true),
+        (
+            NEAREST.replace("p.p,point({x:0.0,y:0.0})", "point({x:0.0,y:0.0}),p.p"),
+            true,
+        ),
+        (NEAREST.replace("point({x:0.0,y:0.0})", "$o"), true),
+        (NEAREST.replace("p.p,point({x:0.0,y:0.0})", "$o,p.p"), true),
+        (NEAREST.replace("d, id", "d"), true),
+        (NEAREST.replace("LIMIT 3", "SKIP 4 LIMIT 3"), true),
+        (NEAREST.replace("LIMIT 3", "LIMIT $k"), true),
+        (NEAREST.replace("d, id", "d DESC, id"), false),
+        (NEAREST.replace("d, id", "d, id DESC"), false),
+        (NEAREST.replace("ORDER BY d", "ORDER BY d + 0"), false),
+        (NEAREST.replace(" RETURN", " WHERE p.i > 10 RETURN"), false),
+        (NEAREST.replace(":Place)", ":Place WHERE p.i > 10)"), false),
+        (
+            NEAREST.replace("(p:Place)", "(p:Place)-[:NEAR]->(:Hub)"),
+            false,
+        ),
+        (NEAREST.replace("RETURN", "RETURN DISTINCT"), false),
+    ];
+    for (query, served) in cases {
+        let scan = query.replace(":Place", ":Plain");
+        let expected = run_with_params(&mut conn, &scan, params.clone()).rows;
+        let profiled = run_with_params(&mut conn, &format!("PROFILE {query}"), params.clone());
+        assert_eq!(profiled.rows, expected, "{query}");
+        let reads = common::plan::tree_metric(plan(&profiled), |m| m.reads.node_reads);
+        if served {
+            assert!(reads <= 40, "{query}: {reads}");
+        } else {
+            assert!(reads >= 100, "{query}: {reads}");
+        }
+    }
 }
 
 #[test]

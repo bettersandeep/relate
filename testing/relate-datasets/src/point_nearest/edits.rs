@@ -95,6 +95,23 @@ fn phases(spec: &DatasetSpec) -> Vec<Phase> {
             )],
         },
         bulk((n / 100).max(1), "move-1pct"),
+        // Delete the nodes the previous phase moved next to the origin: dead
+        // leaves exactly where the walk looks.
+        Phase {
+            name: "delete-1pct-nearest",
+            edits: vec![(
+                "UNWIND range(0, $c - 1) AS j MATCH (p:Place) WHERE p.i = j * $step \
+                 DETACH DELETE p"
+                    .to_string(),
+                BTreeMap::from([
+                    ("c".to_string(), Value::Int((n / 100).max(1))),
+                    (
+                        "step".to_string(),
+                        Value::Int((n / (n / 100).max(1)).max(1)),
+                    ),
+                ]),
+            )],
+        },
     ]
 }
 

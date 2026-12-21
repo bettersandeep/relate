@@ -277,7 +277,7 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
         );
         queries.push(r);
     }
-    let edit_probes = if cfg.edits && cfg.point_index {
+    let edit_probes = if cfg.edits {
         super::edits::probe(&mut conn, spec, cfg.strategy)?
     } else {
         Vec::new()
