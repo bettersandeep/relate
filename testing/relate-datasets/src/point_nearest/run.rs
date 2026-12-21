@@ -36,6 +36,8 @@ pub struct RunConfig {
     pub warmup: usize,
     /// Keep only queries whose name contains this.
     pub only: Option<String>,
+    /// Run the edit-then-query probe after the matrix.
+    pub edits: bool,
     pub out: Option<PathBuf>,
     pub repro_command: String,
 }
@@ -55,17 +57,18 @@ impl RunConfig {
             max_iters: 200,
             warmup: 1,
             only: None,
+            edits: false,
             out: None,
             repro_command: String::new(),
         }
     }
 }
 
-fn ms(ns: u64) -> f64 {
+pub(super) fn ms(ns: u64) -> f64 {
     ns as f64 / 1_000_000.0
 }
 
-fn exec(
+pub(super) fn exec(
     conn: &mut Connection,
     cypher: &str,
     params: &BTreeMap<String, Value>,
@@ -136,7 +139,7 @@ fn flatten(node: &PlanNode, out: &mut Vec<String>, facts: &mut PlanFacts) {
     }
 }
 
-fn plan_facts(profiled: &QueryResult) -> PlanFacts {
+pub(super) fn plan_facts(profiled: &QueryResult) -> PlanFacts {
     let mut facts = PlanFacts {
         rows: profiled.rows.len() as u64,
         ..PlanFacts::default()
@@ -150,7 +153,7 @@ fn plan_facts(profiled: &QueryResult) -> PlanFacts {
 }
 
 /// The first difference between the measured rows and the reference rows.
-fn diff_rows(got: &[Vec<Value>], want: &[Vec<Value>]) -> Option<String> {
+pub(super) fn diff_rows(got: &[Vec<Value>], want: &[Vec<Value>]) -> Option<String> {
     if got.len() != want.len() {
         return Some(format!(
             "row count {} != reference {}",
@@ -191,7 +194,12 @@ fn time_query(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<T
     Ok(Timing { samples, rows })
 }
 
-fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<QueryReport, String> {
+fn measure(
+    conn: &mut Connection,
+    q: &QuerySpec,
+    cfg: &RunConfig,
+    label_size: u64,
+) -> Result<QueryReport, String> {
     let timing = time_query(conn, q, cfg)?;
     let profiled = exec(conn, &format!("PROFILE {}", q.text), &q.params)?;
     let plan = plan_facts(&profiled);
@@ -216,7 +224,7 @@ fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<Quer
         p95_ms: ms(lat.p95),
         max_ms: ms(lat.max),
         rows: timing.rows.len(),
-        served: cfg.strategy.served(&plan),
+        served: cfg.strategy.served(&plan, label_size),
         plan,
         oracle: OracleOutcome {
             ok: mismatch.is_none(),
@@ -258,7 +266,7 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
     let load_stamp = super::load_stamp();
     let mut queries = Vec::new();
     for q in matrix(spec, &cfg.ks, cfg.only.as_deref()) {
-        let r = measure(&mut conn, &q, cfg)?;
+        let r = measure(&mut conn, &q, cfg, spec.size)?;
         eprintln!(
             "  {:<34} p50 {:>9.3} ms  p95 {:>9.3} ms  reads {:>9}  oracle {}",
             r.name,
@@ -268,6 +276,15 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
             if r.oracle.ok { "ok" } else { "MISMATCH" }
         );
         queries.push(r);
+    }
+    let edit_probes = if cfg.edits && cfg.point_index {
+        super::edits::probe(&mut conn, spec, cfg.strategy)?
+    } else {
+        Vec::new()
+    };
+    let oracle_in_edits = edit_probes.iter().filter(|e| !e.oracle_ok).count();
+    if oracle_in_edits > 0 {
+        eprintln!("  {oracle_in_edits} edit phases MISMATCHED the reference");
     }
     Ok(DatasetReport {
         name: spec.name(),
@@ -285,6 +302,7 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
         peak_rss_bytes: process_peak_rss_bytes(),
         load_stamp,
         queries,
+        edit_probes,
     })
 }
 
@@ -314,7 +332,12 @@ pub fn run(cfg: &RunConfig) -> Result<Report, String> {
         }
     }
     let all = || datasets.iter().flat_map(|d| d.queries.iter());
-    let oracle_failures = all().filter(|q| !q.oracle.ok).count();
+    let oracle_failures = all().filter(|q| !q.oracle.ok).count()
+        + datasets
+            .iter()
+            .flat_map(|d| d.edit_probes.iter())
+            .filter(|e| !e.oracle_ok)
+            .count();
     let declined_violations = all()
         .filter(|q| q.expect == Expect::Decline && q.served)
         .count();

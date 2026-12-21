@@ -67,6 +67,20 @@ pub struct QueryReport {
     pub oracle: OracleOutcome,
 }
 
+/// One edit phase of the edit-then-query probe (T40).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditProbe {
+    pub phase: String,
+    pub edit_ms: f64,
+    /// The first nearest query after the edit (pays any drain/refresh).
+    pub first_query_ms: f64,
+    pub steady_p50_ms: f64,
+    pub node_reads: u64,
+    pub served: bool,
+    pub oracle_ok: bool,
+    pub mismatch: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatasetReport {
     pub name: String,
@@ -88,6 +102,9 @@ pub struct DatasetReport {
     pub peak_rss_bytes: Option<u64>,
     pub load_stamp: LoadStamp,
     pub queries: Vec<QueryReport>,
+    /// Edit-then-query phases; empty unless `--edits` ran them.
+    #[serde(default)]
+    pub edit_probes: Vec<EditProbe>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

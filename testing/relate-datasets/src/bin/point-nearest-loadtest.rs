@@ -68,6 +68,11 @@ struct Args {
     /// Keep only queries whose name contains this text (e.g. `core/k10/`).
     #[arg(long)]
     only: Option<String>,
+    /// After the matrix, run the edit-then-query probe (Cartesian 2D only):
+    /// moves, a create, a delete and a 1% bulk move, each followed by the
+    /// core nearest query checked against the scan reference.
+    #[arg(long)]
+    edits: bool,
     /// Skip CREATE POINT INDEX (measure the unindexed store).
     #[arg(long)]
     no_point_index: bool,
@@ -102,6 +107,7 @@ fn main() {
     cfg.ks = args.k;
     cfg.seed = args.seed;
     cfg.only = args.only;
+    cfg.edits = args.edits;
     cfg.point_index = !args.no_point_index;
     cfg.min_time_ms = args.min_time_ms;
     cfg.min_iters = args.min_iters.max(1);

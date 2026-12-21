@@ -5,6 +5,7 @@
 //! Reports go to a file the caller names (default under `target/`), never
 //! to `baselines/`.
 
+mod edits;
 pub mod generate;
 pub mod queries;
 pub mod report;

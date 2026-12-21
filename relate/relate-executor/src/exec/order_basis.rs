@@ -63,19 +63,25 @@ pub(super) fn nearest_basis(
     fields: &ProjectionFields<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Option<OrderBasis> {
-    let ([id, distance], [first, second]) = (fields.items, fields.order) else {
+    let ([id, distance], [first, rest @ ..]) = (fields.items, fields.order) else {
         return None;
     };
     if fields.distinct
-        || fields.skip.is_some()
         || fields.group_by.is_some()
         || fields.where_clause.is_some()
         || !first.ascending
-        || !second.ascending
         || !matches!(&first.expr, Expr::Variable(v) if Some(v) == distance.alias.as_ref())
-        || !matches!(&second.expr, Expr::Variable(v) if Some(v) == id.alias.as_ref())
     {
         return None;
+    }
+    // The only tie-break the walk keeps whole is the projected property:
+    // every tie at the cutoff is read, so the window orders them.
+    match rest {
+        [] => {}
+        [second]
+            if second.ascending
+                && matches!(&second.expr, Expr::Variable(v) if Some(v) == id.alias.as_ref()) => {}
+        _ => return None,
     }
     let (var, _) = var_prop(&id.expr)?;
     let args = crate::eval::named_call(&distance.expr, "point.distance", 2)?;
@@ -88,11 +94,18 @@ pub(super) fn nearest_basis(
             return None;
         }
     }
-    let Value::Int(k) = fields.limit?.seek_value(params)? else {
+    let Value::Int(limit) = fields.limit?.seek_value(params)? else {
         return None;
     };
-    let k = usize::try_from(k).ok()?;
-    (k > 0).then(|| OrderBasis::Nearest {
+    let skip = match fields.skip {
+        None => 0,
+        Some(expr) => match expr.seek_value(params)? {
+            Value::Int(skip) => skip,
+            _ => return None,
+        },
+    };
+    let k = usize::try_from(skip.checked_add(limit)?).ok()?;
+    (skip >= 0 && limit > 0).then(|| OrderBasis::Nearest {
         var: var.clone(),
         key: key.clone(),
         origin: Box::new(origin.clone()),
