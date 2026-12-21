@@ -14,7 +14,7 @@ use super::expr_safety::is_bare_node_scan_of;
 use super::order_basis::OrderBasis;
 use super::pattern_policies::RowFold;
 use super::pushdown::{flatten_and_owned, parse_property_bound, BoundSide};
-use crate::graph::{Extremum, OrderedPostedWalk, OrderedWalkStart};
+use crate::graph::{Extremum, NearestWalk, OrderedPostedWalk, OrderedWalkStart};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -50,7 +50,7 @@ pub(crate) fn ordered_arm(
 fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
     match basis {
         OrderBasis::Property { key, .. } => Some(key),
-        OrderBasis::Id { .. } => None,
+        OrderBasis::Id { .. } | OrderBasis::Nearest { .. } => None,
     }
 }
 
@@ -148,6 +148,9 @@ pub(crate) enum StartSource {
     Ids(Vec<NodeId>),
     Walk(OrderedPostedWalk),
     NodeIdWalk(NodeIdWalk),
+    /// A POINT index's nearest points in exact distance order, one tie
+    /// group per chunk (REL8-3564).
+    Nearest(NearestWalk),
 }
 
 impl StartSource {
@@ -163,8 +166,105 @@ impl StartSource {
                 Ok(bucket)
             }
             StartSource::NodeIdWalk(walk) => walk.next_chunk(graph),
+            StartSource::Nearest(walk) => {
+                graph.cancel_tick()?;
+                Ok(graph.base().next_nearest_chunk(walk)?.map(|chunk| chunk.ids))
+            }
         }
     }
+
+    /// Whether a full window may stop once a chunk is done: the chunks of a
+    /// range walk, and of a nearest walk still in index order, each end at
+    /// a bucket boundary no later candidate can tie or beat.
+    pub(crate) fn stops_at_chunk(&self) -> bool {
+        match self {
+            StartSource::Walk(_) => true,
+            StartSource::Nearest(walk) => walk.is_ordered(),
+            StartSource::Ids(_) | StartSource::NodeIdWalk(_) => false,
+        }
+    }
+}
+
+/// The nearest walk that serves `np` in `basis` order, when every fact the
+/// arm needs holds — `None` leaves the clause running exactly as before.
+pub(crate) fn nearest_arm(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> Option<NearestWalk> {
+    // The epoch first: a write that starts after this read moves it, one
+    // that started before is in the window the exactness check refuses.
+    let epoch = graph.base().write_epoch_snapshot();
+    let target = nearest_target(graph, np, row, params, basis)?;
+    graph
+        .base()
+        .nearest_walk(target.pair, &target.origin, graph.snapshot_ts(), epoch)
+}
+
+/// Whether [`nearest_arm`] would serve (no walk built): the whole
+/// eligibility question, so the claim and the arm cannot drift.
+fn serves_nearest(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> bool {
+    nearest_target(graph, np, row, params, basis).is_some()
+}
+
+struct NearestTarget {
+    pair: (relate_names::LabelId, relate_names::PropKeyId),
+    origin: relate_core::PointValue,
+}
+
+/// The shared eligibility of the nearest arm: one bare labelled node scan,
+/// a view that mirrors the base exactly, a finite Cartesian-2D origin, and
+/// a POINT index that posts one keyed point per node of the label.
+fn nearest_target(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> Option<NearestTarget> {
+    let OrderBasis::Nearest { var, key, origin } = basis else {
+        return None;
+    };
+    let ([(label, _)], true, None, None) = (
+        np.labels.as_slice(),
+        np.labels_serve_by_name(),
+        np.properties.as_ref(),
+        np.where_clause.as_ref(),
+    ) else {
+        return None;
+    };
+    if np.variable.as_ref() != Some(var) || row.get_name(var).is_some() {
+        return None;
+    }
+    if !graph.sees_exact_base_stats() {
+        return None;
+    }
+    let Some(Value::Point(origin)) = crate::eval::eval_bound(origin, graph, row, params) else {
+        return None;
+    };
+    if origin.srid != crate::spatial::SRID_CARTESIAN_2D
+        || origin.z.is_some()
+        || !(origin.x.is_finite() && origin.y.is_finite())
+    {
+        return None;
+    }
+    label.with_str(|label| {
+        let lid = graph.base().interned_label_id(label)?;
+        let expected = graph.exact_clean_label_count(lid)?;
+        let pair = key.with_str(|key| graph.base().nearest_pair(label, key, expected))?;
+        Some(NearestTarget {
+            pair,
+            origin: *origin,
+        })
+    })
 }
 
 pub(crate) fn is_ordered_node_scan(
@@ -200,5 +300,6 @@ pub(crate) fn is_ordered_node_scan(
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             serves_ordered(graph, node, row, &conjuncts, &basis)
         }
+        OrderBasis::Nearest { .. } => serves_nearest(graph, node, row, params, &basis),
     }
 }

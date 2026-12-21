@@ -526,6 +526,9 @@ fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 /// re-derived.
 pub(crate) const EARTH_RADIUS_METERS: f64 = 6_378_140.0;
 
+/// The Cartesian 2D coordinate reference system's SRID.
+pub(crate) const SRID_CARTESIAN_2D: i32 = 7203;
+
 /// Great-circle central angle in radians over two `[longitude, latitude]`
 /// pairs in degrees, ignoring any height. The operation order mirrors
 /// Neo4j's `GeographicCalculator.distance` one for one — per-coordinate
@@ -577,7 +580,7 @@ fn has_null_argument(vals: &[Value], arity: usize) -> bool {
 /// CRS-family mismatch is null, not a number). The one distance core: the
 /// `point.distance` builtin and the `SpatialSeek::Distance` index seek over
 /// its comparison form both ride it.
-fn distance_between(
+pub(crate) fn distance_between(
     a: &relate_core::PointValue,
     b: &relate_core::PointValue,
 ) -> Result<Option<f64>> {

@@ -14,7 +14,7 @@ use crate::graph::Extremum;
 
 /// What a start-node or relationship candidate stream is ordered by — the first
 /// sort key of a window the walk may stop once it is full.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum OrderBasis {
     /// `id(var)` ascending (`Min`) or descending (`Max`): the order an
     /// id-ordered node or relationship scan delivers. A full window stops the
@@ -35,13 +35,24 @@ pub(crate) enum OrderBasis {
         key: SmallName,
         direction: Extremum,
     },
+    /// `point.distance(var.key, origin)` ascending, `origin` a row-invariant
+    /// expression: the order a nearest walk over a POINT index delivers its
+    /// tie groups in (REL8-3564). A full window stops the walk after a
+    /// group, where every later candidate is strictly farther.
+    Nearest {
+        var: SmallName,
+        key: SmallName,
+        origin: Expr,
+    },
 }
 
 impl OrderBasis {
     /// The node variable the basis orders.
     pub(crate) fn var(&self) -> &SmallName {
         match self {
-            OrderBasis::Id { var, .. } | OrderBasis::Property { var, .. } => var,
+            OrderBasis::Id { var, .. }
+            | OrderBasis::Property { var, .. }
+            | OrderBasis::Nearest { var, .. } => var,
         }
     }
 }
@@ -77,6 +88,9 @@ pub(crate) fn order_basis_of(
         .map(|k| resolve_projected_order_expr(&k.expr, items, shadowed))
         .collect::<Option<Vec<_>>>()?;
     let first_expr = *resolved.first()?;
+    if let Some(basis) = nearest_basis_of(first_expr, direction, items, &resolved) {
+        return Some(basis);
+    }
     if let Some(var) = id_call_variable(first_expr) {
         return id_basis_of(var, direction, items, &resolved);
     }
@@ -151,6 +165,39 @@ fn property_basis_of(
             var: var.clone(),
             key: key.clone(),
             direction,
+        }
+    })
+}
+
+/// `ORDER BY point.distance(var.key, origin) [, …]` ascending with a
+/// row-invariant `origin` (either argument order). Every projected item and
+/// every other key must be raise-free over the node, or the very distance
+/// call (its failure modes are ruled out by the arm's servability proof:
+/// every node of the label posts one Cartesian-2D point).
+fn nearest_basis_of(
+    first: &Expr,
+    direction: Extremum,
+    items: &[Projection],
+    order: &[&Expr],
+) -> Option<OrderBasis> {
+    if direction != Extremum::Min {
+        return None;
+    }
+    let args = crate::eval::named_call(first, "point.distance", 2)?;
+    let (var, key, origin) = match (var_prop(&args[0]), var_prop(&args[1])) {
+        (Some((var, key)), None) => (var, key, &args[1]),
+        (None, Some((var, key))) => (var, key, &args[0]),
+        _ => return None,
+    };
+    if !crate::eval::bound_is_row_invariant(origin) {
+        return None;
+    }
+    let safe = |expr: &Expr| cannot_fail_over_node(expr, var) || expr == first;
+    (items.iter().all(|item| safe(&item.expr)) && order.iter().all(|k| safe(k))).then(|| {
+        OrderBasis::Nearest {
+            var: var.clone(),
+            key: key.clone(),
+            origin: origin.clone(),
         }
     })
 }

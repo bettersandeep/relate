@@ -86,8 +86,12 @@ pub(crate) struct PointIndex {
     /// Every posted point by node: removal needs the coordinates to unpost
     /// from the tree, the seal reads them, and the residual's non-point
     /// arm falls back to the full posting set.
-    pts: HashMap<NodeId, (i32, f64, f64)>,
+    pub(super) pts: HashMap<NodeId, (i32, f64, f64)>,
     tree: PointTree,
+    /// Hilbert keys of the keyable posted points (REL8-3564, T50).
+    pub(super) nearest: super::point_nearest::NearestKeys,
+    /// What the index posted that has no key (see `KeyCensus`).
+    pub(super) census: super::point_nearest::KeyCensus,
     dirty: HashSet<NodeId>,
     /// Sticky: a posted point carried a negative height. Heights enter the
     /// residual's distance with a +height radial multiplier, so a negative
@@ -149,6 +153,7 @@ impl DrainState for PointIndex {
     }
     fn seal(&mut self) {
         self.tree.seal_from(&self.pts);
+        self.refresh_nearest();
     }
     fn insert(&mut self, id: NodeId, value: &Value) {
         if let Value::Point(p) = value {
@@ -161,7 +166,10 @@ impl DrainState for PointIndex {
 }
 
 fn point_remove_node(st: &mut PointIndex, id: NodeId) {
-    if let Some((_, x, y)) = st.pts.remove(&id) {
+    if let Some((srid, x, y)) = st.pts.remove(&id) {
+        if st.census.unpost(id, srid, x, y) {
+            st.nearest.unpost(id, x, y);
+        }
         if let Some(leaf) = leaf_of(id, x, y) {
             st.tree.remove_leaf(&leaf);
         }
@@ -178,6 +186,10 @@ pub(crate) fn point_insert(
 ) {
     point_remove_node(st, id);
     st.pts.insert(id, (srid, x, y));
+    st.census.post(id, srid, x, y, z);
+    if super::point_nearest::keyable_post(srid, x, y, z) {
+        st.nearest.post(id, x, y);
+    }
     if z.is_some_and(|z| z < 0.0) {
         st.has_negative_height = true;
     }

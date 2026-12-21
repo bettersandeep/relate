@@ -21,6 +21,7 @@ mod joint;
 mod order;
 mod ordered_walk;
 mod point;
+mod point_nearest;
 mod seek;
 mod text;
 
@@ -31,6 +32,7 @@ pub(crate) use order::{Extremum, SpatialSeek, StringSeek};
 #[cfg(test)]
 pub(crate) use ordered_walk::WalkOutcome;
 pub(crate) use ordered_walk::{OrderedPostedWalk, OrderedWalkStart};
+pub(crate) use point_nearest::NearestWalk;
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;
 /// Profile-only: the bench harness drives the point backend directly
