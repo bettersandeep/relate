@@ -44,7 +44,7 @@ pub(crate) enum OrderBasis {
     Nearest {
         var: SmallName,
         key: NamedToken<PropKeyId>,
-        origin: Expr,
+        origin: Box<Expr>,
         keep: Option<std::num::NonZeroUsize>,
     },
 }
@@ -220,7 +220,7 @@ fn nearest_basis_of(
     (items_ok && later_ok).then(|| OrderBasis::Nearest {
         var: var.clone(),
         key,
-        origin: origin.clone(),
+        origin: Box::new(origin.clone()),
         keep: None,
     })
 }
