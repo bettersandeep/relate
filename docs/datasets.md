@@ -1676,7 +1676,7 @@ shown; a flag overrides its variable):
 | `--sizes LIST` | `POINT_NEAREST_SIZES` | `10k` | Dataset sizes, comma-separated |
 | `--distributions LIST` | `POINT_NEAREST_DISTRIBUTIONS` | `uniform,metro,ties` | Point distributions |
 | `--srids LIST` | `POINT_NEAREST_SRIDS` | `7203` | Point SRIDs: 7203, 9157, 4326, 4979 |
-| `--strategy NAME` | `POINT_NEAREST_STRATEGY` | `scan` | Strategy under test; `scan` = today's label scan with the top-k window |
+| `--strategy NAME` | `POINT_NEAREST_STRATEGY` | `scan` | Strategy under test; `scan` = today's label scan with the top-k window; `par-topk` = the batched parallel distance pass that narrows the scan's candidates ahead of the window (engine behavior, always on in this build: the flag only names the report and makes a plan count as served when it reads more than `size` nodes; time `scan` with a binary built before the engine change). Worker count: `RELATE_QUERY_THREADS` |
 | `--k LIST` | `POINT_NEAREST_KS` | `1,10,1000` | LIMIT values of the `core/` rows |
 | `--seed N` | `POINT_NEAREST_SEED` | `13668` (`0x3564`) | Generator seed |
 | `--only TEXT` | | all | Keep queries whose name contains TEXT |
