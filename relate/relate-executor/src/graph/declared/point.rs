@@ -162,6 +162,10 @@ impl DrainState for PointIndex {
     }
     fn remove_node(&mut self, id: NodeId) {
         point_remove_node(self, id);
+        self.note_removed(id);
+    }
+    fn reconcile_live(&mut self, id: NodeId, live: Option<&Value>) {
+        self.note_live(id, live);
     }
 }
 

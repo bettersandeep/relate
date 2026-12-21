@@ -259,7 +259,7 @@ fn nearest_target(
     }
     label.with_str(|label| {
         let lid = graph.base().interned_label_id(label)?;
-        let expected = graph.exact_clean_label_count(lid)?;
+        let expected = graph.exact_live_label_count(lid)?;
         let pair = key.with_str(|key| graph.base().nearest_pair(label, key, expected))?;
         Some(NearestTarget {
             pair,

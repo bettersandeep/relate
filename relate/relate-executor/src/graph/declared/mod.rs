@@ -179,6 +179,26 @@ impl Graph {
         Self::mark_dirty(&self.indexes.point_pairs, lid, kid, id);
     }
 
+    /// Dirty-mark the POINT pairs a tombstoned node's labels and keys
+    /// cover, so the drain restates it (a ghost: posted, no live version).
+    /// A no-op while no POINT index exists.
+    pub(super) fn declared_dirty_point_dying(
+        &self,
+        labels: &[LabelId],
+        keys: &[PropKeyId],
+        id: NodeId,
+    ) {
+        if self.indexes.point_pairs.is_empty() {
+            return;
+        }
+        let star = self.indexes.star_label_id;
+        for lid in labels.iter().copied().chain(std::iter::once(star)) {
+            for &kid in keys {
+                Self::mark_dirty(&self.indexes.point_pairs, lid, kid, id);
+            }
+        }
+    }
+
     fn mark_dirty<St: DrainState, K: Eq + std::hash::Hash + Copy>(
         pairs: &CoreMap<(K, PropKeyId), St>,
         lid: K,

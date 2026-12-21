@@ -567,6 +567,9 @@ impl Graph {
         // exist, so no later walk could report them (`token_changes`'
         // "what a seam reports"; `delete_rel`'s report is the twin).
         self.note_changed_labels(dying_labels.iter().copied());
+        // T50: the POINT index's nearest source counts live postings, so
+        // a tombstone re-posts the node's pairs (the drain marks it a ghost).
+        self.declared_dirty_point_dying(&dying_labels, &dying_keys, id);
         self.note_changed_keys(dying_keys);
         // ADR-0595: the tombstone's dying buckets — the labels the
         // record carried, or the empty-label bucket when it carried

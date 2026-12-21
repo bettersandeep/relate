@@ -52,6 +52,22 @@ impl ExecGraph<'_> {
         )
     }
 
+    /// Exact live node count of label `lid` at this view when it reads the
+    /// base's latest published state unchanged (the stats are then exact,
+    /// tombstones and all); `None` for any other view. Unlike
+    /// [`Self::exact_clean_label_count`] it does not require the label
+    /// bucket itself to be free of stale postings.
+    pub(crate) fn exact_live_label_count(&self, lid: LabelId) -> Option<usize> {
+        if !self.sees_exact_base_stats() {
+            return None;
+        }
+        let label_name = self.base.label_name(lid).to_string();
+        let exact = self
+            .base
+            .windowed_stats_count(|| self.sees_exact_base_stats(), CountProbe::Label(label_name))?;
+        usize::try_from(exact).ok()
+    }
+
     /// Exact live member count of interned label `lid` when every entry in
     /// `label_index[lid]` is guaranteed live at this snapshot (no unreclaimed
     /// tombstones or relabels, no active write scratch, and exact base stats

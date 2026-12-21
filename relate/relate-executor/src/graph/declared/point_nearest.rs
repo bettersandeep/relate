@@ -90,6 +90,11 @@ pub(super) struct KeyCensus {
     /// The ones that are Cartesian-2D and finite but carry a height: their
     /// removal cannot recompute that from `pts`, so they are listed.
     height_conflicts: HashSet<NodeId>,
+    /// Posted ids whose live version carries no point: deleted nodes, or
+    /// nodes that lost the label or the value. Postings are a superset of
+    /// the truth (every version, ADR-0018), so these linger until a GC;
+    /// the walk skips them, and servability discounts them.
+    ghosts: HashSet<NodeId>,
 }
 
 impl KeyCensus {
@@ -183,9 +188,20 @@ impl NearestKeys {
     }
 
     #[cfg(test)]
-    pub(super) fn stats(&self) -> Option<(usize, usize)> {
+    fn stats(&self) -> Option<(usize, usize)> {
         self.built().map(|k| (k.set.len(), k.out_of_extent))
     }
+}
+
+/// The counters the tests read.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct NearestStats {
+    pub(crate) keys: usize,
+    pub(crate) clamped: usize,
+    pub(crate) posted: usize,
+    pub(crate) ghosts: usize,
+    pub(crate) unkeyed: usize,
 }
 
 /// A distance as an ordering key: distances are non-negative, so the bit
@@ -499,12 +515,38 @@ impl PointIndex {
         }
     }
 
+    /// Every posted point is keyed, and the live ones are exactly the
+    /// label's nodes (so none holds a null or foreign value the walk
+    /// would never meet).
     fn nearest_servable(&self, expected: usize) -> bool {
         self.census.unkeyed == 0
-            && self
-                .nearest
-                .built()
-                .is_some_and(|k| k.set.len() == self.pts.len() && self.pts.len() == expected)
+            && self.nearest.built().is_some_and(|k| {
+                k.set.len() == self.pts.len()
+                    && self.pts.len().checked_sub(self.census.ghosts.len()) == Some(expected)
+            })
+    }
+
+    /// `id`'s live version holds no point (see [`KeyCensus::ghosts`]).
+    pub(super) fn note_live(&mut self, id: NodeId, live: Option<&Value>) {
+        if !matches!(live, Some(Value::Point(_))) && self.pts.contains_key(&id) {
+            self.census.ghosts.insert(id);
+        }
+    }
+
+    /// `id`'s postings were dropped: it is no longer a ghost.
+    pub(super) fn note_removed(&mut self, id: NodeId) {
+        self.census.ghosts.remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nearest_stats(&self) -> Option<NearestStats> {
+        self.nearest.stats().map(|(keys, clamped)| NearestStats {
+            keys,
+            clamped,
+            posted: self.pts.len(),
+            ghosts: self.census.ghosts.len(),
+            unkeyed: self.census.unkeyed,
+        })
     }
 
     fn nearest_keys(&self) -> Option<&Keys> {

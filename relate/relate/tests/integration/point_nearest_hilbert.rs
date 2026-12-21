@@ -154,10 +154,10 @@ fn every_perturbation_of_the_shape_lands_on_the_same_source() {
         "MATCH (n:LABEL) RETURN n.i AS id, point.distance(n.p, $o) AS d \
          ORDER BY point.distance(n.p, $o), id LIMIT 10",
         // clause WHERE
-        "MATCH (n:LABEL) WHERE n.i % 7 = 0 RETURN n.i AS id, point.distance(n.p, $o) AS d \
+        "MATCH (n:LABEL) WHERE n.i < 500 RETURN n.i AS id, point.distance(n.p, $o) AS d \
          ORDER BY d, id LIMIT 10",
         // inline WHERE
-        "MATCH (n:LABEL WHERE n.i % 7 = 0) RETURN n.i AS id, point.distance(n.p, $o) AS d \
+        "MATCH (n:LABEL WHERE n.i < 500) RETURN n.i AS id, point.distance(n.p, $o) AS d \
          ORDER BY d, id LIMIT 10",
         // unselective filter
         "MATCH (n:LABEL) WHERE n.i >= 0 RETURN n.i AS id, point.distance(n.p, $o) AS d \
@@ -165,7 +165,7 @@ fn every_perturbation_of_the_shape_lands_on_the_same_source() {
     ];
     let args = params(&[("o", point_param(33.3, 66.6))]);
     for template in shapes {
-        let wanted = if template.contains("% 7") {
+        let wanted = if template.contains("< 500") {
             Reads::AtMost(node_count() / 2)
         } else {
             SERVED
@@ -269,22 +269,34 @@ fn edit_both(c: &mut relate::Connection, template: &str) {
 #[test]
 fn edits_keep_the_walk_served_and_exact() {
     let mut c = seeded();
+    eprintln!("step 1");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // insert near the origin, in range
+    eprintln!("step 2");
     edit_both(&mut c, "CREATE (:LABEL {i: 900001, p: point({x: 20.0, y: 20.0})})");
+    eprintln!("step 3");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // insert far outside the extent (clamped to an edge cell)
+    eprintln!("step 4");
     edit_both(&mut c, "CREATE (:LABEL {i: 900002, p: point({x: -1.0e7, y: 1.0e7})})");
+    eprintln!("step 5");
     edit_both(&mut c, "CREATE (:LABEL {i: 900003, p: point({x: 19.5, y: 20.5})})");
+    eprintln!("step 6");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // move a node (set-prop) next to the origin, and one away from it
+    eprintln!("step 7");
     edit_both(&mut c, "MATCH (n:LABEL {i: 1500}) SET n.p = point({x: 20.1, y: 20.1})");
+    eprintln!("step 8");
     edit_both(&mut c, "MATCH (n:LABEL {i: 100000 + 1}) SET n.p = point({x: 0.0, y: 0.0})");
+    eprintln!("step 9");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // delete the current nearest ones
+    eprintln!("step 10");
     edit_both(&mut c, "MATCH (n:LABEL) WHERE n.i IN [900001, 900003, 1500] DETACH DELETE n");
+    eprintln!("step 11");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
     // a query from the clamped corner
+    eprintln!("step 12");
     check(
         &mut c,
         "MATCH (n:LABEL) RETURN n.i AS id, point.distance(n.p, point({x: -1.0e7, y: 1.0e7})) AS d \
@@ -292,10 +304,14 @@ fn edits_keep_the_walk_served_and_exact() {
         SERVED,
     );
     // making one point unkeyable (a geographic value) declines, still exact
+    eprintln!("step 13");
     edit_both(&mut c, "MATCH (n:LABEL {i: 77}) SET n.p = point({longitude: 1.0, latitude: 2.0})");
+    eprintln!("step 14");
     check(&mut c, NEAREST_TO_CENTRE, Reads::Scan);
     // and putting it back serves again
+    eprintln!("step 15");
     edit_both(&mut c, "MATCH (n:LABEL {i: 77}) SET n.p = point({x: 21.0, y: 21.0})");
+    eprintln!("step 16");
     check(&mut c, NEAREST_TO_CENTRE, SERVED);
 }
 
@@ -324,12 +340,12 @@ fn an_explicit_transaction_sees_its_own_writes() {
     let mut c = seeded();
     // The view is not the committed base inside a write scratch: the arm
     // declines and the scan reads the transaction's own writes.
-    run(&mut c, "BEGIN");
+    c.begin().expect("begin");
     run(&mut c, "CREATE (:Near {i: 777001, p: point({x: 20.0, y: 20.0})})");
     let t = NEAREST_TO_CENTRE.replace("LABEL", "Near");
     let got = run(&mut c, &t);
     assert_eq!(got.rows[0][0], Value::Int(777001));
-    run(&mut c, "ROLLBACK");
+    c.rollback().expect("rollback");
 }
 
 /// A tiny deterministic generator, so the randomized rounds replay.
@@ -391,7 +407,7 @@ fn random_origins_and_edits_match_the_scan() {
         let k = [1, 2, 5, 10, 50][(rng.next() % 5) as usize];
         let tail = if rng.next() % 2 == 0 { ", id" } else { "" };
         let skip = if rng.next() % 4 == 0 { "SKIP 3 " } else { "" };
-        let filter = if rng.next() % 3 == 0 { "WHERE n.i % 3 = 0 " } else { "" };
+        let filter = if rng.next() % 3 == 0 { "WHERE n.i < 1500 " } else { "" };
         let q = format!(
             "MATCH (n:LABEL) {filter}RETURN n.i AS id, point.distance(n.p, point({{x: {x:?}, y: {y:?}}})) \
              AS d ORDER BY d{tail} {skip}LIMIT {k}"
