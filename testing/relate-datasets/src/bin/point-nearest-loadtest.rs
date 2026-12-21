@@ -71,6 +71,10 @@ struct Args {
     /// Skip CREATE POINT INDEX (measure the unindexed store).
     #[arg(long)]
     no_point_index: bool,
+    /// Edits of each kind (insert, set-prop, delete) to time after the
+    /// queries; 0 skips. A tenth of the inserts land outside the domain.
+    #[arg(long, env = "POINT_NEAREST_EDITS", default_value_t = 200)]
+    edits: usize,
     /// Keep timing a query until this many milliseconds have passed (and
     /// `--min-iters` runs are done).
     #[arg(long, env = "POINT_NEAREST_MIN_TIME_MS", default_value_t = 1000)]
@@ -102,6 +106,7 @@ fn main() {
     cfg.ks = args.k;
     cfg.seed = args.seed;
     cfg.only = args.only;
+    cfg.edits = args.edits;
     cfg.point_index = !args.no_point_index;
     cfg.min_time_ms = args.min_time_ms;
     cfg.min_iters = args.min_iters.max(1);

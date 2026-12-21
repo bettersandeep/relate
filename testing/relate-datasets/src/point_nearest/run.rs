@@ -36,6 +36,8 @@ pub struct RunConfig {
     pub warmup: usize,
     /// Keep only queries whose name contains this.
     pub only: Option<String>,
+    /// Edits of each kind to time after the queries (0 = none).
+    pub edits: usize,
     pub out: Option<PathBuf>,
     pub repro_command: String,
 }
@@ -55,6 +57,7 @@ impl RunConfig {
             max_iters: 200,
             warmup: 1,
             only: None,
+            edits: 200,
             out: None,
             repro_command: String::new(),
         }
@@ -191,7 +194,12 @@ fn time_query(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<T
     Ok(Timing { samples, rows })
 }
 
-fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<QueryReport, String> {
+fn measure(
+    conn: &mut Connection,
+    q: &QuerySpec,
+    cfg: &RunConfig,
+    size: u64,
+) -> Result<QueryReport, String> {
     let timing = time_query(conn, q, cfg)?;
     let profiled = exec(conn, &format!("PROFILE {}", q.text), &q.params)?;
     let plan = plan_facts(&profiled);
@@ -216,7 +224,7 @@ fn measure(conn: &mut Connection, q: &QuerySpec, cfg: &RunConfig) -> Result<Quer
         p95_ms: ms(lat.p95),
         max_ms: ms(lat.max),
         rows: timing.rows.len(),
-        served: cfg.strategy.served(&plan),
+        served: cfg.strategy.served(&plan, size),
         plan,
         oracle: OracleOutcome {
             ok: mismatch.is_none(),
@@ -258,7 +266,7 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
     let load_stamp = super::load_stamp();
     let mut queries = Vec::new();
     for q in matrix(spec, &cfg.ks, cfg.only.as_deref()) {
-        let r = measure(&mut conn, &q, cfg)?;
+        let r = measure(&mut conn, &q, cfg, spec.size)?;
         eprintln!(
             "  {:<34} p50 {:>9.3} ms  p95 {:>9.3} ms  reads {:>9}  oracle {}",
             r.name,
@@ -269,6 +277,11 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
         );
         queries.push(r);
     }
+    let edits = if cfg.edits > 0 && cfg.point_index {
+        Some(measure_edits(&mut conn, spec, cfg)?)
+    } else {
+        None
+    };
     Ok(DatasetReport {
         name: spec.name(),
         srid: spec.srid.code(),
@@ -285,6 +298,7 @@ fn run_dataset(spec: &DatasetSpec, cfg: &RunConfig) -> Result<DatasetReport, Str
         peak_rss_bytes: process_peak_rss_bytes(),
         load_stamp,
         queries,
+        edits,
     })
 }
 
@@ -297,6 +311,7 @@ pub fn run(cfg: &RunConfig) -> Result<Report, String> {
             return Err("refusing to write a report under baselines/ (CI-owned, ADR-0071)".into());
         }
     }
+    cfg.strategy.configure();
     let started = super::load_stamp();
     let mut datasets = Vec::new();
     for &srid in &cfg.srids {
@@ -340,4 +355,113 @@ pub fn run(cfg: &RunConfig) -> Result<Report, String> {
         ));
     }
     Ok(report)
+}
+
+/// A deterministic point near `spec`'s domain: every tenth is far outside it
+/// (the clamping path), the rest inside.
+fn edit_point(spec: &DatasetSpec, n: u64) -> Value {
+    let mix = |salt: u64| {
+        let mut z = (n ^ salt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z ^= z >> 29;
+        z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let d = spec.srid.domain();
+    let at = |(lo, hi): (f64, f64), f: f64| {
+        if n % 10 == 0 {
+            hi + (hi - lo) * (1.0 + f)
+        } else {
+            lo + (hi - lo) * f
+        }
+    };
+    Value::point(PointValue {
+        srid: spec.srid.code(),
+        x: at(d.x, mix(1)),
+        y: at(d.y, mix(2)),
+        z: d.z.map(|r| r.0 + (r.1 - r.0) * mix(3)),
+    })
+}
+
+fn timed_per_op(ops: usize, mut each: impl FnMut(usize) -> Result<(), String>) -> Result<f64, String> {
+    let t = Instant::now();
+    for i in 0..ops {
+        each(i)?;
+    }
+    Ok(t.elapsed().as_secs_f64() * 1e6 / ops as f64)
+}
+
+/// Time inserts, point updates and deletes after the seal, then re-check
+/// the dense-origin nearest query against its scan reference.
+fn measure_edits(
+    conn: &mut Connection,
+    spec: &DatasetSpec,
+    cfg: &RunConfig,
+) -> Result<EditReport, String> {
+    let ops = cfg.edits;
+    let none = BTreeMap::new();
+    let ids = exec(
+        conn,
+        &format!("MATCH (p:Place) RETURN id(p) AS id ORDER BY id LIMIT {}", 3 * ops),
+        &none,
+    )?;
+    let ids: Vec<i64> = ids
+        .rows
+        .iter()
+        .filter_map(|r| match r.first() {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    if ids.len() < 3 * ops {
+        return Err(format!("{}: too few nodes to time {ops} edits", spec.name()));
+    }
+    let bind = |pairs: Vec<(&str, Value)>| {
+        pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let insert_us = timed_per_op(ops, |i| {
+        let n = spec.size + i as u64;
+        let params = bind(vec![
+            ("i", Value::Int(n as i64)),
+            ("p", edit_point(spec, n)),
+        ]);
+        exec(conn, "CREATE (:Place {i: $i, p: $p})", &params).map(|_| ())
+    })?;
+    let set_prop_us = timed_per_op(ops, |i| {
+        let params = bind(vec![
+            ("id", Value::Int(ids[i])),
+            ("p", edit_point(spec, 10_000_000 + i as u64)),
+        ]);
+        exec(
+            conn,
+            "MATCH (p:Place) WHERE id(p) = $id SET p.p = $p",
+            &params,
+        )
+        .map(|_| ())
+    })?;
+    let delete_us = timed_per_op(ops, |i| {
+        let params = bind(vec![("id", Value::Int(ids[ops + i]))]);
+        exec(
+            conn,
+            "MATCH (p:Place) WHERE id(p) = $id DETACH DELETE p",
+            &params,
+        )
+        .map(|_| ())
+    })?;
+    let probe = matrix(spec, &[10], Some("core/k10/literal/dense"))
+        .into_iter()
+        .next()
+        .ok_or("no dense k10 query to re-check after the edits")?;
+    let after = measure(conn, &probe, cfg, spec.size)?;
+    Ok(EditReport {
+        ops,
+        insert_us,
+        set_prop_us,
+        delete_us,
+        served_after: after.served,
+        oracle_ok_after: after.oracle.ok,
+        node_reads_after: after.plan.node_reads,
+    })
 }

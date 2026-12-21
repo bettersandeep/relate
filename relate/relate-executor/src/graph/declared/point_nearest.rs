@@ -39,6 +39,14 @@ use super::point::PointIndex;
 use crate::graph::{Extremum, Graph, LabelIdRange};
 
 use crate::spatial::SRID_CARTESIAN_2D;
+/// Diagnostic switch (experiment): `RELATE_POINT_NEAREST=off` builds no keys
+/// and serves no nearest walk, leaving the pre-T50 path — the scan baseline
+/// the harness measures against. Read once.
+fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RELATE_POINT_NEAREST").map_or(true, |v| v != "off"))
+}
+
 /// A cube holding at most this many keys is scanned, not split.
 const LEAF_KEYS: usize = 16;
 /// Out-of-extent posts that trigger a rebuild, as one per this many keys.
@@ -240,6 +248,9 @@ impl Graph {
         key: &str,
         expected: usize,
     ) -> Option<(LabelId, PropKeyId)> {
+        if !enabled() {
+            return None;
+        }
         let pair = self.string_pair_id(label, key)?;
         if !self.drain_pair(&self.indexes.point_pairs, pair.0, pair.1) {
             return None;
@@ -480,6 +491,9 @@ impl PointIndex {
     /// Rebuild the keys when never built or when the extent policy says
     /// the data outgrew them.
     pub(super) fn refresh_nearest(&mut self) {
+        if !enabled() {
+            return;
+        }
         if matches!(self.nearest, NearestKeys::Unbuilt) || self.nearest.wants_rebuild() {
             self.nearest.build(&self.pts, &self.census);
         }

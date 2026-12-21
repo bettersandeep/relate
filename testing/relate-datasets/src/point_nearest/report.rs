@@ -88,6 +88,24 @@ pub struct DatasetReport {
     pub peak_rss_bytes: Option<u64>,
     pub load_stamp: LoadStamp,
     pub queries: Vec<QueryReport>,
+    /// Per-statement cost of edits after the seal, and the nearest query
+    /// re-checked afterwards.
+    pub edits: Option<EditReport>,
+}
+
+/// What timed edits cost, and whether the nearest query still serves and
+/// still equals the scan afterwards.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditReport {
+    /// Statements of each kind.
+    pub ops: usize,
+    pub insert_us: f64,
+    pub set_prop_us: f64,
+    pub delete_us: f64,
+    /// The inserts' coordinates: a tenth lie outside the loaded domain.
+    pub served_after: bool,
+    pub oracle_ok_after: bool,
+    pub node_reads_after: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

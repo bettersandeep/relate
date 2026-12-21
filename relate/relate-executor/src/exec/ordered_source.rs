@@ -233,11 +233,12 @@ fn nearest_target(
     let OrderBasis::Nearest { var, key, origin } = basis else {
         return None;
     };
-    let ([(label, _)], true, None, None) = (
+    // An inline `WHERE` is a residual filter like a clause `WHERE`: the
+    // window counts only rows that pass it, so it never touches the order.
+    let ([(label, _)], true, None) = (
         np.labels.as_slice(),
         np.labels_serve_by_name(),
         np.properties.as_ref(),
-        np.where_clause.as_ref(),
     ) else {
         return None;
     };
