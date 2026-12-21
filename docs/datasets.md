@@ -1676,7 +1676,8 @@ shown; a flag overrides its variable):
 | `--sizes LIST` | `POINT_NEAREST_SIZES` | `10k` | Dataset sizes, comma-separated |
 | `--distributions LIST` | `POINT_NEAREST_DISTRIBUTIONS` | `uniform,metro,ties` | Point distributions |
 | `--srids LIST` | `POINT_NEAREST_SRIDS` | `7203` | Point SRIDs: 7203, 9157, 4326, 4979 |
-| `--strategy NAME` | `POINT_NEAREST_STRATEGY` | `scan` | Strategy under test; `scan` = today's label scan with the top-k window |
+| `--strategy NAME` | `POINT_NEAREST_STRATEGY` | `scan` | Strategy under test; `scan` = today's label scan with the top-k window, `rtree` = best-first R*-tree nearest walk (served = plan read far fewer nodes than the label holds) |
+| `--edits` | | off | After the matrix, run the edit-then-query probe (7203 only): unrelated write, move 1, move 100, create, delete, move 1%, delete the 1% nearest; each followed by the core k=10 query, oracle-checked, reporting edit ms, first-query ms, steady p50 and whether it was served |
 | `--k LIST` | `POINT_NEAREST_KS` | `1,10,1000` | LIMIT values of the `core/` rows |
 | `--seed N` | `POINT_NEAREST_SEED` | `13668` (`0x3564`) | Generator seed |
 | `--only TEXT` | | all | Keep queries whose name contains TEXT |
@@ -1700,7 +1701,9 @@ after the index, peak RSS (process high-water, cumulative across the
 datasets of one process), a per-dataset load stamp, and per query: `min`,
 `p50`, `p95`, `max` in ms over `iterations`, `rows`, `plan` (operators
 pre-order, chosen kernel rung, node reads, db hits from PROFILE), `served`
-and `oracle` (`ok`, `reference_ms`, `mismatch`). The top level carries
+and `oracle` (`ok`, `reference_ms`, `mismatch`); with `--edits`, per dataset
+`edit_probes` (`phase`, `edit_ms`, `first_query_ms`, `steady_p50_ms`,
+`node_reads`, `served`, `oracle_ok`, `mismatch`). The top level carries
 `oracle_failures` and `declined_violations`. Numbers from a shared machine
 are shape checks; compare runs only on a quiet host with matching load
 stamps.
