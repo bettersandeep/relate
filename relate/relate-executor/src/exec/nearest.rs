@@ -151,7 +151,8 @@ fn distance_of(value: Option<&Value>, origin: &PointValue) -> Distance {
         return Distance::Null;
     };
     match distance_between(point, origin) {
-        Ok(Some(d)) if d >= 0.0 => Distance::Bits(d.to_bits()),
+        // `d + 0.0` turns a negative zero into the zero the bit order ranks first.
+        Ok(Some(d)) if d >= 0.0 => Distance::Bits((d + 0.0).to_bits()),
         Ok(None) => Distance::Null,
         Ok(Some(_)) | Err(_) => Distance::Unusable,
     }
@@ -202,7 +203,7 @@ fn nearest_fold(
     key: &NamedToken<PropKeyId>,
     origin: &PointValue,
     keep: usize,
-) -> Result<Fold> {
+) -> Result<Option<Fold>> {
     let (budget, per_worker) = nearest_scan_budget(ids.len(), worker_bytes(keep));
     let fold_chunk = |graph: &ExecGraph<'_>,
                       chunk: &[NodeId],
@@ -253,15 +254,18 @@ fn nearest_fold(
     )?;
     if let Some(fold) = merged {
         note_pool_pass(&key.0.to_string());
-        return Ok(fold);
+        return Ok(Some(fold));
     }
-    let _charge = WorkspaceCharge::retain_with(|| per_worker)?;
+    // A pool too tight for the pass's own state leaves the answer to the scan.
+    let Some(_charge) = WorkspaceCharge::try_retain_with(|| per_worker) else {
+        return Ok(None);
+    };
     let mut fold = Fold::new(keep);
     let mut scratch = Vec::with_capacity(BATCH_ROWS);
     for chunk in ids.chunks(BATCH_ROWS) {
         fold_chunk(ctx.graph, chunk, &mut fold, &mut scratch)?;
     }
-    Ok(fold)
+    Ok(Some(fold))
 }
 
 /// Pass two: every id of `ids` at distance `<= cutoff`, `None` past
@@ -339,7 +343,9 @@ fn tied_survivors(
     let ties = match merged {
         Some(ties) => ties,
         None => {
-            let _charge = WorkspaceCharge::retain_with(|| per_worker)?;
+            let Some(_charge) = WorkspaceCharge::try_retain_with(|| per_worker) else {
+                return Ok(None);
+            };
             let mut ties = Ties::default();
             let mut scratch = Vec::with_capacity(BATCH_ROWS);
             for chunk in ids.chunks(BATCH_ROWS) {
@@ -378,7 +384,9 @@ pub(crate) fn narrow(
         return Ok(ids);
     };
     let ctx = ExecCtx::new(graph, params);
-    let fold = nearest_fold(ctx, &ids, key, &origin, keep.get())?;
+    let Some(fold) = nearest_fold(ctx, &ids, key, &origin, keep.get())? else {
+        return Ok(ids);
+    };
     // The pass read every candidate's point: PROFILE counts those reads
     // beside the funnel's own listing of the same nodes.
     crate::ctx::count_node_reads(ids.len() as u64);
