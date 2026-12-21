@@ -12,6 +12,7 @@ pub mod loadtest;
 pub mod memory;
 pub mod memory_controls;
 pub mod memory_shape;
+pub mod point_nearest;
 pub mod processing_graph;
 pub mod report;
 pub(crate) mod serve_child;
