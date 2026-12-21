@@ -61,6 +61,27 @@ fn note_serve(key: &str) {
 #[cfg(not(feature = "test-hooks"))]
 fn note_serve(_key: &str) {}
 
+#[cfg(feature = "test-hooks")]
+static NEAREST_POOL_PASSES: crate::graph::build_counter::SharedCounter =
+    crate::graph::build_counter::SharedCounter::new();
+
+/// Take the number of distance passes over the key property `key` that ran
+/// on the morsel pool, resetting it — the test seam behind the
+/// off-by-default `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn take_nearest_pool_passes(key: &str) -> u64 {
+    NEAREST_POOL_PASSES.take(key)
+}
+
+#[cfg(feature = "test-hooks")]
+fn note_pool_pass(key: &str) {
+    NEAREST_POOL_PASSES.bump(key);
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn note_pool_pass(_key: &str) {}
+
 /// One worker's fold: the `keep` smallest `(distance bits, id)` pairs, the
 /// smallest distance it had to drop, and the facts that make it decline.
 struct Fold {
@@ -191,9 +212,17 @@ fn nearest_fold(
         let mut unusable = false;
         let mut non_null = 0u64;
         let mut hits = Vec::new();
-        for_each_distance(graph, chunk, key, origin, scratch, &mut unusable, |id, bits| {
-            hits.push((bits, id));
-        })?;
+        for_each_distance(
+            graph,
+            chunk,
+            key,
+            origin,
+            scratch,
+            &mut unusable,
+            |id, bits| {
+                hits.push((bits, id));
+            },
+        )?;
         for (bits, id) in hits {
             non_null += 1;
             fold.offer(bits, id);
@@ -223,6 +252,7 @@ fn nearest_fold(
         },
     )?;
     if let Some(fold) = merged {
+        note_pool_pass(&key.0.to_string());
         return Ok(fold);
     }
     let _charge = WorkspaceCharge::retain_with(|| per_worker)?;
@@ -267,11 +297,19 @@ fn tied_survivors(
      -> Result<()> {
         let mut unusable = false;
         let mut found = Vec::new();
-        for_each_distance(graph, chunk, key, origin, scratch, &mut unusable, |id, bits| {
-            if bits <= cutoff {
-                found.push(id);
-            }
-        })?;
+        for_each_distance(
+            graph,
+            chunk,
+            key,
+            origin,
+            scratch,
+            &mut unusable,
+            |id, bits| {
+                if bits <= cutoff {
+                    found.push(id);
+                }
+            },
+        )?;
         // The first pass saw every distance and found none unusable.
         debug_assert!(!unusable);
         ties.absorb(found);
@@ -341,6 +379,9 @@ pub(crate) fn narrow(
     };
     let ctx = ExecCtx::new(graph, params);
     let fold = nearest_fold(ctx, &ids, key, &origin, keep.get())?;
+    // The pass read every candidate's point: PROFILE counts those reads
+    // beside the funnel's own listing of the same nodes.
+    crate::ctx::count_node_reads(ids.len() as u64);
     let Some(cutoff) = fold.cutoff() else {
         return Ok(ids);
     };
@@ -348,6 +389,7 @@ pub(crate) fn narrow(
         return Ok(ids);
     }
     let mut survivors: Vec<NodeId> = if fold.dropped_min == cutoff {
+        crate::ctx::count_node_reads(ids.len() as u64);
         match tied_survivors(ctx, &ids, key, &origin, cutoff)? {
             Some(tied) => tied,
             None => return Ok(ids),
@@ -362,4 +404,59 @@ pub(crate) fn narrow(
         .into_iter()
         .filter(|id| survivors.binary_search(id).is_ok())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold_of(keep: usize, offers: &[(f64, NodeId)]) -> Fold {
+        let mut fold = Fold::new(keep);
+        for &(d, id) in offers {
+            fold.offer(d.to_bits(), id);
+        }
+        fold
+    }
+
+    #[test]
+    fn a_full_heap_reports_its_cutoff_and_what_it_turned_away() {
+        let fold = fold_of(2, &[(3.0, 1), (1.0, 2), (2.0, 3), (5.0, 4)]);
+        assert_eq!(fold.cutoff(), Some(2.0f64.to_bits()));
+        // 3.0 was evicted and 5.0 never entered: the smaller is reported.
+        assert_eq!(fold.dropped_min, 3.0f64.to_bits());
+    }
+
+    #[test]
+    fn a_tie_at_the_cutoff_that_lost_on_id_is_reported() {
+        let fold = fold_of(2, &[(1.0, 5), (2.0, 6), (2.0, 7)]);
+        assert_eq!(fold.cutoff(), Some(2.0f64.to_bits()));
+        assert_eq!(fold.dropped_min, fold.cutoff().unwrap());
+    }
+
+    #[test]
+    fn merging_keeps_the_best_keep_and_the_smallest_dropped() {
+        let mut a = fold_of(3, &[(1.0, 1), (4.0, 2), (6.0, 3)]);
+        let b = fold_of(3, &[(2.0, 4), (3.0, 5), (9.0, 6), (9.5, 7)]);
+        a.merge(b);
+        let mut kept: Vec<_> = a
+            .heap
+            .iter()
+            .map(|&(bits, id)| (f64::from_bits(bits), id))
+            .collect();
+        kept.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        assert_eq!(kept, vec![(1.0, 1), (2.0, 4), (3.0, 5)]);
+        assert_eq!(a.dropped_min, 4.0f64.to_bits());
+        assert_eq!(a.non_null, 0, "the offers, not the folds, count non-nulls");
+    }
+
+    #[test]
+    fn a_heap_below_its_keep_has_no_cutoff() {
+        assert_eq!(fold_of(3, &[(1.0, 1)]).cutoff(), None);
+    }
+
+    #[test]
+    fn non_negative_distance_bits_order_as_the_numbers_do() {
+        let ds = [0.0, 1e-300, 0.5, 1.0, 1e300, f64::INFINITY];
+        assert!(ds.windows(2).all(|w| w[0].to_bits() < w[1].to_bits()));
+    }
 }

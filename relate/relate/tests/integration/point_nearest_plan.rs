@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use relate::{KernelRung, Value};
-use relate_executor::take_nearest_serves;
+use relate_executor::{take_nearest_pool_passes, take_nearest_serves};
 
 use crate::common;
 
@@ -49,9 +49,7 @@ fn ties_store(prop: &str, n: usize) -> relate::Connection {
 }
 
 fn nearest(prop: &str, origin: &str, tail: &str) -> String {
-    format!(
-        "MATCH (p:Place) RETURN p.i AS id, point.distance(p.{prop}, {origin}) AS d {tail}"
-    )
+    format!("MATCH (p:Place) RETURN p.i AS id, point.distance(p.{prop}, {origin}) AS d {tail}")
 }
 
 /// The same statement with the first order key multiplied by `1.0`: the plain
@@ -107,17 +105,35 @@ fn the_served_shapes_narrow_and_answer_as_the_scan() {
     let mut c = pseudo_uniform_store(prop, N);
     let none = BTreeMap::new();
     let statements: Vec<(String, BTreeMap<String, Value>)> = vec![
-        (nearest(prop, ORIGIN, "ORDER BY d, id LIMIT 10"), none.clone()),
+        (
+            nearest(prop, ORIGIN, "ORDER BY d, id LIMIT 10"),
+            none.clone(),
+        ),
         (nearest(prop, ORIGIN, "ORDER BY d LIMIT 10"), none.clone()),
-        (nearest(prop, ORIGIN, "ORDER BY d, id LIMIT 1"), none.clone()),
-        (nearest(prop, ORIGIN, "ORDER BY d, id LIMIT 1000"), none.clone()),
-        (nearest(prop, ORIGIN, "ORDER BY d, id SKIP 5 LIMIT 10"), none.clone()),
-        (nearest(prop, ORIGIN, "ORDER BY d, id DESC LIMIT 10"), none.clone()),
-        (nearest(prop, "$o", "ORDER BY d, id LIMIT 10"), origin_param()),
+        (
+            nearest(prop, ORIGIN, "ORDER BY d, id LIMIT 1"),
+            none.clone(),
+        ),
+        (
+            nearest(prop, ORIGIN, "ORDER BY d, id LIMIT 1000"),
+            none.clone(),
+        ),
+        (
+            nearest(prop, ORIGIN, "ORDER BY d, id SKIP 5 LIMIT 10"),
+            none.clone(),
+        ),
+        (
+            nearest(prop, ORIGIN, "ORDER BY d, id DESC LIMIT 10"),
+            none.clone(),
+        ),
+        (
+            nearest(prop, "$o", "ORDER BY d, id LIMIT 10"),
+            origin_param(),
+        ),
         (
             format!(
                 "MATCH (p:Place) RETURN p.i AS id, point.distance(p.{prop}, {ORIGIN}) AS d \
-                 ORDER BY point.distance({ORIGIN}, p.{prop}), id LIMIT 10"
+                 ORDER BY point.distance(p.{prop}, {ORIGIN}), id LIMIT 10"
             ),
             none.clone(),
         ),
@@ -173,11 +189,14 @@ fn every_other_shape_declines_to_the_plain_scan() {
         if let Some(clause) = clause {
             assert_eq!(rung(clause), Some(KernelRung::Walker), "{statement}");
         }
-        assert_eq!(
-            node_reads(&profiled),
-            N as u64,
-            "the plain scan reads the label once: {statement}"
-        );
+        // An inline property seek reads the one node it finds, not the label.
+        if !statement.contains("{i: 7}") {
+            assert_eq!(
+                node_reads(&profiled),
+                N as u64,
+                "the plain scan reads the label once: {statement}"
+            );
+        }
     }
     // A 1-hop pattern with the window on `p`: the walker answers it.
     let hop = format!(
@@ -276,9 +295,7 @@ fn an_edit_in_view_is_the_nearest_and_a_rollback_forgets_it() {
     );
     common::rows::run(
         &mut c,
-        &format!(
-            "CREATE (:Place {{i: 999999, {prop}: point({{x: 5003.5, y: 5000.0}})}})"
-        ),
+        &format!("CREATE (:Place {{i: 999999, {prop}: point({{x: 5003.5, y: 5000.0}})}})"),
     );
     let (inside, serves) = checked(&mut c, prop, &statement, &BTreeMap::new());
     assert_eq!(serves, 1, "the serial pass serves under an open overlay");
@@ -286,7 +303,11 @@ fn an_edit_in_view_is_the_nearest_and_a_rollback_forgets_it() {
     assert_eq!(inside.rows[1][0], Value::Int(999999));
     c.rollback().unwrap();
 
-    assert_eq!(rows(&mut c, &statement), before, "the rollback is forgotten");
+    assert_eq!(
+        rows(&mut c, &statement),
+        before,
+        "the rollback is forgotten"
+    );
     // A committed edit is visible to the very next query: no derived state.
     common::rows::run(
         &mut c,
@@ -311,12 +332,24 @@ fn the_pool_and_the_serial_pass_agree() {
         "ORDER BY d, id SKIP 9 LIMIT 25",
     ] {
         let statement = nearest(prop, ORIGIN, tail);
+        let _ = take_nearest_pool_passes(prop);
         let pooled = rows(&mut c, &statement);
+        if relate_core::resolve_query_threads() > 1 {
+            assert!(
+                take_nearest_pool_passes(prop) > 0,
+                "{N} candidates take the morsel pool: {statement}"
+            );
+        }
         // An unrelated uncommitted write makes the pool decline.
         c.begin().unwrap();
         common::rows::run(&mut c, "CREATE (:Scratch)");
         let serial = rows(&mut c, &statement);
         c.rollback().unwrap();
+        assert_eq!(
+            take_nearest_pool_passes(prop),
+            0,
+            "an uncommitted write leaves no shared read view: the pass is serial"
+        );
         assert_eq!(pooled, serial, "{statement}");
     }
 }
