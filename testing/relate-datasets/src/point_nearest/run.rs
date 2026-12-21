@@ -97,7 +97,7 @@ fn load(conn: &mut Connection, spec: &DatasetSpec) -> Result<(), String> {
     };
     for (i, pt) in spec.points().enumerate() {
         let i = i as u64;
-        let hub = if i % NEAR_EVERY == 0 {
+        let hub = if i.is_multiple_of(NEAR_EVERY) {
             ((i / NEAR_EVERY) as i64) % HUBS
         } else {
             -1
