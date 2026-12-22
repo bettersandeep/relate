@@ -608,19 +608,10 @@ fn null_group(
     Ok(Some(()))
 }
 
-/// The one off-spelling vocabulary every on-by-default engine switch reads:
-/// `off`, `0`, `false` or `no`, case-insensitive, whitespace tolerated.
-fn off_spelling(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false" | "no"
-        )
-    })
-}
-
 fn index_distinct_count_env_enabled() -> bool {
-    !off_spelling(std::env::var("RELATE_INDEX_DISTINCT_COUNT").ok().as_deref())
+    !crate::vector_config::off_spelling(
+        std::env::var("RELATE_INDEX_DISTINCT_COUNT").ok().as_deref(),
+    )
 }
 
 #[cfg(test)]
