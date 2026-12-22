@@ -499,7 +499,7 @@ fn assemble(
             field.stats.merge(built.stats);
         }
     }
-    Corpus { docs, fields }
+    Corpus::new(docs, fields)
 }
 
 #[cfg(test)]

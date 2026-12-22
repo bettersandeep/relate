@@ -641,10 +641,7 @@ mod tests {
     use crate::fulltext_corpus::Analyzer;
 
     fn empty_corpus(docs: Vec<i64>) -> Corpus {
-        Corpus {
-            docs,
-            fields: Vec::new(),
-        }
+        Corpus::new(docs, Vec::new())
     }
 
     /// The cache's answer without its provenance, for the tests that pin

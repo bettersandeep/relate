@@ -397,6 +397,7 @@ impl CorpusField {
 #[cfg_attr(test, derive(PartialEq, Eq))]
 #[derive(Debug)]
 pub(crate) struct Corpus {
+    ids_strictly_ascending: bool,
     pub(crate) docs: Vec<i64>,
     /// The index's fields in definition order — the field order every
     /// scan and its score sums read, so the posting-driven scores add
@@ -405,12 +406,28 @@ pub(crate) struct Corpus {
 }
 
 impl Corpus {
+    pub(crate) fn new(docs: Vec<i64>, fields: Vec<CorpusField>) -> Self {
+        // Relationship enumeration need not be ordered. Check once per
+        // immutable corpus, without changing any posting's document index.
+        let ids_strictly_ascending = docs.is_sorted_by(|a, b| a < b);
+        Self {
+            docs,
+            fields,
+            ids_strictly_ascending,
+        }
+    }
+
+    pub(crate) fn can_probe_ids(&self) -> bool {
+        self.ids_strictly_ascending
+    }
+
     /// The posting document index of the entity `id`, `None` when the corpus
     /// does not carry it. The boundary between the corpus's `i64` entity ids
     /// and the `u32` document index its postings use — owned here, behind the
-    /// build's one `u32` document-count guarantee. Binary search: a node
-    /// corpus lists its documents in ascending id order.
+    /// build's one `u32` document-count guarantee. Requires ascending unique ids
+    /// (guaranteed for nodes; see [`Self::can_probe_ids`] for relationships).
     pub(crate) fn doc_index(&self, id: i64) -> Option<u32> {
+        debug_assert!(self.can_probe_ids());
         let at = self.docs.binary_search(&id).ok()?;
         Some(u32::try_from(at).expect("a corpus document index is a u32"))
     }

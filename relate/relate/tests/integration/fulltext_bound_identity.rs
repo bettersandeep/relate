@@ -324,6 +324,42 @@ fn the_pre_bound_repro_reads_postings_once_not_once_per_widening_pass() {
     assert_eq!(postings_read(&mut c, &full, query_param("common")), 4096);
 }
 
+#[test]
+fn relationship_allowlist_probes_live_ids_and_preserves_ties() {
+    let mut c = common::fixtures::gated_connection(&[PreviewFeature::HybridSearch]);
+    c.query("UNWIND range(1, 64) AS i CREATE ()-[:FtMsg {t: 'common text'}]->()")
+        .unwrap();
+    c.query("CREATE FULLTEXT INDEX ft_msg FOR ()-[r:FtMsg]-() ON EACH [r.t]")
+        .unwrap();
+    c.query("CALL db.awaitIndexes()").unwrap();
+    let statement = |filter: &str| {
+        format!(
+            "MATCH ()-[r:FtMsg]->() SEARCH r IN (FULLTEXT INDEX ft_msg FOR $q {filter} LIMIT 64) \
+         SCORE AS s RETURN id(r) AS id, s"
+        )
+    };
+    let params = query_param("common");
+    let before = common::rows::answer_bits(&mut c, &statement(""), &params);
+    assert_eq!(before.len(), 64);
+    let deleted = before[5].0;
+    c.query(&format!(
+        "MATCH ()-[r:FtMsg]->() WHERE id(r) = {deleted} DELETE r"
+    ))
+    .unwrap();
+    let oracle = common::rows::answer_bits(&mut c, &statement(""), &params);
+    assert_eq!(oracle.len(), 63);
+    let (a, b) = (oracle[7].0, oracle[62].0);
+    for ids in [vec![b], vec![b, deleted, a, b], vec![deleted, 9000]] {
+        let stmt = statement(&format!("WHERE id(r) IN {ids:?}"));
+        let expected = narrowed(&oracle, &ids, 0, 64);
+        assert_eq!(common::rows::answer_bits(&mut c, &stmt, &params), expected);
+        assert_eq!(
+            postings_read(&mut c, &stmt, params.clone()),
+            expected.len() as u64
+        );
+    }
+}
+
 /// The vector twin: the same shapes against a vector index over the same
 /// nodes return the same entity set (the scores differ, the membership
 /// semantics do not).

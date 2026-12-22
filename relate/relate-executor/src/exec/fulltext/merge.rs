@@ -198,7 +198,7 @@ pub(super) fn rank_streamed(
     // narrows every cursor to its documents; how much that saves per source
     // shape is `Source::restricted_to`'s own statement.
     let ScanSource { corpus, delta } = source;
-    let allowed = allowed_docs(corpus, detail, filters);
+    let allowed = allowed_docs(corpus, filters);
     if allowed.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }

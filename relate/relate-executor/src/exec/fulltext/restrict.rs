@@ -15,14 +15,12 @@
 
 use crate::exec::search_filters::{id_allowlist, PreparedSearchFilter};
 use crate::fulltext_corpus::Corpus;
-use crate::redo::IndexDetailSpec;
 use relate_core::Value;
 use relate_ir::{SearchClause, SearchKind, SearchSpec};
-use relate_model::EntityKind;
 
 /// The ascending corpus document indexes of the allowlist's members, `None`
-/// when the scan should enumerate: no identity filter, a relationship index
-/// (its documents are not kept in id order), or an allowlist not smaller
+/// when the scan should enumerate: no identity filter, ids not strictly
+/// ascending in document order, or an allowlist not smaller
 /// than the corpus (the enumeration is the cheaper pass). Members the corpus
 /// does not carry — another label's nodes, deleted or never-existing ids —
 /// contribute no document, exactly as the per-candidate gate would never
@@ -30,17 +28,12 @@ use relate_model::EntityKind;
 /// document, so the restriction can only narrow.
 pub(super) fn allowed_docs(
     corpus: &Corpus,
-    detail: &IndexDetailSpec,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Option<Vec<u32>> {
-    if detail.entity_kind() != EntityKind::Node {
+    if !corpus.can_probe_ids() {
         return None;
     }
     let allowed = id_allowlist(filters).filter(|ids| ids.len() < corpus.docs.len())?;
-    debug_assert!(
-        corpus.docs.is_sorted(),
-        "a node corpus lists its documents in ascending id order"
-    );
     let mut docs: Vec<u32> = allowed
         .iter()
         .filter_map(|&id| corpus.doc_index(id))
@@ -57,8 +50,8 @@ pub(super) fn allowed_docs(
 /// never restricted — its unfiltered rank feeds the fused score — and a
 /// vector source keeps its widening: the approximate companion's ranking is
 /// a property of the window it serves. A relationship id restricts the gate
-/// (and stops the widening) the same way; only a node index probes its
-/// postings ([`allowed_docs`]), a relationship index enumerates.
+/// (and stops the widening) the same way; both kinds probe postings when
+/// their corpus supports it ([`allowed_docs`]).
 pub(crate) fn pre_bound_id(search: &SearchClause, bound: &Value) -> Option<i64> {
     let SearchSpec::Index(index) = &search.spec else {
         return None;
@@ -70,5 +63,19 @@ pub(crate) fn pre_bound_id(search: &SearchClause, bound: &Value) -> Option<i64> 
         Value::Node(node) => Some(node.id),
         Value::Relationship(rel) => Some(rel.id),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relationship_allowlist_falls_back_without_strict_id_order() {
+        let filters = [PreparedSearchFilter::Ids { ids: [7].into() }];
+        for ids in [vec![7, 1, 9], vec![1, 7, 7]] {
+            let corpus = Corpus::new(ids, Vec::new());
+            assert_eq!(allowed_docs(&corpus, &filters), None);
+        }
     }
 }

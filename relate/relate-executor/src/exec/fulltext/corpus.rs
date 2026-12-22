@@ -493,9 +493,9 @@ mod tests {
         let corpus = |property: &str, token: &str| {
             let mut tp = TermPostings::default();
             tp.push_doc(0, [0]);
-            Corpus {
-                docs: vec![1],
-                fields: vec![CorpusField::new(
+            Corpus::new(
+                vec![1],
+                vec![CorpusField::new(
                     Arc::from(property),
                     FieldStats {
                         docs: 1,
@@ -505,7 +505,7 @@ mod tests {
                         postings: HashMap::from([(token.to_string(), tp)]),
                     },
                 )],
-            }
+            )
         };
         // The token is retained twice: in the dictionary and in the (charged-up-front)
         // prefix directory.
@@ -537,9 +537,9 @@ mod tests {
                     ((*term).to_string(), tp)
                 })
                 .collect();
-            Corpus {
-                docs: vec![1],
-                fields: vec![CorpusField::new(
+            Corpus::new(
+                vec![1],
+                vec![CorpusField::new(
                     Arc::from("name"),
                     FieldStats {
                         docs: 1,
@@ -549,7 +549,7 @@ mod tests {
                         postings,
                     },
                 )],
-            }
+            )
         };
         let corpus = build(&["lampa", "lampb", "lampc", "other"]);
         let field = &corpus.fields[0];
