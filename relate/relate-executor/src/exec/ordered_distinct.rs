@@ -9,17 +9,16 @@
 use std::num::NonZeroUsize;
 
 use relate_core::Result;
-use relate_ir::{is_key, is_not_null_guard, Clause};
+use relate_ir::{is_key, Clause};
 use relate_names::SmallName;
 
 use super::classification::ProjectionKind;
-use super::index_aggregates::RangeWindow;
 use super::ladder_facts::{LadderFacts, LadderRun, MatchClauseInputs};
 use super::match_consumer::sink_shape;
 use super::order::resolve_page_bounds;
 use super::order_basis::{order_basis_of, OrderBasis};
-use super::ordered_source::{ordered_arm, with_ordered_target};
-use super::pushdown::flatten_and_owned;
+use super::ordered_source::with_ordered_target;
+use super::pushdown::{flatten_and_owned, RangeWindow};
 use super::scope::shadowed_names;
 use super::sink::{finish_match_row, SinkProjection};
 use crate::ctx::ExecCtx;
@@ -91,34 +90,24 @@ pub(super) fn facet_page(
     let Some(want) = bounds.window() else {
         return Ok(None);
     };
-    // Every member of a key must pass or fail together. Use both
-    // bounds: a starting cursor alone cannot exclude the far endpoint.
-    let bounds: Vec<_> = conjuncts
-        .iter()
-        .filter(|c| !is_not_null_guard(c, var, key))
-        .collect();
-    let walk = if bounds.is_empty() {
-        ordered_arm(ctx.graph, node, row, &conjuncts, ctx.params, &basis)
-    } else {
-        with_ordered_target(
-            ctx.graph,
-            node,
-            row,
-            &conjuncts,
-            &basis,
-            |label, property, direction| {
-                let window = RangeWindow::from_conjuncts(var, key, &bounds, ctx.params)?;
-                ctx.graph.base().ordered_posted_walk_in_window(
-                    label,
-                    property,
-                    direction,
-                    ctx.graph.snapshot_ts(),
-                    &window.lower,
-                    &window.upper,
-                )
-            },
-        )
-    };
+    let walk = with_ordered_target(
+        ctx.graph,
+        node,
+        row,
+        &conjuncts,
+        &basis,
+        |label, property, direction| {
+            let window = RangeWindow::from_filter_conjuncts(var, key, &conjuncts, ctx.params)?;
+            ctx.graph.base().ordered_posted_walk_in_window(
+                label,
+                property,
+                direction,
+                ctx.graph.snapshot_ts(),
+                &window.lower,
+                &window.upper,
+            )
+        },
+    );
     let Some(walk) = walk else {
         return Ok(None);
     };
