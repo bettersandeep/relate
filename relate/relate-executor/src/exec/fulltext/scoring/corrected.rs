@@ -1,7 +1,7 @@
 //! The corrected posting stream (ADR-0973): one exact term's stale list read
 //! through a delta overlay ([`super::super::delta`]).
 
-use super::super::delta::AddedPosting;
+use super::super::delta::{AddedPosting, TermDelta};
 use super::bm25_score;
 use crate::fulltext_corpus::{DocTfIter, FieldStats};
 
@@ -42,6 +42,7 @@ impl Iterator for SkipEdited<'_> {
 /// document positions, scored with the corrected figures. (The two heads are
 /// kept by hand: `Peekable` would make the source invariant in its lifetime.)
 pub(in super::super) struct CorrectedList<'a> {
+    pub(super) df: usize,
     stale: SkipEdited<'a>,
     stale_head: Option<(u32, u32)>,
     fresh: std::vec::IntoIter<AddedPosting>,
@@ -52,12 +53,12 @@ pub(in super::super) struct CorrectedList<'a> {
 
 impl<'a> CorrectedList<'a> {
     /// `stale` is the field's stored list for the term (`None` when the stale
-    /// field has none), `edited` the overlay's edited documents, `fresh`
-    /// their new entries for the term.
+    /// field has none), `edited` the overlay's edited documents, `term`
+    /// the corrected frequency and their new entries.
     pub(in super::super) fn new(
         stale: Option<DocTfIter<'a>>,
         edited: &'a [u32],
-        fresh: Vec<AddedPosting>,
+        term: TermDelta,
         scoring: Scoring,
         stat: &'a FieldStats,
     ) -> Self {
@@ -67,15 +68,29 @@ impl<'a> CorrectedList<'a> {
             at: 0,
         };
         let stale_head = stale.next();
-        let mut fresh = fresh.into_iter();
+        let mut fresh = term.added.into_iter();
         let fresh_head = fresh.next();
         Self {
+            df: term.df,
             stale,
             stale_head,
             fresh,
             fresh_head,
             scoring,
             stat,
+        }
+    }
+    pub(super) fn seek_ge(&mut self, target: u32) {
+        if self.stale_head.is_some_and(|(doc, _)| doc < target) {
+            self.stale.base.seek_ge(target);
+            self.stale_head = self.stale.next();
+        }
+        if self.fresh_head.is_some_and(|entry| entry.doc < target) {
+            let skip = self
+                .fresh
+                .as_slice()
+                .partition_point(|entry| entry.doc < target);
+            self.fresh_head = self.fresh.nth(skip);
         }
     }
 }

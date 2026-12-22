@@ -232,7 +232,8 @@ impl<'a> Source<'a> {
         match self {
             Source::Weighted { df, .. } => Some(*df),
             Source::Restricted(restricted) => restricted.seekable_df(),
-            Source::Union(_) | Source::Phrase(_) | Source::Corrected(_) => None,
+            Source::Corrected(list) => Some(list.df),
+            Source::Union(_) | Source::Phrase(_) => None,
         }
     }
 
@@ -244,9 +245,9 @@ impl<'a> Source<'a> {
     pub(super) fn next_ge(&mut self, target: u32) -> (Option<(u32, f64)>, u64) {
         match self {
             Source::Weighted { postings, .. } => postings.seek_ge(target),
+            Source::Corrected(list) => list.seek_ge(target),
             // Lazily merged or allowlist-narrowed: read up to the target.
-            Source::Union(_) | Source::Phrase(_) | Source::Corrected(_) | Source::Restricted(_) => {
-            }
+            Source::Union(_) | Source::Phrase(_) | Source::Restricted(_) => {}
         }
         let mut yielded = 0;
         let mut found = None;
@@ -489,13 +490,14 @@ fn corrected_sources<'a>(
         let postings = stat.postings.get(&alternative.term);
         let corrected = delta.term(postings, &alternative.term);
         if corrected.df > 0 {
+            let idf = bm25_idf(n, corrected.df as f64);
             out.push(Source::Corrected(CorrectedList::new(
                 postings.map(TermPostings::doc_tf_iter),
                 delta.docs(),
-                corrected.added,
+                corrected,
                 Scoring {
                     weight: alternative.weight,
-                    idf: bm25_idf(n, corrected.df as f64),
+                    idf,
                     avgdl,
                 },
                 stat,

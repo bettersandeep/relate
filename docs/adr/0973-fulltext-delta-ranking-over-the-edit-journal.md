@@ -121,3 +121,11 @@ merge, and a refresh policy.
   exactly as before.
 - No ranking, score, ordering, API or flag change; PROFILE and the plan
   document gain one key, documented on every surface that lists the group.
+
+## Later references
+
+- [ADR-1032](./1032-fulltext-delta-source-seeks.md): the corrected (delta)
+  source is seekable, so a delta serve may take the leapfrog join. It
+  replaces this ADR's item 3 sentence "The delta source is not seekable, so
+  a delta serve takes the sequential merge rather than the leapfrog join";
+  the rest of this ADR stands.

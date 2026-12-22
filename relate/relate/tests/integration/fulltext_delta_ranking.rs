@@ -95,6 +95,30 @@ fn a_hit_after_an_edit_is_a_delta_serve_with_no_rebuild() {
     assert_eq!(builds(LABEL, &["title", "body"]), 0);
 }
 
+#[test]
+fn sparse_and_seeks_across_edited_and_stale_postings() {
+    for edits in [1, 16, 17] {
+        let (_db, mut c) = seeded("FtDeltaSeek", "ft_delta_seek", 256);
+        let stmt = search("ft_delta_seek", "FtDeltaSeek");
+        warm_then_edit(&mut c, &stmt, &["FtDeltaSeek"], &format!(
+            "MATCH (n:FtDeltaSeek) WHERE n.id >= 100 AND n.id < {} SET n.body = CASE WHEN n.id = 100 THEN 'common common w115' ELSE 'common replacement' END",
+            100 + edits
+        ));
+        // The edit adds w115 at 100 and, for a long enough journal, removes it at 115.
+        for (term, hits) in [
+            ("body:common AND body:w115", if edits == 1 { 2 } else { 1 }),
+            ("body:common AND body:w240", 1),
+        ] {
+            let scan = facts(&mut c, &stmt, term);
+            assert_eq!(scan.corpus_delta, u64::from(edits <= 16), "{scan:?}");
+            assert_eq!(scan.postings_read, 2 * hits, "{scan:?}");
+            let ranked = answer(&mut c, &stmt, &q(term));
+            assert_eq!(ranked.len() as u64, hits);
+            assert_eq!(ranked, oracle(&mut c, &stmt, &q(term)));
+        }
+    }
+}
+
 const ELIGIBLE: &[&str] = &[
     "needle",
     "common",
