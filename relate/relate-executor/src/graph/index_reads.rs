@@ -131,15 +131,29 @@ pub(super) fn pair_stats<St: CountedIndex>(
     pairs.get(pair).map(|st| st.reads().stats())
 }
 
+/// Count one lookup on `(lid, kid)` in `pairs`, for a serve site that holds
+/// ids and no index guard (the ordered walks, the extremum and fold reads, an
+/// `IN` seek, the nearest walk). A pair that vanished is not counted.
+fn record_pair_read<St: CountedIndex>(
+    pairs: &super::CoreMap<(LabelId, PropKeyId), St>,
+    lid: LabelId,
+    kid: PropKeyId,
+) {
+    if let Some(st) = pairs.get(&(lid, kid)) {
+        st.record_read();
+    }
+}
+
 impl Graph {
-    /// Count one lookup served by the declared range index over `(lid,
-    /// kid)`, for a serve site that holds ids and no index guard (the
-    /// ordered walks, the extremum and fold reads, an `IN` seek). A pair
-    /// that vanished is not counted.
+    /// Count one lookup served by the declared range index over `(lid, kid)`.
     pub(super) fn record_range_read(&self, lid: LabelId, kid: PropKeyId) {
-        if let Some(st) = self.indexes.range_pairs.get(&(lid, kid)) {
-            st.record_read();
-        }
+        record_pair_read(&self.indexes.range_pairs, lid, kid);
+    }
+
+    /// Count one lookup served by the declared POINT index over `(lid, kid)`:
+    /// one per served nearest page, after its internal retries.
+    pub(super) fn record_point_read(&self, lid: LabelId, kid: PropKeyId) {
+        record_pair_read(&self.indexes.point_pairs, lid, kid);
     }
 
     /// Count one query the fulltext index `name` served (ADR-0957): one per

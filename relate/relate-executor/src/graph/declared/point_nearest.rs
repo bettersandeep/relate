@@ -22,6 +22,9 @@ use crate::spatial::{distance_between, finite_cartesian_2d, pythagoras};
 /// Leaves whose revalidation may fail (stale entries) before the walk
 /// gives up and declines.
 const REVALIDATION_ROUNDS: usize = 8;
+/// Walks one lookup may run: the first, plus ADR-0991's one retry once dead
+/// leaves are remembered.
+const RETRY_WALKS: usize = 2;
 /// Largest `k` (skip + limit) the walk serves.
 pub(crate) const MAX_K: usize = 8192;
 /// Tree entries one walk may enqueue: a floor for tiny `k`, then a
@@ -34,13 +37,34 @@ const PURGE_AT: usize = 256;
 /// exactly monotone in the last bit, a lower bound must never exceed it.
 const BOUND_SLACK: f64 = 1.0 - 1e-12;
 
-/// One validated walk: its ids, or a decline. `Remembered` is a decline that
-/// found dead leaves on the way and recorded them, so a second walk may
-/// succeed.
-enum Attempt {
+/// One nearest lookup: the pair, the snapshot it is read at, the origin, and
+/// the page size. One value threads through the walk instead of a positional
+/// argument clump.
+struct PointWalk<'a> {
+    lid: LabelId,
+    kid: PropKeyId,
+    ts: u64,
+    origin: &'a PointValue,
+    k: usize,
+    epoch: u64,
+}
+
+/// Why a leaf cannot serve this page: dead (unpostable once remembered) or
+/// live but not orderable at its posted position.
+#[derive(Clone, Copy)]
+enum Skipped {
+    Dead,
+    NotComparable,
+}
+
+/// One walk's outcome: a served page; a page the rounds could not fill; a
+/// pair that is not there; or a malformed Cartesian-2D point (or a leaf whose
+/// distance raises), where the ordinary scan must run to raise.
+enum PageOutcome {
     Served(Vec<NodeId>),
-    Declined,
-    Remembered,
+    Short,
+    Gone,
+    Raises,
 }
 
 /// What a returned leaf is at the query snapshot.
@@ -74,8 +98,9 @@ impl crate::graph::Graph {
 
     /// The ids of the `k` nearest live points to `origin`, plus every point
     /// tied with the `k`-th, ascending by id. `None` declines. `epoch` is the
-    /// write epoch the caller read before the drain: dead leaves are only
-    /// remembered while no write has run since.
+    /// write epoch the caller read before the drain that made the pair
+    /// current; a write since then means the page cannot be trusted, so the
+    /// walk declines and the ordinary plan serves the statement.
     pub(crate) fn nearest_point_ids(
         &self,
         lid: LabelId,
@@ -88,33 +113,39 @@ impl crate::graph::Graph {
         if !finite_cartesian_2d(origin) {
             return None;
         }
-        // A walk that only ran out of budget among dead leaves has remembered
-        // (and maybe unposted) them: the second walk starts past them.
-        let mut attempt = self.nearest_attempt(lid, kid, ts, origin, k, epoch);
-        if matches!(attempt, Attempt::Remembered) {
-            attempt = self.nearest_attempt(lid, kid, ts, origin, k, epoch);
+        // The walk reads the tree the pair's drain maintains: establish that
+        // precondition here, not in the caller.
+        if !self.drain_pair(&self.indexes.point_pairs, lid, kid) {
+            return None;
         }
-        match attempt {
-            Attempt::Served(ids) => Some(ids),
-            Attempt::Declined | Attempt::Remembered => None,
+        // A write since the caller's epoch may have moved a posted position;
+        // the page cannot be trusted, so the ordinary plan serves.
+        if self.write_epoch_snapshot() != epoch {
+            return None;
         }
+        let walk = PointWalk {
+            lid,
+            kid,
+            ts,
+            origin,
+            k,
+            epoch,
+        };
+        let ids = self.nearest_page(&walk)?;
+        // The retries are one lookup; a pair that vanished meanwhile serves no
+        // page and is not counted, as at every other serve site (ADR-0957).
+        self.record_point_read(lid, kid);
+        Some(ids)
     }
 
     /// Classify one returned leaf from the one snapshot read of its node. A
     /// point is comparable exactly when the engine's own distance core orders
     /// it against the origin.
-    fn leaf_state(
-        &self,
-        leaf: &PointLeaf,
-        origin: &PointValue,
-        lid: LabelId,
-        kid: PropKeyId,
-        ts: u64,
-    ) -> LeafState {
-        match self.raw_node_value(leaf.id, &[lid], kid, ts) {
+    fn leaf_state(&self, leaf: &PointLeaf, walk: &PointWalk<'_>) -> LeafState {
+        match self.raw_node_value(leaf.id, &[walk.lid], walk.kid, walk.ts) {
             None => LeafState::Dead,
             Some(Value::Point(p)) if [p.x, p.y] != leaf.pos => LeafState::NotComparable,
-            Some(Value::Point(p)) => match distance_between(&p, origin) {
+            Some(Value::Point(p)) => match distance_between(&p, walk.origin) {
                 Ok(Some(_)) => LeafState::Matches,
                 Ok(None) => LeafState::NotComparable,
                 Err(_) => LeafState::Raises,
@@ -123,83 +154,109 @@ impl crate::graph::Graph {
         }
     }
 
-    fn nearest_attempt(
-        &self,
-        lid: LabelId,
-        kid: PropKeyId,
-        ts: u64,
-        origin: &PointValue,
-        k: usize,
-        epoch: u64,
-    ) -> Attempt {
-        // Every leaf this attempt cannot use, by why; the walk skips them all.
-        let mut unusable: HashMap<NodeId, LeafState> = HashMap::new();
-        let mut ask = k;
-        let mut served = None;
-        for _ in 0..REVALIDATION_ROUNDS {
-            let walked = match self.indexes.point_pairs.get(&(lid, kid)) {
-                // A malformed Cartesian-2D point makes a scan raise: the scan
-                // must run to raise it, wherever the walk would have looked.
-                Some(st) if st.has_malformed_cartesian_2d => return Attempt::Declined,
-                Some(st) => st.nearest(origin, ask, &unusable),
-                None => return Attempt::Declined,
-            };
-            let Some(leaves) = walked else {
-                break;
-            };
-            let before = unusable.len();
-            let mut ids = Vec::with_capacity(leaves.len());
-            for leaf in leaves {
-                crate::ctx::count_node_reads(1);
-                match self.leaf_state(&leaf, origin, lid, kid, ts) {
-                    LeafState::Matches => ids.push(leaf.id),
-                    LeafState::Raises => return Attempt::Declined,
-                    other => {
-                        unusable.insert(leaf.id, other);
+    fn nearest_page(&self, walk: &PointWalk<'_>) -> Option<Vec<NodeId>> {
+        // Every leaf this lookup cannot use, by why: one set for the rounds and
+        // the retry, so a leaf is classified (and its node read charged) once.
+        let mut unusable: HashMap<NodeId, Skipped> = HashMap::new();
+        // A walk that ran out of budget among dead leaves is retried once,
+        // after they are remembered (ADR-0991); a walk that still cannot
+        // serve declines to the ordinary plan.
+        for _pass in 0..RETRY_WALKS {
+            match self.walk_page(walk, &mut unusable) {
+                // The scan must run to raise, and it must not reflect a
+                // remembered leaf first.
+                PageOutcome::Raises | PageOutcome::Gone => return None,
+                PageOutcome::Served(ids) => {
+                    self.refresh_dead_leaves(walk, &unusable);
+                    return Some(ids);
+                }
+                PageOutcome::Short => {
+                    if !self.refresh_dead_leaves(walk, &unusable) {
+                        return None;
                     }
                 }
             }
-            if before == unusable.len() {
-                ids.sort_unstable();
-                served = Some(ids);
-                break;
-            }
-            // Leaves the page cannot use hid some of it: fetch past them.
-            ask = (ask * 4).max(k + 2 * unusable.len()).min(MAX_K);
         }
-        let dead = unusable
-            .into_iter()
-            .filter_map(|(id, state)| matches!(state, LeafState::Dead).then_some(id))
-            .collect();
-        // Either changes what the next walk sees: a remembered leaf is
-        // skipped, an unposted one is gone.
-        let remembered = self.remember_stale(lid, kid, ts, dead, epoch);
-        let remembered = self.unpost_dead_leaves(lid, kid) || remembered;
-        match served {
-            Some(ids) => Attempt::Served(ids),
-            None if remembered => Attempt::Remembered,
-            None => Attempt::Declined,
-        }
+        None
     }
 
-    /// Record dead leaves, only when no write has run since `epoch`.
-    /// Reports whether anything new was recorded.
-    fn remember_stale(
+    /// One walk, widened past leaves the page cannot use until a round adds
+    /// none or the revalidation rounds run out. `unusable` carries every leaf
+    /// the lookup must skip, across the rounds and the retry.
+    fn walk_page(
         &self,
-        lid: LabelId,
-        kid: PropKeyId,
-        ts: u64,
-        found: HashSet<NodeId>,
-        epoch: u64,
+        walk: &PointWalk<'_>,
+        unusable: &mut HashMap<NodeId, Skipped>,
+    ) -> PageOutcome {
+        let Some(st) = self.indexes.point_pairs.get(&(walk.lid, walk.kid)) else {
+            return PageOutcome::Gone;
+        };
+        // A malformed Cartesian-2D point makes a scan raise: the scan must run
+        // to raise it, wherever the walk would have looked.
+        if st.has_malformed_cartesian_2d {
+            return PageOutcome::Raises;
+        }
+        let mut ask = walk.k;
+        for _ in 0..REVALIDATION_ROUNDS {
+            let Some(leaves) = st.nearest(walk.origin, ask, unusable) else {
+                return PageOutcome::Short;
+            };
+            let mut recorded = false;
+            let mut ids = Vec::with_capacity(leaves.len());
+            for leaf in leaves {
+                crate::ctx::count_node_reads(1);
+                match self.leaf_state(&leaf, walk) {
+                    LeafState::Matches => ids.push(leaf.id),
+                    LeafState::Raises => return PageOutcome::Raises,
+                    LeafState::Dead => {
+                        recorded |= unusable.insert(leaf.id, Skipped::Dead).is_none();
+                    }
+                    LeafState::NotComparable => {
+                        recorded |= unusable.insert(leaf.id, Skipped::NotComparable).is_none();
+                    }
+                }
+            }
+            if !recorded {
+                ids.sort_unstable();
+                return PageOutcome::Served(ids);
+            }
+            // Leaves the page cannot use hid some of it: fetch past them.
+            ask = (ask * 4).max(walk.k + 2 * unusable.len()).min(MAX_K);
+        }
+        PageOutcome::Short
+    }
+
+    /// Remember and unpost the dead leaves this page found. Either changes
+    /// what the next walk sees — a remembered leaf is skipped, an unposted one
+    /// is gone — so the return says whether the index changed and another walk
+    /// can see more.
+    fn refresh_dead_leaves(
+        &self,
+        walk: &PointWalk<'_>,
+        unusable: &HashMap<NodeId, Skipped>,
     ) -> bool {
+        let dead = unusable
+            .iter()
+            .filter_map(|(&id, why)| matches!(why, Skipped::Dead).then_some(id))
+            .collect();
+        let remembered = self.remember_stale(walk, dead);
+        self.unpost_dead_leaves(walk) || remembered
+    }
+
+    /// Record dead leaves, only when no write has run since the walk's epoch.
+    /// Reports whether anything new was recorded.
+    fn remember_stale(&self, walk: &PointWalk<'_>, found: HashSet<NodeId>) -> bool {
         // A dead verdict is "not visible at `ts`": it is a fact about the
         // index only when `ts` is the latest state and no write ran since.
-        if found.is_empty() || ts != self.commit_ts() || self.write_epoch_snapshot() != epoch {
+        if found.is_empty()
+            || walk.ts != self.commit_ts()
+            || self.write_epoch_snapshot() != walk.epoch
+        {
             return false;
         }
         self.indexes
             .point_pairs
-            .get_mut(&(lid, kid))
+            .get_mut(&(walk.lid, walk.kid))
             .is_some_and(|mut st| st.mark_stale(found))
     }
 
@@ -207,18 +264,18 @@ impl crate::graph::Graph {
     /// reader pinned to an older snapshot may still see them (unposting is
     /// final; it is retried by the next walk once none is). Whether any leaf
     /// was unposted.
-    fn unpost_dead_leaves(&self, lid: LabelId, kid: PropKeyId) -> bool {
+    fn unpost_dead_leaves(&self, walk: &PointWalk<'_>) -> bool {
         let due = self
             .indexes
             .point_pairs
-            .get(&(lid, kid))
+            .get(&(walk.lid, walk.kid))
             .is_some_and(|st| st.unposting_due());
         if !due || self.gc_horizon() < self.commit_ts() {
             return false;
         }
         self.indexes
             .point_pairs
-            .get_mut(&(lid, kid))
+            .get_mut(&(walk.lid, walk.kid))
             .is_some_and(|mut st| st.purge_stale_leaves())
     }
 }
@@ -271,7 +328,7 @@ impl PointIndex {
         &self,
         origin: &PointValue,
         k: usize,
-        skip: &HashMap<NodeId, LeafState>,
+        skip: &HashMap<NodeId, Skipped>,
     ) -> Option<Vec<PointLeaf>> {
         let tree = self.tree.as_built()?;
         if k > tree.size() {
@@ -310,7 +367,7 @@ impl PointIndex {
         &self,
         walk: &mut Walk<'t>,
         parent: &'t ParentNode<PointLeaf>,
-        skip: &HashMap<NodeId, LeafState>,
+        skip: &HashMap<NodeId, Skipped>,
     ) -> Option<()> {
         for child in parent.children() {
             // A dead leaf costs the loop, not the budget.
@@ -373,9 +430,8 @@ mod tests {
             point_insert(&mut st, i, 7203, i as f64, 0.0, None);
         }
         st.seal();
-        let skip: HashMap<NodeId, LeafState> = (0..2_000)
-            .map(|id| (id as NodeId, LeafState::Dead))
-            .collect();
+        let skip: HashMap<NodeId, Skipped> =
+            (0..2_000).map(|id| (id as NodeId, Skipped::Dead)).collect();
         let hits = st.nearest(&origin, 3, &skip).expect("the walk serves");
         let mut ids: Vec<_> = hits.iter().map(|l| l.id).collect();
         ids.sort_unstable();

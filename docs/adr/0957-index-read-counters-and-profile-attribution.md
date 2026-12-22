@@ -120,3 +120,8 @@ by shape, not by index. The corpus counters of the `PROFILE` fulltext group
 (ADR-0930, ADR-0973) are per statement and keep their meaning; the index
 counter is the lifetime tally of the same scans, taken at the one place
 they are counted.
+
+The nearest-page counter of a POINT index (ADR-0991) follows the same rule.
+One served page counts once, after the walk's revalidation rounds and its
+one dead-leaf retry, whatever the page's `skip` and `limit`; a page that
+declines to the ordinary plan, and an `EXPLAIN`, count nothing.

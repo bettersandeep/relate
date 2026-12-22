@@ -359,3 +359,50 @@ fn store_constraints_render_by_property_then_kind() {
         ]
     );
 }
+
+#[test]
+fn point_reads_count_served_nearest_pages_once() {
+    let mut c = connection();
+    c.query("UNWIND range(1,128) AS i CREATE (:Place {i:i,p:point({x:toFloat(i),y:0.0})})")
+        .unwrap();
+    c.query("CREATE POINT INDEX places FOR (p:Place) ON (p.p)")
+        .unwrap();
+    let q="MATCH (p:Place) RETURN p.i AS id, point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d,id LIMIT 3";
+    c.query(&format!("EXPLAIN {q}")).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(0, true));
+    c.query(&format!("PROFILE {q}")).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(1, false));
+    c.query(q).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(2, false));
+    c.query(&q.replace("LIMIT 3", "LIMIT 150")).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(2, false));
+    // A walk that meets a leaf deleted since the drain remembers it and
+    // retries; the retry is the same lookup and adds one count, not two.
+    c.query("MATCH (p:Place) WHERE p.i = 1 DELETE p").unwrap();
+    c.query(q).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(3, false));
+}
+
+/// Two points, the nearer one deleted: the first walk spends its budget on
+/// the remembered dead leaf and the second serves the survivor. That is one
+/// lookup, so the counter moves once, not once per walk.
+#[test]
+fn point_reads_count_a_served_second_walk_once() {
+    let mut c = connection();
+    c.query("UNWIND range(1,2) AS i CREATE (:Place {i:i,p:point({x:toFloat(i),y:0.0})})")
+        .unwrap();
+    c.query("CREATE POINT INDEX places FOR (p:Place) ON (p.p)")
+        .unwrap();
+    c.query("MATCH (p:Place) WHERE p.i = 1 DELETE p").unwrap();
+    let rows = common::rows::rows(
+        &mut c,
+        "MATCH (p:Place) RETURN p.i AS id, \
+         point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d, id LIMIT 1",
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int(2), Value::Float(2.0)]],
+        "the survivor"
+    );
+    assert_eq!(index_reads(&mut c, "places"), reads(1, false));
+}
