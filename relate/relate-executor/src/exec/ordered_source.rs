@@ -114,21 +114,26 @@ pub(crate) fn ordered_arm(
     params: &BTreeMap<String, Value>,
     basis: &OrderBasis,
 ) -> Option<OrderedPostedWalk> {
-    with_ordered_target(graph, np, row, conjuncts, basis, |label, key, direction| {
-        if declines_small_range_in_list(graph, np, row, conjuncts, params, basis, label) {
-            return None;
-        }
-        let start = ordered_property_cursor(
-            basis.var(),
-            basis_property_key(basis)?,
-            direction,
-            conjuncts,
-            params,
-        );
-        graph
-            .base()
-            .ordered_posted_walk_from(label, key, direction, graph.snapshot_ts(), start)
-    })
+    with_ordered_target(
+        graph,
+        np,
+        row,
+        conjuncts,
+        params,
+        basis,
+        |label, key, direction| {
+            let start = ordered_property_cursor(
+                basis.var(),
+                basis_property_key(basis)?,
+                direction,
+                conjuncts,
+                params,
+            );
+            graph
+                .base()
+                .ordered_posted_walk_from(label, key, direction, graph.snapshot_ts(), start)
+        },
+    )
 }
 
 fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
@@ -181,10 +186,7 @@ fn serves_ordered(
     params: &BTreeMap<String, Value>,
     basis: &OrderBasis,
 ) -> bool {
-    with_ordered_target(graph, np, row, conjuncts, basis, |label, key, _| {
-        if declines_small_range_in_list(graph, np, row, conjuncts, params, basis, label) {
-            return None;
-        }
+    with_ordered_target(graph, np, row, conjuncts, params, basis, |label, key, _| {
         graph.base().ordered_posted_pair(label, key)
     })
     .is_some()
@@ -195,6 +197,7 @@ fn with_ordered_target<R>(
     np: &NodePattern,
     row: &Row,
     conjuncts: &[Expr],
+    params: &BTreeMap<String, Value>,
     basis: &OrderBasis,
     serve: impl FnOnce(&str, &str, Extremum) -> Option<R>,
 ) -> Option<R> {
@@ -226,7 +229,12 @@ fn with_ordered_target<R>(
     if !graph.sees_exact_base_stats() {
         return None;
     }
-    label.with_str(|label| key.with_str(|key| serve(label, key, *direction)))
+    label.with_str(|label| {
+        if declines_small_range_in_list(graph, np, row, conjuncts, params, basis, label) {
+            return None;
+        }
+        key.with_str(|key| serve(label, key, *direction))
+    })
 }
 
 fn nearest_target(
