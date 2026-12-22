@@ -4,13 +4,14 @@
 use std::collections::HashSet;
 
 use relate_ir::{
-    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, var_prop, Expr, OrderItem,
-    Projection,
+    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, orient_side, var_prop,
+    Expr, OrderItem, Projection,
 };
 use relate_names::SmallName;
 
-use super::classification::ProjectionFields;
+use super::classification::{may_cut, ProjectionFields};
 use super::scope::{names_output, reads_incoming_only};
+use crate::eval::named_call;
 use crate::graph::Extremum;
 
 /// What a start-node or relationship candidate stream is ordered by — the first
@@ -59,35 +60,56 @@ impl OrderBasis {
     }
 }
 
-/// The nearest shape: two aliased projections (the key property and its
-/// distance to a constant origin), ordered by the distance and optionally the
-/// property, with a constant page. Only the shape is decided here; the POINT
-/// pair serves it at run time (a missing or foreign value has a null distance
-/// that sorts after every real one).
+/// A distance alias, optionally accompanied by direct properties of the
+/// same node. The sink has already rejected duplicate output names.
 pub(super) fn nearest_basis(fields: &ProjectionFields<'_>) -> Option<OrderBasis> {
-    let ([id, distance], [first, rest @ ..]) = (fields.items, fields.order) else {
+    let [first, rest @ ..] = fields.order else {
         return None;
     };
-    if fields.distinct
-        || fields.group_by.is_some()
-        || fields.where_clause.is_some()
-        || !first.ascending
-        || !matches!(&first.expr, Expr::Variable(v) if Some(v) == distance.alias.as_ref())
-    {
+    if !may_cut(fields) || fields.where_clause.is_some() || !first.ascending {
         return None;
     }
-    // The only tie-break the walk keeps whole is the projected property:
-    // every tie at the cutoff is read, so the window orders them.
-    match rest {
-        [] => {}
-        [second]
-            if second.ascending
-                && matches!(&second.expr, Expr::Variable(v) if Some(v) == id.alias.as_ref()) => {}
-        _ => return None,
+    let Expr::Variable(name) = &first.expr else {
+        return None;
+    };
+    let distance = fields
+        .items
+        .iter()
+        .enumerate()
+        .position(|(index, item)| name.with_str(|text| names_output(item, index, text)))?;
+    let args = named_call(&fields.items[distance].expr, "point.distance", 2)?;
+    let ((var, key), origin) = orient_side(var_prop, &args[0], &args[1])?;
+    for (index, item) in fields.items.iter().enumerate() {
+        if index == distance {
+            continue;
+        }
+        // A skipped row must not hide an error in another projection.
+        if !cannot_fail_over_node(&item.expr, var) {
+            return None;
+        }
+        // The walk's page is projected off each returned node, so every other
+        // item must read that node directly.
+        if var_prop(&item.expr).is_none_or(|(item_var, _)| item_var != var) {
+            return None;
+        }
     }
-    let (var, _) = var_prop(&id.expr)?;
-    let args = crate::eval::named_call(&distance.expr, "point.distance", 2)?;
-    let (key, origin) = crate::eval::var_key_side(var, &args[0], &args[1])?;
+    let second_named = match rest {
+        [] => true,
+        [second] if second.ascending => match &second.expr {
+            Expr::Variable(v) if v != name => v.with_str(|text| {
+                fields
+                    .items
+                    .iter()
+                    .enumerate()
+                    .any(|(index, item)| names_output(item, index, text))
+            }),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !second_named {
+        return None;
+    }
     if !origin.is_seek_const() {
         let [Expr::Map(coords)] = crate::eval::named_call(origin, "point", 1)? else {
             return None;

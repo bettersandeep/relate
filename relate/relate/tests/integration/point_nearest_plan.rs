@@ -44,6 +44,24 @@ fn check_nearest_within(
     profiled
 }
 
+/// [`check_nearest_within`] with parameters: the twin, the profiled rows and
+/// the node-read count, for a query whose origin is `$o`.
+fn check_nearest_with_params(
+    conn: &mut relate::Connection,
+    query: &str,
+    params: BTreeMap<String, Value>,
+    reads: std::ops::RangeInclusive<u64>,
+) -> relate::QueryResult {
+    let scan = twin(query);
+    let expected = run_with_params(conn, &scan, params.clone()).rows;
+    let profiled = run_with_params(conn, &format!("PROFILE {query}"), params);
+    assert_eq!(profiled.rows, expected, "{query}");
+    let tree = plan(&profiled);
+    let seen = common::plan::tree_metric(tree, |m| m.reads.node_reads);
+    assert!(reads.contains(&seen), "{seen} not in {reads:?}: {tree:?}");
+    profiled
+}
+
 #[test]
 fn nearest_point_window_reads_only_the_page_without_a_radius() {
     let mut conn = connection();
@@ -65,6 +83,77 @@ fn nearest_point_window_reads_only_the_page_without_a_radius() {
         assert_eq!(metrics.rows, Some(3));
         assert_eq!(metrics.db_hits, 3);
     }
+}
+
+#[test]
+fn nearest_point_window_finds_the_distance_among_direct_properties() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,40) AS i CREATE (:Place:Plain {i:41-i, ok:i%2=0, p:point({x:i/2,y:0})})",
+    );
+    run(&mut conn, PLACES);
+    let distance = NEAREST.replace("p.i AS id, ", "").replace("d, id", "d");
+    let extra = NEAREST.replace("AS d ORDER", "AS d, p.ok AS ok ORDER");
+    // The third distance is tied with the second; the property breaks the tie.
+    for query in [
+        distance,
+        extra.clone(),
+        NEAREST
+            .replace("p.i AS id, ", "")
+            .replace("AS d ORDER", "AS d, p.ok AS ok, p.i AS id ORDER"),
+    ] {
+        check_nearest(&mut conn, &query, 3);
+    }
+    for query in [
+        extra.replace("p.ok AS ok", "p.i + 1 AS ok"),
+        extra.replace("d, id", "d, id DESC"),
+        extra.replace("d, id", "d DESC, id"),
+    ] {
+        check_nearest(&mut conn, &query, 40);
+    }
+    // The extra direct properties do not change what the shape admits: a
+    // reversed distance's operands and a parameter origin stay served.
+    check_nearest(
+        &mut conn,
+        &extra.replace("p.p,point({x:0.0,y:0.0})", "point({x:0.0,y:0.0}),p.p"),
+        3,
+    );
+    let params = BTreeMap::from([(
+        "o".to_string(),
+        relate::Value::point(relate_core::PointValue::cartesian_2d(0.0, 0.0)),
+    )]);
+    let parameterized = extra.replace("point({x:0.0,y:0.0})", "$o");
+    check_nearest_with_params(&mut conn, &parameterized, params, 3..=3);
+}
+
+/// The reported page: 2048 rows, the distance alone or with direct
+/// properties of the same node. Reads are the assertion that separates the
+/// walk from the label scan — 2048 rows make the two plans' read counts
+/// differ by three orders of magnitude.
+#[test]
+fn nearest_point_window_serves_a_page_that_projects_only_the_distance() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,2048) AS i CREATE (:Place:Plain {i:i, ok:i%4=0, p:point({x:toFloat(i),y:0.0})})",
+    );
+    run(&mut conn, PLACES);
+    for query in [
+        "MATCH (p:Place) RETURN point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d LIMIT 3",
+        &NEAREST.replace("AS d ORDER", "AS d, p.ok AS ok ORDER"),
+        &NEAREST.replace("AS d ORDER", "AS d, p.ok AS ok, p.i AS i ORDER"),
+    ] {
+        check_nearest_within(&mut conn, query, 3..=3);
+    }
+    // A computed tie-break is not a property read, so the page still scans:
+    // the assertions above cannot pass without the admission.
+    check_nearest_within(
+        &mut conn,
+        "MATCH (p:Place) RETURN point.distance(p.p,point({x:0.0,y:0.0})) AS d, \
+         p.i + 1 AS ok ORDER BY d, ok LIMIT 3",
+        2048..=2048,
+    );
 }
 
 #[test]
