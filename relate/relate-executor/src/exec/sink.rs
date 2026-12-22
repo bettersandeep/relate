@@ -91,7 +91,25 @@ impl OrderAnalysis {
         // Only when every item and the key read nothing but that node (or a
         // literal): the scan stops reading rows past the page, so an
         // expression that could raise on one of them must keep the full scan.
-        let basis = order_basis_of(order_items, items, &shadowed).or_else(|| nearest_basis(fields));
+        let mut basis =
+            order_basis_of(order_items, items, &shadowed).or_else(|| nearest_basis(fields));
+        if let (
+            Some(OrderBasis::Property {
+                first_page,
+                direction: crate::graph::Extremum::Min,
+                ..
+            }),
+            Some(limit),
+        ) = (&mut basis, fields.limit)
+        {
+            if !fields.distinct
+                && fields.skip.is_none()
+                && fields.where_clause.is_none()
+                && limit.is_seek_const()
+            {
+                *first_page = Some(Box::new(limit.clone()));
+            }
+        }
         Self {
             names: RowNames::new(&names),
             item_row_names,

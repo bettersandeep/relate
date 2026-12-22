@@ -249,6 +249,7 @@ mod order_by_shadowed_alias;
 mod order_by_top_k_bounds;
 mod order_by_window_scan;
 mod ordered_index_limit;
+mod ordered_index_nullable_first_page;
 mod ordered_label_membership;
 mod packed_gather_plan_shape;
 mod packed_string_plan_shape;

@@ -45,6 +45,8 @@ pub(crate) enum OrderBasis {
         var: SmallName,
         key: SmallName,
         direction: Extremum,
+        /// A small ascending first page, eligible for a non-null prefix proof.
+        first_page: Option<Box<Expr>>,
     },
 }
 
@@ -214,6 +216,7 @@ fn property_basis_of(
             var: var.clone(),
             key: key.clone(),
             direction,
+            first_page: None,
         }
     })
 }

@@ -213,6 +213,10 @@ pub use graph::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use exec::fulltext::take_fulltext_parallel_corpus_builds;
+#[doc(hidden)]
+pub use exec::ordered_source::{
+    with_nullable_first_page_disabled, with_nullable_first_page_enabled,
+};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use vector_config::set_vector_companion_labels_for_tests;
