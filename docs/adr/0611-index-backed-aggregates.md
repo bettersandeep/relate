@@ -10,6 +10,7 @@ tags:
 title: Index-backed grouped and extremum aggregates over a labeled property
 REFERENCES:
   - "[[adr/0589-label-set-counts-for-grouped-label-aggregates]]"
+  - "[[adr/1019-range-index-extrema-null-guards-and-distinct-counts]]"
 ---
 
 # ADR-0611: Index-backed grouped and extremum aggregates over a labeled property
@@ -94,3 +95,10 @@ narrow family of aggregates from existing indexes.
 A compound index on (key, aggregated value), in that order, could answer a
 per-key min or max from the first and last posting of the secondary value,
 extending the extremum read to grouped statements without a scan.
+
+## Later references
+
+[ADR-1019](./1019-range-index-extrema-null-guards-and-distinct-counts.md)
+extends recognition to strip redundant `n.p IS NOT NULL` guards when all
+folds are `min`/`max` or `count(DISTINCT n.p)`, and adds low-cardinality
+`count(DISTINCT n.p)` from live range index keys (`Shape::DistinctCount`).

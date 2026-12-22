@@ -298,6 +298,7 @@ mod publish_race;
 mod qpp_deferred_predicate;
 mod qpp_group_variable_after_projection;
 mod qpp_memo_equivalence;
+mod range_index_aggregate_profile;
 mod read_only;
 mod recovery_fails_closed;
 mod reduce_list_append;

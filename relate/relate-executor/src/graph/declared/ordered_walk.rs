@@ -220,6 +220,23 @@ impl Graph {
             .then_some(pair)
     }
 
+    /// A key walk for low-cardinality counts. Check the live label size,
+    /// not posting counts: a mass deletion may leave many stale keys.
+    pub(crate) fn repeated_key_walk(
+        &self,
+        label: &str,
+        key: &str,
+        ts: u64,
+        total: u64,
+    ) -> Option<OrderedPostedWalk> {
+        let pair = self.ordered_posted_pair(label, key)?;
+        let keys = self.indexes.range_pairs.get(&pair)?.order.len() as u64;
+        if keys > total / 4 {
+            return None;
+        }
+        self.ordered_posted_walk_from(label, key, Extremum::Min, ts, OrderedWalkStart::Open)
+    }
+
     /// A walk over `(label, key)`'s declared range index in ascending (or
     /// `Max`-first) key order at `ts`. `None` when the store has no such
     /// index or it cannot answer in key order (see the module doc); never

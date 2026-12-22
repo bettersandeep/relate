@@ -16,6 +16,7 @@ use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 use relate_core::Value;
+use relate_test_support::rng::Rng;
 
 /// The shortcut ladder's answer, or `None` when it declines to the scan.
 fn index_answer(view: &ExecGraph<'_>, cypher: &str) -> Option<Vec<Vec<Value>>> {
@@ -302,6 +303,12 @@ fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
         "MATCH (n:P) RETURN count(n.age)",
         "MATCH (n:P) RETURN min(n.age), max(n.age), count(n.age)",
         "MATCH (n:P) WHERE n.age >= 1 AND n.age < 10 RETURN min(n.age), max(n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN min(n.age), max(n.age)",
+        "MATCH (n:P WHERE n.age IS NOT NULL) RETURN min(n.age), max(n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.age >= 10 RETURN min(n.age), max(n.age)",
+        "MATCH (n:P) RETURN count(DISTINCT n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN count(DISTINCT n.age)",
+        "MATCH (n:P WHERE n.age IS NOT NULL) RETURN count(DISTINCT n.age)",
     ];
     for q in admitted {
         assert!(
@@ -318,7 +325,12 @@ fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
         "MATCH (n:P) WHERE n.age > 1 RETURN n.age, count(*)",
         "MATCH (n:P {name: 'a'}) RETURN min(n.age)",
         "MATCH (n:P) RETURN DISTINCT n.age, count(*)",
-        "MATCH (n:P) RETURN count(DISTINCT n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN count(*)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN count(n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.other = 1 RETURN min(n.age), max(n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.age > 10 RETURN count(DISTINCT n.age)",
+        "MATCH (n:P) RETURN count(DISTINCT n.age) ORDER BY count(DISTINCT n.age)",
+        "MATCH (n:P) RETURN count(DISTINCT n.age) LIMIT 1",
         "MATCH (n:P) RETURN min(n.age), max(n.score)",
         "MATCH (n:P) RETURN min(n.age) ORDER BY min(n.age)",
         "MATCH (n:P) RETURN min(n.age) LIMIT 1",
@@ -522,6 +534,361 @@ fn bounded_range_extrema_declines_shapes_it_cannot_answer() {
         assert!(
             index_answer(&view, declined).is_none(),
             "must decline to scan: {declined}"
+        );
+    }
+}
+
+/// GH #2459 (REL8-4143): `WHERE n.k IS NOT NULL` (clause or inline) stripped
+/// when all folds are extrema on that same property, including remaining range bounds.
+#[test]
+fn guarded_min_max_equals_scan_and_increments_read_count() {
+    let g = setup_indexed();
+    let view = ExecGraph::read(&g);
+
+    // Clause WHERE and inline WHERE on min/max:
+    for q in [
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN min(n.age) AS lo, max(n.age) AS hi",
+        "MATCH (n:P WHERE n.age IS NOT NULL) RETURN min(n.age) AS lo, max(n.age) AS hi",
+    ] {
+        let got = index_answer(&view, q).expect("guarded min/max must be answered by index");
+        assert_eq!(got, scan_answer(&view, q), "parity mismatch: {q}");
+        assert_eq!(got, vec![vec![Value::Int(3), Value::Int(9)]]);
+    }
+
+    // Bounded range with IS NOT NULL guard (literal and parameter, mirrored):
+    for q in [
+        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.age >= 4 RETURN min(n.age) AS lo, max(n.age) AS hi",
+        "MATCH (n:P) WHERE 4 <= n.age AND n.age IS NOT NULL RETURN min(n.age) AS lo, max(n.age) AS hi",
+        "MATCH (n:P WHERE n.age IS NOT NULL AND n.age >= 4) RETURN min(n.age) AS lo, max(n.age) AS hi",
+    ] {
+        let got = index_answer(&view, q).expect("guarded bounded min/max must be answered by index");
+        assert_eq!(got, scan_answer(&view, q), "parity mismatch: {q}");
+        assert_eq!(got, vec![vec![Value::Int(5), Value::Int(9)]]);
+    }
+
+    // Parameterized bound:
+    let mut params = BTreeMap::new();
+    params.insert("bound".into(), Value::Int(4));
+    let param_q = "MATCH (n:P) WHERE n.age IS NOT NULL AND n.age >= $bound RETURN min(n.age) AS lo, max(n.age) AS hi";
+    let ctx = ExecCtx::new(&view, &params);
+    let fast_param = stats_short_circuit(ctx, &clauses_of(param_q), &[Row::new()], Scope::None)
+        .unwrap()
+        .expect("parameterized guarded bound must engage");
+    assert_eq!(fast_param.rows, vec![vec![Value::Int(5), Value::Int(9)]]);
+
+    // SHOW INDEXES YIELD readCount increments by 2 for guarded min+max:
+    drop(view);
+    let before_rows = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "SHOW INDEXES YIELD name, readCount WHERE name = 'p_age' RETURN readCount",
+    )
+    .rows;
+    let before = before_rows[0][0].as_int().unwrap();
+    let res = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN min(n.age), max(n.age)",
+    )
+    .rows;
+    assert_eq!(res, vec![vec![Value::Int(3), Value::Int(9)]]);
+    let after_rows = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "SHOW INDEXES YIELD name, readCount WHERE name = 'p_age' RETURN readCount",
+    )
+    .rows;
+    let after = after_rows[0][0].as_int().unwrap();
+    assert_eq!(
+        after - before,
+        2,
+        "SHOW INDEXES readCount must increment by 2 for guarded min+max"
+    );
+
+    // Empty and all-null labels:
+    let empty_g = Graph::default();
+    exec_autocommit(
+        &empty_g,
+        "CREATE RANGE INDEX e_age FOR (n:Empty) ON (n.age)",
+    )
+    .unwrap();
+    let empty_view = ExecGraph::read(&empty_g);
+    let q_empty = "MATCH (n:Empty) WHERE n.age IS NOT NULL RETURN min(n.age), max(n.age)";
+    let got_empty = index_answer(&empty_view, q_empty).expect("empty label must engage");
+    assert_eq!(got_empty, vec![vec![Value::Null, Value::Null]]);
+    assert_eq!(got_empty, scan_answer(&empty_view, q_empty));
+
+    let null_g = Graph::default();
+    exec_autocommit(
+        &null_g,
+        "CREATE RANGE INDEX null_age FOR (n:NullP) ON (n.age)",
+    )
+    .unwrap();
+    exec_autocommit(&null_g, "CREATE (:NullP), (:NullP {age: null})").unwrap();
+    let null_view = ExecGraph::read(&null_g);
+    let q_null = "MATCH (n:NullP) WHERE n.age IS NOT NULL RETURN min(n.age), max(n.age)";
+    let got_null = index_answer(&null_view, q_null).expect("all-null label must engage");
+    assert_eq!(got_null, vec![vec![Value::Null, Value::Null]]);
+    assert_eq!(got_null, scan_answer(&null_view, q_null));
+
+    // Mixed types decline:
+    let mixed_g = setup_indexed();
+    exec_autocommit(&mixed_g, "CREATE (:P {age: 'string_age'})").unwrap();
+    let mixed_view = ExecGraph::read(&mixed_g);
+    assert!(index_answer(
+        &mixed_view,
+        "MATCH (n:P) WHERE n.age IS NOT NULL RETURN min(n.age), max(n.age)"
+    )
+    .is_none());
+
+    // Decline on count(*):
+    let view = ExecGraph::read(&g);
+    assert!(index_answer(&view, "MATCH (n:P) WHERE n.age IS NOT NULL RETURN count(*)").is_none());
+
+    // Decline on unrelated predicate WHERE n.age IS NOT NULL AND n.other = 1:
+    assert!(index_answer(
+        &view,
+        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.other = 1 RETURN min(n.age), max(n.age)"
+    )
+    .is_none());
+}
+
+/// GH #2462 (REL8-4146): low-cardinality `count(DISTINCT n.k)` from live RANGE index keys.
+#[test]
+fn distinct_count_from_range_index_keys() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE RANGE INDEX t_val FOR (n:T) ON (n.val)").unwrap();
+
+    // 32 distinct values in 4,096 rows:
+    exec_autocommit(
+        &g,
+        "UNWIND range(0, 4095) AS i CREATE (:T {val: i % 32, other: i})",
+    )
+    .unwrap();
+
+    let view = ExecGraph::read(&g);
+    let q = "MATCH (n:T) RETURN count(DISTINCT n.val)";
+    let got = index_answer(&view, q).expect("distinct count must engage for low cardinality");
+    assert_eq!(got, vec![vec![Value::Int(32)]]);
+    assert_eq!(got, scan_answer(&view, q));
+
+    // With WHERE n.val IS NOT NULL:
+    let q_guarded = "MATCH (n:T) WHERE n.val IS NOT NULL RETURN count(DISTINCT n.val)";
+    let got_guarded = index_answer(&view, q_guarded).expect("guarded distinct count must engage");
+    assert_eq!(got_guarded, vec![vec![Value::Int(32)]]);
+    assert_eq!(got_guarded, scan_answer(&view, q_guarded));
+
+    // Inline WHERE:
+    let q_inline = "MATCH (n:T WHERE n.val IS NOT NULL) RETURN count(DISTINCT n.val)";
+    let got_inline =
+        index_answer(&view, q_inline).expect("inline guarded distinct count must engage");
+    assert_eq!(got_inline, vec![vec![Value::Int(32)]]);
+    assert_eq!(got_inline, scan_answer(&view, q_inline));
+
+    // SHOW INDEXES YIELD readCount increments by 1:
+    drop(view);
+    let before_rows = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "SHOW INDEXES YIELD name, readCount WHERE name = 't_val' RETURN readCount",
+    )
+    .rows;
+    let before = before_rows[0][0].as_int().unwrap();
+    let res = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "MATCH (n:T) RETURN count(DISTINCT n.val)",
+    )
+    .rows;
+    assert_eq!(res, vec![vec![Value::Int(32)]]);
+    let after_rows = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "SHOW INDEXES YIELD name, readCount WHERE name = 't_val' RETURN readCount",
+    )
+    .rows;
+    let after = after_rows[0][0].as_int().unwrap();
+    assert_eq!(
+        after - before,
+        1,
+        "SHOW INDEXES readCount must increment by 1 for count(DISTINCT)"
+    );
+
+    // Add missing/null properties and duplicates:
+    exec_autocommit(&g, "CREATE (:T), (:T {val: null}), (:T {val: 5})").unwrap();
+    let view = ExecGraph::read(&g);
+    let got_with_nulls = index_answer(&view, q).expect("must engage with nulls present");
+    assert_eq!(got_with_nulls, vec![vec![Value::Int(32)]]);
+    assert_eq!(got_with_nulls, scan_answer(&view, q));
+
+    // Mass deletion leaving 6 live rows (4 distinct values):
+    drop(view);
+    exec_autocommit(&g, "MATCH (n:T) WHERE NOT (n.val IN [1, 2, 3, 4]) DELETE n").unwrap();
+    exec_autocommit(&g, "MATCH (n:T) WITH n SKIP 6 DELETE n").unwrap();
+
+    // Now total live rows = 6. But index still holds stale keys from deleted nodes (keys > 6 / 4 = 1).
+    // Must decline cleanly to scan with 0 lookups and return exact answer 4!
+    let before_rows = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "SHOW INDEXES YIELD name, readCount WHERE name = 't_val' RETURN readCount",
+    )
+    .rows;
+    let before = before_rows[0][0].as_int().unwrap();
+    let view = ExecGraph::read(&g);
+    assert!(
+        index_answer(&view, q).is_none(),
+        "must decline when keys > total / 4"
+    );
+    let scan_res = exec_cypher_on(&view, q).rows;
+    assert_eq!(scan_res, vec![vec![Value::Int(4)]]);
+    drop(view);
+    let after_rows = exec_cypher_on(
+        &ExecGraph::read(&g),
+        "SHOW INDEXES YIELD name, readCount WHERE name = 't_val' RETURN readCount",
+    )
+    .rows;
+    let after = after_rows[0][0].as_int().unwrap();
+    assert_eq!(
+        after, before,
+        "declined distinct count must make 0 index lookups"
+    );
+
+    // Integral floats (1 vs 1.0) share the Int order key and equal the scan:
+    let g_integral = Graph::default();
+    exec_autocommit(&g_integral, "CREATE RANGE INDEX i_val FOR (n:I) ON (n.val)").unwrap();
+    exec_autocommit(
+        &g_integral,
+        "UNWIND range(1, 100) AS i CREATE (:I {val: 1})",
+    )
+    .unwrap();
+    exec_autocommit(&g_integral, "CREATE (:I {val: 1.0})").unwrap();
+    let view_integral = ExecGraph::read(&g_integral);
+    let q_integral = "MATCH (n:I) RETURN count(DISTINCT n.val)";
+    let got_integral =
+        index_answer(&view_integral, q_integral).expect("integral floats share Int order key");
+    assert_eq!(got_integral, vec![vec![Value::Int(1)]]);
+    assert_eq!(got_integral, scan_answer(&view_integral, q_integral));
+
+    // Mixed types (Int and Float, Int and String) decline to scan:
+    let g_float = Graph::default();
+    exec_autocommit(&g_float, "CREATE RANGE INDEX f_val FOR (n:F) ON (n.val)").unwrap();
+    exec_autocommit(&g_float, "UNWIND range(1, 100) AS i CREATE (:F {val: 1})").unwrap();
+    exec_autocommit(&g_float, "CREATE (:F {val: 1.5})").unwrap();
+    let view_float = ExecGraph::read(&g_float);
+    let q_float = "MATCH (n:F) RETURN count(DISTINCT n.val)";
+    assert!(
+        index_answer(&view_float, q_float).is_none(),
+        "floats off order must decline"
+    );
+    assert_eq!(
+        exec_cypher_on(&view_float, q_float).rows,
+        vec![vec![Value::Int(2)]]
+    );
+
+    let g_str = Graph::default();
+    exec_autocommit(&g_str, "CREATE RANGE INDEX s_val FOR (n:S) ON (n.val)").unwrap();
+    exec_autocommit(&g_str, "UNWIND range(1, 100) AS i CREATE (:S {val: 1})").unwrap();
+    exec_autocommit(&g_str, "CREATE (:S {val: 'one'})").unwrap();
+    let view_str = ExecGraph::read(&g_str);
+    let q_str = "MATCH (n:S) RETURN count(DISTINCT n.val)";
+    assert!(
+        index_answer(&view_str, q_str).is_none(),
+        "mixed Int and String must decline"
+    );
+    assert_eq!(
+        exec_cypher_on(&view_str, q_str).rows,
+        vec![vec![Value::Int(2)]]
+    );
+
+    // High cardinality decline (keys > total / 4):
+    let g_high = Graph::default();
+    exec_autocommit(&g_high, "CREATE RANGE INDEX h_val FOR (n:H) ON (n.val)").unwrap();
+    // 50 distinct keys in 100 rows: 50 > 100 / 4 = 25
+    exec_autocommit(
+        &g_high,
+        "UNWIND range(1, 100) AS i CREATE (:H {val: i % 50})",
+    )
+    .unwrap();
+    let view_high = ExecGraph::read(&g_high);
+    let q_high = "MATCH (n:H) RETURN count(DISTINCT n.val)";
+    assert!(
+        index_answer(&view_high, q_high).is_none(),
+        "high cardinality must decline to scan"
+    );
+    assert_eq!(
+        exec_cypher_on(&view_high, q_high).rows,
+        vec![vec![Value::Int(50)]]
+    );
+}
+
+/// ADR-1010 differential test: generate varied datasets and assert `count(DISTINCT n.k)`
+/// returns identical answers with the specialization ON vs OFF.
+#[test]
+fn distinct_count_differential_oracle() {
+    let mut rng = Rng(0x2462_4146_1010);
+    for round in 0..25 {
+        let g = Graph::default();
+        exec_autocommit(&g, "CREATE RANGE INDEX d_val FOR (n:Diff) ON (n.val)").unwrap();
+
+        let num_nodes = 20 + rng.below(80) as usize;
+        let cardinality = 1 + rng.below(20) as usize;
+        let null_percent = rng.below(40) as usize;
+
+        let kind = rng.below(3);
+        for _ in 0..num_nodes {
+            let is_null = (rng.below(100) as usize) < null_percent;
+            let query = if is_null {
+                "CREATE (:Diff)".to_string()
+            } else {
+                let v = rng.below(cardinality as u64);
+                match kind {
+                    0 => format!("CREATE (:Diff {{val: {v}}})"),
+                    1 => format!("CREATE (:Diff {{val: 'str_{v}'}})"),
+                    _ => {
+                        if rng.below(2) == 0 {
+                            format!("CREATE (:Diff {{val: {v}}})")
+                        } else {
+                            format!("CREATE (:Diff {{val: {v}.5}})")
+                        }
+                    }
+                }
+            };
+            exec_autocommit(&g, &query).unwrap();
+        }
+
+        let del_count = rng.below(num_nodes as u64 / 3);
+        if del_count > 0 {
+            exec_autocommit(
+                &g,
+                &format!("MATCH (n:Diff) WITH n LIMIT {del_count} DELETE n"),
+            )
+            .unwrap();
+        }
+
+        let q = "MATCH (n:Diff) RETURN count(DISTINCT n.val)";
+        let q_guarded = "MATCH (n:Diff) WHERE n.val IS NOT NULL RETURN count(DISTINCT n.val)";
+
+        let (ans_on, ans_on_guarded) = {
+            let _guard = super::index_aggregates::with_distinct_count_enabled(true);
+            let view = ExecGraph::read(&g);
+            let r1 = exec_cypher_on(&view, q).rows;
+            let r2 = exec_cypher_on(&view, q_guarded).rows;
+            (r1, r2)
+        };
+
+        let (ans_off, ans_off_guarded) = {
+            let _guard = super::index_aggregates::with_distinct_count_enabled(false);
+            let view = ExecGraph::read(&g);
+            let r1 = exec_cypher_on(&view, q).rows;
+            let r2 = exec_cypher_on(&view, q_guarded).rows;
+            (r1, r2)
+        };
+
+        assert_eq!(
+            ans_on, ans_off,
+            "round {round}: count(DISTINCT) ON vs OFF mismatch"
+        );
+        assert_eq!(
+            ans_on_guarded, ans_off_guarded,
+            "round {round}: guarded count(DISTINCT) ON vs OFF mismatch"
+        );
+        assert_eq!(
+            ans_on, ans_on_guarded,
+            "round {round}: unguarded vs guarded mismatch"
         );
     }
 }

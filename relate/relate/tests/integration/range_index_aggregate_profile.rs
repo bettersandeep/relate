@@ -1,0 +1,107 @@
+//! PROFILE plan-shape assertions and syntactic perturbation tests for
+//! index-backed extrema and distinct count queries (ADR-0611, ADR-1019).
+//!
+//! Confirms that `PROFILE` on both guarded `min`/`max` and `count(DISTINCT)`
+//! executes accurately and that syntactic perturbations (inline `WHERE` vs
+//! clause `WHERE`, `$param` vs literal, `AND` order) land on the same
+//! plan shape (`EagerAggregation` over `NodeByLabelScan`).
+
+use std::collections::BTreeMap;
+
+use crate::common;
+
+use common::fixtures::connection;
+use common::plan::{find_node, plan};
+use relate::Value;
+
+#[test]
+fn guarded_min_max_profile_plan_shape_and_perturbations() {
+    let mut conn = connection();
+    conn.query("CREATE RANGE INDEX item_val FOR (n:Item) ON (n.val)")
+        .unwrap();
+
+    conn.query("UNWIND range(1, 100) AS i CREATE (:Item {val: i}), (:Item {val: null})")
+        .unwrap();
+
+    let expected = vec![vec![Value::Int(1), Value::Int(100)]];
+
+    // Perturbations: clause WHERE, inline WHERE
+    let q_clause = "PROFILE MATCH (n:Item) WHERE n.val IS NOT NULL RETURN min(n.val), max(n.val)";
+    let q_inline = "PROFILE MATCH (n:Item WHERE n.val IS NOT NULL) RETURN min(n.val), max(n.val)";
+
+    let res_clause = conn.query(q_clause).expect("clause WHERE PROFILE");
+    let res_inline = conn.query(q_inline).expect("inline WHERE PROFILE");
+
+    assert_eq!(res_clause.rows, expected, "clause WHERE rows");
+    assert_eq!(res_inline.rows, expected, "inline WHERE rows");
+
+    let tree_clause = plan(&res_clause);
+    let tree_inline = plan(&res_inline);
+
+    assert_eq!(tree_clause.operator, "EagerAggregation");
+    assert_eq!(tree_inline.operator, "EagerAggregation");
+    assert!(find_node(tree_clause, "NodeByLabelScan").is_some());
+    assert!(find_node(tree_inline, "NodeByLabelScan").is_some());
+
+    // Bounded range with IS NOT NULL guard: literal, parameter, AND order
+    let expected_bounded = vec![vec![Value::Int(10), Value::Int(100)]];
+    let q_bound1 = "PROFILE MATCH (n:Item) WHERE n.val IS NOT NULL AND n.val >= 10 RETURN min(n.val), max(n.val)";
+    let q_bound2 = "PROFILE MATCH (n:Item) WHERE n.val >= 10 AND n.val IS NOT NULL RETURN min(n.val), max(n.val)";
+    let q_bound_inline = "PROFILE MATCH (n:Item WHERE n.val IS NOT NULL AND n.val >= 10) RETURN min(n.val), max(n.val)";
+
+    let res1 = conn.query(q_bound1).expect("bound 1 PROFILE");
+    let res2 = conn.query(q_bound2).expect("bound 2 PROFILE");
+    let res_b_inline = conn.query(q_bound_inline).expect("bound inline PROFILE");
+
+    assert_eq!(res1.rows, expected_bounded, "bound 1 rows");
+    assert_eq!(res2.rows, expected_bounded, "bound 2 rows");
+    assert_eq!(res_b_inline.rows, expected_bounded, "bound inline rows");
+
+    let mut params = BTreeMap::new();
+    params.insert("lo".to_string(), Value::Int(10));
+    let q_param = "PROFILE MATCH (n:Item) WHERE n.val IS NOT NULL AND n.val >= $lo RETURN min(n.val), max(n.val)";
+    let res_param = conn
+        .query_with_params(q_param, params)
+        .expect("param bound PROFILE");
+    assert_eq!(res_param.rows, expected_bounded, "param bound rows");
+
+    let leaf_op = &plan(&res1).children[0].operator;
+    for r in [&res1, &res2, &res_b_inline, &res_param] {
+        let t = plan(r);
+        assert_eq!(t.operator, "EagerAggregation");
+        assert_eq!(
+            &t.children[0].operator, leaf_op,
+            "perturbations must land on the same leaf operator"
+        );
+    }
+}
+
+#[test]
+fn distinct_count_profile_plan_shape_and_perturbations() {
+    let mut conn = connection();
+    conn.query("CREATE RANGE INDEX item_cat FOR (n:ItemCat) ON (n.cat)")
+        .unwrap();
+
+    conn.query("UNWIND range(1, 120) AS i CREATE (:ItemCat {cat: i % 10}), (:ItemCat {cat: null})")
+        .unwrap();
+
+    let expected = vec![vec![Value::Int(10)]];
+
+    let q_bare = "PROFILE MATCH (n:ItemCat) RETURN count(DISTINCT n.cat)";
+    let q_clause = "PROFILE MATCH (n:ItemCat) WHERE n.cat IS NOT NULL RETURN count(DISTINCT n.cat)";
+    let q_inline = "PROFILE MATCH (n:ItemCat WHERE n.cat IS NOT NULL) RETURN count(DISTINCT n.cat)";
+
+    let res_bare = conn.query(q_bare).expect("bare count(DISTINCT)");
+    let res_clause = conn.query(q_clause).expect("clause WHERE count(DISTINCT)");
+    let res_inline = conn.query(q_inline).expect("inline WHERE count(DISTINCT)");
+
+    assert_eq!(res_bare.rows, expected, "bare rows");
+    assert_eq!(res_clause.rows, expected, "clause WHERE rows");
+    assert_eq!(res_inline.rows, expected, "inline WHERE rows");
+
+    for r in [&res_bare, &res_clause, &res_inline] {
+        let t = plan(r);
+        assert_eq!(t.operator, "EagerAggregation");
+        assert!(find_node(t, "NodeByLabelScan").is_some());
+    }
+}
