@@ -42,8 +42,8 @@ use crate::exec::catalog::count_value;
 /// A validated `[lower, upper]` range window whose closed ends agree on one
 /// single-variant extremum key family (`Int` or `String`).
 pub(super) struct RangeWindow {
-    lower: OrderedWalkStart,
-    upper: OrderedWalkStart,
+    pub(super) lower: OrderedWalkStart,
+    pub(super) upper: OrderedWalkStart,
 }
 
 impl RangeWindow {
@@ -51,7 +51,7 @@ impl RangeWindow {
     /// bounds `(var, key)` against an `Int` or `String` literal/parameter via
     /// `<`, `<=`, `>`, `>=`, or `=`. Returns `None` if any conjunct is outside
     /// that vocabulary or if lower and upper bounds mix value families.
-    fn from_conjuncts(
+    pub(super) fn from_conjuncts(
         var: &SmallName,
         key: &SmallName,
         conjuncts: &[&Expr],
