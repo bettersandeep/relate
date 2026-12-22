@@ -773,12 +773,12 @@ fn companion_default(value: Option<&str>) -> bool {
     !off_spelling(value)
 }
 
-/// The one off-spelling vocabulary every on-by-default vector engine
-/// switch (`RELATE_VECTOR_COMPANION`, `RELATE_VECTOR_FILTER_FIRST`)
-/// reads: `off`, `0`, `false` or `no`, case-insensitive, whitespace
-/// tolerated. An absent, empty or unrecognized value is not a denial —
-/// the escape hatches are denials, never opt-ins.
-fn off_spelling(value: Option<&str>) -> bool {
+/// The one off-spelling vocabulary every on-by-default engine switch
+/// (`RELATE_VECTOR_COMPANION`, `RELATE_VECTOR_FILTER_FIRST`,
+/// `RELATE_NULLABLE_FIRST_PAGE`) reads: `off`, `0`, `false` or `no`,
+/// case-insensitive, whitespace tolerated. An absent, empty or unrecognized
+/// value is not a denial — the escape hatches are denials, never opt-ins.
+pub(crate) fn off_spelling(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),

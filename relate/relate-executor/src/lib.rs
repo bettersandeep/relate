@@ -213,6 +213,7 @@ pub use graph::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use exec::fulltext::take_fulltext_parallel_corpus_builds;
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use exec::ordered_source::{
     with_nullable_first_page_disabled, with_nullable_first_page_enabled,

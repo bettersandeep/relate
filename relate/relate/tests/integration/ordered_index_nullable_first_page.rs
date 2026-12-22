@@ -223,3 +223,29 @@ fn adr_1010_differential_on_off_parity() {
         }
     }
 }
+
+#[test]
+fn secondary_order_by_keys_keep_full_scan_to_preserve_tie_breaking() {
+    let mut c = connection();
+    run(&mut c, "CREATE RANGE INDEX tie_k FOR (n:TieN) ON (n.k)");
+    // 10 nodes with tied k = 1 and varying i = 1..=10.
+    run(
+        &mut c,
+        "UNWIND range(1, 10) AS i CREATE (:TieN {k: 1, i: i})",
+    );
+    // Secondary ORDER BY n.i DESC should return [(1, 10), (1, 9)].
+    let q = "MATCH (n:TieN) RETURN n.k, n.i ORDER BY n.k, n.i DESC LIMIT 2";
+    let rows = run(&mut c, q);
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(1), Value::Int(9)],
+        ]
+    );
+    let read = reads(&mut c, q);
+    assert!(
+        read >= 10,
+        "expected full scan (>= 10 reads) for secondary ORDER BY, got {read}"
+    );
+}

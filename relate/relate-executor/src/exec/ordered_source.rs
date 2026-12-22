@@ -205,6 +205,7 @@ pub(super) fn nearest_arm(
     graph.exact_degree_still_valid(epoch).then_some(ids)
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_NULLABLE_FIRST_PAGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -212,44 +213,102 @@ thread_local! {
 /// The diagnostic switch `RELATE_NULLABLE_FIRST_PAGE`: `off`, `0`, `false` or `no`
 /// disables serving nullable ascending first pages from range index buckets (ADR-1020).
 pub(crate) fn nullable_first_page_enabled() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(forced) = TEST_NULLABLE_FIRST_PAGE.with(|c| c.get()) {
         return forced;
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var("RELATE_NULLABLE_FIRST_PAGE")
-            .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "off" | "0" | "false" | "no"
-                )
-            })
+        !crate::vector_config::off_spelling(
+            std::env::var("RELATE_NULLABLE_FIRST_PAGE").ok().as_deref(),
+        )
     })
 }
 
-pub fn with_nullable_first_page_disabled<R>(f: impl FnOnce() -> R) -> R {
+#[cfg(any(test, feature = "test-hooks"))]
+fn with_nullable_first_page_override<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<bool>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_NULLABLE_FIRST_PAGE.with(|c| c.set(self.0));
         }
     }
-    let prev = TEST_NULLABLE_FIRST_PAGE.with(|c| c.replace(Some(false)));
+    let prev = TEST_NULLABLE_FIRST_PAGE.with(|c| c.replace(Some(enabled)));
     let _guard = Reset(prev);
     f()
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_nullable_first_page_disabled<R>(f: impl FnOnce() -> R) -> R {
+    with_nullable_first_page_override(false, f)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn with_nullable_first_page_enabled<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_NULLABLE_FIRST_PAGE.with(|c| c.set(self.0));
-        }
+    with_nullable_first_page_override(true, f)
+}
+
+struct FirstPage<'a> {
+    label: &'a SmallName,
+    key: &'a SmallName,
+    limit: usize,
+}
+
+fn first_page_plan<'a>(
+    graph: &ExecGraph<'_>,
+    node: &'a NodePattern,
+    row: &Row,
+    where_clause: Option<&Expr>,
+    params: &BTreeMap<String, Value>,
+    basis: &'a OrderBasis,
+) -> Option<FirstPage<'a>> {
+    if !nullable_first_page_enabled() || where_clause.is_some() || node.where_clause.is_some() {
+        return None;
     }
-    let prev = TEST_NULLABLE_FIRST_PAGE.with(|c| c.replace(Some(true)));
-    let _guard = Reset(prev);
-    f()
+    let OrderBasis::Property {
+        var,
+        key,
+        direction: Extremum::Min,
+        first_page: Some(limit),
+    } = basis
+    else {
+        return None;
+    };
+    let [(label, _)] = node.labels.as_slice() else {
+        return None;
+    };
+    let n = resolve_page_bounds(graph, params, None, Some(limit))
+        .ok()
+        .and_then(|p| p.window())
+        .filter(|n| n.get() <= 256)?;
+    if node.force_scan
+        || graph.has_property_defaults()
+        || !id_walk::id_walk_eligible(graph, node, row, var)
+    {
+        return None;
+    }
+    let is_posted = label.with_str(|label| {
+        key.with_str(|key| graph.base().ordered_posted_pair(label, key).is_some())
+    });
+    if !is_posted {
+        return None;
+    }
+    Some(FirstPage {
+        label,
+        key,
+        limit: n.get(),
+    })
+}
+
+fn serves_nullable_first_page(
+    graph: &ExecGraph<'_>,
+    node: &NodePattern,
+    row: &Row,
+    where_clause: Option<&Expr>,
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> bool {
+    first_page_plan(graph, node, row, where_clause, params, basis).is_some()
 }
 
 // Ascending nulls follow all posted values. Collect complete buckets
@@ -262,38 +321,12 @@ fn nullable_prefix(
     row: &Row,
     basis: &OrderBasis,
 ) -> Result<Option<Vec<NodeId>>> {
-    if !nullable_first_page_enabled() {
-        return Ok(None);
-    }
-    let OrderBasis::Property {
-        var,
-        key,
-        direction: Extremum::Min,
-        first_page: Some(limit),
-    } = basis
-    else {
+    let Some(plan) = first_page_plan(graph, np, row, None, params, basis) else {
         return Ok(None);
     };
-    let [(label, _)] = np.labels.as_slice() else {
-        return Ok(None);
-    };
-    let Some(n) = resolve_page_bounds(graph, params, None, Some(limit))
-        .ok()
-        .and_then(|p| p.window())
-        .filter(|n| n.get() <= 256)
-    else {
-        return Ok(None);
-    };
-    if np.force_scan
-        || np.where_clause.is_some()
-        || graph.has_property_defaults()
-        || !id_walk::id_walk_eligible(graph, np, row, var)
-    {
-        return Ok(None);
-    }
     let epoch = graph.base().write_epoch_snapshot();
-    let Some(mut walk) = label.with_str(|label| {
-        key.with_str(|key| {
+    let Some(mut walk) = plan.label.with_str(|label| {
+        plan.key.with_str(|key| {
             graph.base().ordered_posted_walk_from(
                 label,
                 key,
@@ -305,56 +338,18 @@ fn nullable_prefix(
     }) else {
         return Ok(None);
     };
-    let mut ids = Vec::with_capacity(n.get());
-    while ids.len() < n.get() {
+    let mut ids = Vec::with_capacity(plan.limit);
+    while ids.len() < plan.limit {
         graph.cancel_tick()?;
         let Some(bucket) = graph.base().next_ordered_bucket_at(&mut walk).into_next()? else {
             return Ok(None);
         };
-        let need = n.get() - ids.len();
+        let need = plan.limit - ids.len();
         let take = bucket.len().min(need);
         ids.extend_from_slice(&bucket[..take]);
         crate::ctx::count_node_reads(take as u64);
     }
     Ok(graph.exact_degree_still_valid(epoch).then_some(ids))
-}
-
-fn serves_nullable_first_page(
-    graph: &ExecGraph<'_>,
-    node: &NodePattern,
-    row: &Row,
-    where_clause: Option<&Expr>,
-    params: &BTreeMap<String, Value>,
-    basis: &OrderBasis,
-) -> bool {
-    if !nullable_first_page_enabled() || where_clause.is_some() || node.where_clause.is_some() {
-        return false;
-    }
-    let OrderBasis::Property {
-        var,
-        key,
-        direction: Extremum::Min,
-        first_page: Some(limit),
-    } = basis
-    else {
-        return false;
-    };
-    let [(label, _)] = node.labels.as_slice() else {
-        return false;
-    };
-    let Some(_n) = resolve_page_bounds(graph, params, None, Some(limit))
-        .ok()
-        .and_then(|p| p.window())
-        .filter(|n| n.get() <= 256)
-    else {
-        return false;
-    };
-    !node.force_scan
-        && !graph.has_property_defaults()
-        && id_walk::id_walk_eligible(graph, node, row, var)
-        && label.with_str(|label| {
-            key.with_str(|key| graph.base().ordered_posted_pair(label, key).is_some())
-        })
 }
 
 /// The ordered arms of the start-node funnel, in preference order: the

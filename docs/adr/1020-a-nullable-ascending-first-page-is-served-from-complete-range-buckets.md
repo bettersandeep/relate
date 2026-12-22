@@ -70,6 +70,11 @@ from its lowest key, subject to the following rules:
    even when a single key holds 100,000 tied nodes.
 
 3. **Exclusions**:
+   - Secondary `ORDER BY` keys: Single-key `ORDER BY` (`order_items.len() == 1`)
+     is strictly required. When secondary sort keys are present, tied nodes
+     within a primary key bucket must be ordered according to those secondary
+     keys; truncating a tied bucket at `N` would drop nodes that win on
+     subsequent keys, so multi-key orderings stay on the general scan.
    - `DESC`: In descending order, nulls sort first. Since the range index
      does not index nulls, the prefix cannot prove the initial rows without
      scanning.

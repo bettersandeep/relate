@@ -102,7 +102,8 @@ impl OrderAnalysis {
             Some(limit),
         ) = (&mut basis, fields.limit)
         {
-            if !fields.distinct
+            if order_items.len() == 1
+                && !fields.distinct
                 && fields.skip.is_none()
                 && fields.where_clause.is_none()
                 && limit.is_seek_const()
