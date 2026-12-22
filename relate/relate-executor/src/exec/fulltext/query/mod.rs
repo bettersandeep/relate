@@ -177,15 +177,19 @@ impl QueryClause {
     /// exact-term leaf (`Should`, [`Target::Term`]); `None` for every other
     /// clause.
     pub(super) fn exact_term(&self) -> Option<(&str, Option<&str>)> {
-        match (self.occur, &self.node) {
-            (
-                Occur::Should,
-                Node::Leaf(Leaf {
-                    property,
-                    target: Target::Term(term),
-                    ..
-                }),
-            ) => Some((term, property.as_deref())),
+        self.exact_term_for(Occur::Should)
+    }
+
+    fn exact_term_for(&self, occur: Occur) -> Option<(&str, Option<&str>)> {
+        if self.occur != occur {
+            return None;
+        }
+        match &self.node {
+            Node::Leaf(Leaf {
+                property,
+                target: Target::Term(term),
+                ..
+            }) => Some((term, property.as_deref())),
             _ => None,
         }
     }
@@ -202,6 +206,24 @@ pub(super) struct Group {
 }
 
 impl Group {
+    /// Boosts affect scores, not membership. Only compare siblings after
+    /// analysis and field inheritance, never terms across group boundaries.
+    pub(super) fn has_contradictory_terms(&self) -> bool {
+        let mut prohibited = self
+            .clauses
+            .iter()
+            .filter_map(|clause| clause.exact_term_for(Occur::MustNot))
+            .peekable();
+        if prohibited.peek().is_none() {
+            return false;
+        }
+        let prohibited: std::collections::HashSet<_> = prohibited.collect();
+        self.clauses
+            .iter()
+            .filter_map(|clause| clause.exact_term_for(Occur::Must))
+            .any(|term| prohibited.contains(&term))
+    }
+
     /// Whether every leaf of the tree is an exact term (qualified or not):
     /// the shapes a delta overlay corrects (ADR-0973).
     pub(super) fn all_exact_terms(&self) -> bool {

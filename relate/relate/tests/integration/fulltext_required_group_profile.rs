@@ -106,3 +106,34 @@ fn a_group_with_one_live_alternative_still_scans_identically() {
         }
     }
 }
+
+#[test]
+fn contradictory_exact_terms_discard_only_their_own_group() {
+    let mut c = store();
+    for spelling in SPELLINGS {
+        for query in [
+            "common AND NOT COMMON",
+            "-common +common",
+            "body:common AND NOT body:common^2",
+            "needle AND (common AND NOT common)",
+        ] {
+            let (facts, rows) = profiled(&mut c, query, spelling);
+            assert!(rows.is_empty(), "{query}: {rows:?}");
+            assert_eq!((facts.postings_read, facts.docs_scored), (0, 0), "{query}");
+        }
+        let (_, expected) = profiled(&mut c, "needle", spelling);
+        let query = "(common AND NOT common) OR needle";
+        let (facts, rows) = profiled(&mut c, query, spelling);
+        assert_eq!(facts.postings_read, 1);
+        assert_eq!(single_hit(&rows, query), single_hit(&expected, "needle"));
+
+        for query in [
+            "body:needle AND NOT title:needle",
+            "needle OR absent -absent",
+            "needle -the",
+        ] {
+            let (_, rows) = profiled(&mut c, query, spelling);
+            assert_eq!(single_hit(&rows, query), single_hit(&expected, "needle"));
+        }
+    }
+}

@@ -236,6 +236,13 @@ struct QueryCompiler<'a, 'g> {
 
 impl<'a, 'g> QueryCompiler<'a, 'g> {
     fn compile_group(&mut self, group: &Group) -> Result<EvalGroup> {
+        // An empty group admits no document, including when nested under OR.
+        if group.has_contradictory_terms() {
+            return Ok(EvalGroup {
+                clauses: Vec::new(),
+                boost: group.boost,
+            });
+        }
         let mut clauses = Vec::with_capacity(group.clauses.len());
         for clause in &group.clauses {
             let node = match &clause.node {
