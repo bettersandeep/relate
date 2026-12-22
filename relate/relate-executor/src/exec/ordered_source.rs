@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use relate_core::{NodeId, Result, Value};
 use relate_ir::{
-    rejects_null_property, where_cannot_fail_over_vars, Expr, NodePattern, PathPattern,
+    is_key, rejects_null_property, where_cannot_fail_over_vars, BinaryOp, Expr, NodePattern,
+    PathPattern,
 };
 use relate_names::{LabelId, PropKeyId, SmallName};
 
@@ -26,6 +27,83 @@ mod id_walk;
 
 pub(crate) use id_walk::{ordered_node_id_arm, NodeIdWalk};
 
+const MAX_POSTINGS: usize = 32;
+
+fn is_small_range_in_list(expr: &Expr, params: &BTreeMap<String, Value>) -> bool {
+    match expr {
+        Expr::List(xs) => {
+            xs.len() <= MAX_POSTINGS
+                && xs
+                    .iter()
+                    .all(|v| matches!(v, Expr::Int(_) | Expr::String(_)))
+        }
+        Expr::Parameter(name) => match params.get(name) {
+            Some(Value::List(xs)) => {
+                xs.len() <= MAX_POSTINGS
+                    && xs
+                        .iter()
+                        .all(|v| matches!(v, Value::Int(_) | Value::String(_)))
+            }
+            _ => false,
+        },
+        Expr::RuntimeValue(Value::List(xs)) => {
+            xs.len() <= MAX_POSTINGS
+                && xs
+                    .iter()
+                    .all(|v| matches!(v, Value::Int(_) | Value::String(_)))
+        }
+        _ => false,
+    }
+}
+
+fn declines_small_range_in_list(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    conjuncts: &[Expr],
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+    label: &str,
+) -> bool {
+    let Some(basis_key) = basis_property_key(basis) else {
+        return false;
+    };
+    let mut all: Vec<&Expr> = Vec::with_capacity(conjuncts.len() + 1);
+    for c in conjuncts {
+        super::pushdown::and_conjuncts(c, &mut all);
+    }
+    if let Some(w) = np.where_clause.as_ref() {
+        super::pushdown::and_conjuncts(w, &mut all);
+    }
+    all.into_iter().any(|expr| {
+        let Expr::Binary {
+            op: BinaryOp::In,
+            left,
+            right,
+        } = expr
+        else {
+            return false;
+        };
+        if !is_key(left, basis.var(), basis_key) {
+            return false;
+        }
+        if !is_small_range_in_list(right, params) {
+            return false;
+        }
+        let Some(crate::pattern_walk::Seek::Range(_, seek)) =
+            crate::pattern_walk::leaf_seek(basis.var(), expr, graph, row, params)
+        else {
+            return false;
+        };
+        basis_key.with_str(|key| {
+            graph
+                .base()
+                .range_seek_cardinality(&[label.to_owned()], key, &seek)
+                .is_some_and(|n| n <= MAX_POSTINGS)
+        })
+    })
+}
+
 /// The walk that serves `np` in `basis` order, when every fact the arm needs
 /// holds — and `None` for a clause that runs exactly as before.
 pub(crate) fn ordered_arm(
@@ -37,6 +115,9 @@ pub(crate) fn ordered_arm(
     basis: &OrderBasis,
 ) -> Option<OrderedPostedWalk> {
     with_ordered_target(graph, np, row, conjuncts, basis, |label, key, direction| {
+        if declines_small_range_in_list(graph, np, row, conjuncts, params, basis, label) {
+            return None;
+        }
         let start = ordered_property_cursor(
             basis.var(),
             basis_property_key(basis)?,
@@ -97,9 +178,13 @@ fn serves_ordered(
     np: &NodePattern,
     row: &Row,
     conjuncts: &[Expr],
+    params: &BTreeMap<String, Value>,
     basis: &OrderBasis,
 ) -> bool {
     with_ordered_target(graph, np, row, conjuncts, basis, |label, key, _| {
+        if declines_small_range_in_list(graph, np, row, conjuncts, params, basis, label) {
+            return None;
+        }
         graph.base().ordered_posted_pair(label, key)
     })
     .is_some()
@@ -284,15 +369,34 @@ pub(crate) fn is_ordered_node_scan(
     }
     match basis {
         OrderBasis::Id {
+            var,
             direction: Extremum::Min,
             extra_vars,
-            ..
-        } => extra_vars.is_empty(),
+        } => {
+            let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
+            extra_vars.is_empty()
+                && !id_walk::contains_small_id_in_list(
+                    &var,
+                    &conjuncts,
+                    node.where_clause.as_ref(),
+                    params,
+                )
+        }
         OrderBasis::Id {
             var,
             direction: Extremum::Max,
             extra_vars,
-        } => extra_vars.is_empty() && id_walk::id_walk_eligible(graph, node, row, &var),
+        } => {
+            let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
+            extra_vars.is_empty()
+                && id_walk::id_walk_eligible(graph, node, row, &var)
+                && !id_walk::contains_small_id_in_list(
+                    &var,
+                    &conjuncts,
+                    node.where_clause.as_ref(),
+                    params,
+                )
+        }
         OrderBasis::Nearest { .. } => {
             where_clause.is_none()
                 && nearest_page(graph, params, &basis).is_some()
@@ -300,7 +404,7 @@ pub(crate) fn is_ordered_node_scan(
         }
         OrderBasis::Property { .. } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-            serves_ordered(graph, node, row, &conjuncts, &basis)
+            serves_ordered(graph, node, row, &conjuncts, params, &basis)
         }
     }
 }

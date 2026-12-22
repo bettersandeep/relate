@@ -431,6 +431,49 @@ pub(super) fn id_walk_eligible(
         && graph.sees_exact_base_stats()
 }
 
+fn is_small_int_list(expr: &Expr, params: &BTreeMap<String, Value>, max_len: usize) -> bool {
+    match expr {
+        Expr::List(xs) => xs.len() <= max_len && xs.iter().all(|v| matches!(v, Expr::Int(_))),
+        Expr::Parameter(name) => match params.get(name) {
+            Some(Value::List(xs)) => {
+                xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_)))
+            }
+            _ => false,
+        },
+        Expr::RuntimeValue(Value::List(xs)) => {
+            xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_)))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn contains_small_id_in_list(
+    var: &relate_names::SmallName,
+    conjuncts: &[Expr],
+    inline_where: Option<&Expr>,
+    params: &BTreeMap<String, Value>,
+) -> bool {
+    let mut all: Vec<&Expr> = Vec::with_capacity(conjuncts.len() + 1);
+    for c in conjuncts {
+        super::super::pushdown::and_conjuncts(c, &mut all);
+    }
+    if let Some(w) = inline_where {
+        super::super::pushdown::and_conjuncts(w, &mut all);
+    }
+    all.into_iter().any(|expr| {
+        let Expr::Binary {
+            op: relate_ir::BinaryOp::In,
+            left,
+            right,
+        } = expr
+        else {
+            return false;
+        };
+        relate_ir::id_call_variable(left) == Some(var)
+            && is_small_int_list(right, params, ID_WALK_CHUNK)
+    })
+}
+
 pub(crate) fn ordered_node_id_arm(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
@@ -448,6 +491,12 @@ pub(crate) fn ordered_node_id_arm(
         return None;
     };
     if !extra_vars.is_empty() || !id_walk_eligible(graph, np, row, var) {
+        return None;
+    }
+    // A short literal or parameter id list fits in one walk chunk even when its
+    // members span the label. Let the existing candidate funnel seek and
+    // deduplicate them; the sink still owns direction and paging.
+    if contains_small_id_in_list(var, conjuncts, np.where_clause.as_ref(), params) {
         return None;
     }
     let bounds = extract_id_bounds(var, conjuncts, np.where_clause.as_ref(), graph, row, params);
