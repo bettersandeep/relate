@@ -103,3 +103,15 @@ candidate source for the existing top-k window.
 - Out of scope, follow-ups: filtered nearest (a residual filter above the
   walk), WGS-84 (needs a sound great-circle lower bound per branch), 3D, and
   other order keys.
+
+## Later references
+
+The filtered nearest follow-up named in Consequences is delivered by
+[ADR-1033](./1033-filtered-nearest-over-the-point-index.md): one boolean
+equality on the same node, carried in the pattern's property map (the
+planner folds a clause `WHERE` conjunct into it), served by growing a
+tie-complete distance prefix within a budget. "Any `WHERE` declines"
+here narrows to any `WHERE` beyond that one folded equality. The counter
+of [ADR-0957](./0957-index-read-counters-and-profile-attribution.md)
+applies to it as one read per served page; every other clause of this
+ADR stands unchanged.

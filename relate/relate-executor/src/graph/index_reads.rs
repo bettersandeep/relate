@@ -151,8 +151,9 @@ impl Graph {
     }
 
     /// Count one lookup served by the declared POINT index over `(lid, kid)`:
-    /// one per served nearest page, after its internal retries.
-    pub(super) fn record_point_read(&self, lid: LabelId, kid: PropKeyId) {
+    /// one per served nearest page, wherever the page's caller is (the
+    /// unfiltered arm or a filtered page's widening rounds).
+    pub(crate) fn record_point_read(&self, lid: LabelId, kid: PropKeyId) {
         record_pair_read(&self.indexes.point_pairs, lid, kid);
     }
 

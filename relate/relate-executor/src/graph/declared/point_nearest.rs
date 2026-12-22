@@ -131,11 +131,10 @@ impl crate::graph::Graph {
             k,
             epoch,
         };
-        let ids = self.nearest_page(&walk)?;
-        // The retries are one lookup; a pair that vanished meanwhile serves no
-        // page and is not counted, as at every other serve site (ADR-0957).
-        self.record_point_read(lid, kid);
-        Some(ids)
+        // The retries are one lookup, and the page is counted by the arm that
+        // serves it (ADR-0957): a caller's widening rounds are internals of
+        // one page, not further reads.
+        self.nearest_page(&walk)
     }
 
     /// Classify one returned leaf from the one snapshot read of its node. A

@@ -682,3 +682,148 @@ fn nearest_point_window_keeps_dead_leaves_posted_while_an_older_snapshot_is_pinn
     reader.rollback().unwrap();
     assert_eq!(run(&mut reader, radius).rows[0][0], Value::Int(200));
 }
+
+#[test]
+fn nearest_point_window_counts_only_matching_points_and_finishes_ties() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1024) AS i CREATE (:Place:Plain \
+        {i:i, ok:i%4=0, rare:i%8=0, p:point({x:i,y:0})})",
+    );
+    run(&mut conn, PLACES);
+    let filtered = NEAREST.replace(" RETURN", " WHERE p.ok=true RETURN");
+    for query in [
+        filtered.clone(),
+        filtered.replace("p.ok=true", "true=p.ok"),
+        NEAREST.replace(":Place)", ":Place WHERE p.ok=true)"),
+        NEAREST.replace(":Place)", ":Place {ok:true})"),
+    ] {
+        let result = check_nearest_within(&mut conn, &query, 12..=48);
+        assert_eq!(common::rows::first_column_ints(&result), [4, 8, 12]);
+    }
+    // The first prefix has only one match; widening it finds the full page.
+    let query = filtered.replace("p.ok=true", "p.rare=$flag");
+    let params = BTreeMap::from([("flag".to_string(), Value::Bool(true))]);
+    let expected = run_with_params(&mut conn, &twin(&query), params.clone());
+    let result = run_with_params(&mut conn, &format!("PROFILE {query}"), params);
+    assert_eq!(result.rows, expected.rows);
+    assert_eq!(common::rows::first_column_ints(&result), [8, 16, 24]);
+    let reads = common::plan::tree_metric(plan(&result), |m| m.reads.node_reads);
+    assert!((24..128).contains(&reads), "{reads}");
+    run(
+        &mut conn,
+        "CREATE (:Place:Plain {i:0,ok:true,p:point({x:0,y:12})})",
+    );
+    let tied = check_nearest_within(&mut conn, &filtered, 13..=48);
+    assert_eq!(common::rows::first_column_ints(&tied), [4, 8, 0]);
+    check_nearest_within(
+        &mut conn,
+        &filtered.replace("LIMIT 3", "SKIP 2 LIMIT 3"),
+        16..=80,
+    );
+}
+
+#[test]
+fn nearest_point_window_declines_an_incomplete_filtered_prefix() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1024) AS i CREATE (:Place:Plain \
+        {i:i, ok:i=1 OR i>800, p:point({x:i,y:0})})",
+    );
+    run(&mut conn, PLACES);
+    let filtered = NEAREST.replace(" RETURN", " WHERE p.ok=true RETURN");
+    let result = check_nearest_within(&mut conn, &filtered, 225..=1500);
+    assert_eq!(common::rows::first_column_ints(&result), [1, 801, 802]);
+    check_nearest(&mut conn, &filtered.replace("p.ok=true", "p.i=1024"), 1);
+    check_nearest(&mut conn, &filtered.replace("p.ok=true", "p.i=1025"), 0);
+    run(&mut conn, "MATCH (p:Place) WHERE p.i > 1 REMOVE p.p");
+    let result = check_nearest_within(&mut conn, &filtered, 225..=1500);
+    assert_eq!(common::rows::first_column_ints(&result), [1, 801, 802]);
+}
+
+/// PROFILE shape for the filtered page (ADR-1033): the base query and its
+/// syntactic perturbations land on the walker; an arithmetic residual keeps
+/// the scan; the switch off runs the scan with the same rows.
+#[test]
+fn filtered_nearest_page_keeps_the_walker_across_perturbations() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,512) AS i CREATE (:Place:Plain \
+        {i:i, ok:i%4=0, p:point({x:toFloat(i),y:0.0})})",
+    );
+    run(&mut conn, PLACES);
+    let base = "MATCH (p:Place) WHERE p.ok = true RETURN p.i AS id, \
+        point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d, id LIMIT 3";
+    let inline = base.replace("(p:Place) WHERE p.ok = true", "(p:Place {ok: true})");
+    let param = base.replace("p.ok = true", "p.ok = $flag");
+    let reversed = base.replace("p.p,point({x:0.0,y:0.0})", "point({x:0.0,y:0.0}),p.p");
+    let mirrored = base.replace("p.ok = true", "true = p.ok");
+    let params = BTreeMap::from([("flag".to_string(), Value::Bool(true))]);
+    for query in [base, &inline, &param, &reversed, &mirrored] {
+        let expected = run_with_params(&mut conn, &twin(query), params.clone()).rows;
+        let profiled = run_with_params(&mut conn, &format!("PROFILE {query}"), params.clone());
+        assert_eq!(profiled.rows, expected, "{query}");
+        // The page reads its prefix; the label scan reads all 512 rows.
+        let reads = common::plan::tree_metric(plan(&profiled), |m| m.reads.node_reads);
+        assert!(reads <= 48, "{query}: {reads} node reads");
+    }
+    // Ties at the page boundary stay in the walk: the extra node sits at the
+    // third match's distance.
+    run(
+        &mut conn,
+        "CREATE (:Place:Plain {i:0, ok:true, p:point({x:12.0,y:0.0})})",
+    );
+    let tied = run_with_params(&mut conn, &format!("PROFILE {base}"), params.clone());
+    assert_eq!(common::rows::first_column_ints(&tied), [4, 8, 0]);
+    let reads = common::plan::tree_metric(plan(&tied), |m| m.reads.node_reads);
+    assert!(reads <= 48, "the tie page is a walk: {reads}");
+    // An arithmetic residual is not a boolean equality: the scan serves it.
+    let arithmetic = base.replace("p.ok = true", "p.i % 4 = 0");
+    let expected = run_with_params(&mut conn, &twin(&arithmetic), params.clone()).rows;
+    let profiled = run_with_params(&mut conn, &format!("PROFILE {arithmetic}"), params.clone());
+    assert_eq!(profiled.rows, expected);
+    let reads = common::plan::tree_metric(plan(&profiled), |m| m.reads.node_reads);
+    assert!(reads >= 300, "an arithmetic residual scans: {reads}");
+    // The switch off runs the ordinary plan with the same rows.
+    let on = run_with_params(&mut conn, base, params.clone());
+    std::env::set_var("RELATE_POINT_FILTERED_NEAREST", "off");
+    let off = run_with_params(&mut conn, &format!("PROFILE {base}"), params.clone());
+    std::env::remove_var("RELATE_POINT_FILTERED_NEAREST");
+    assert_eq!(off.rows, on.rows);
+    // Off, the equality seek plus a sort serves: more rows than the page.
+    let reads = common::plan::tree_metric(plan(&off), |m| m.reads.node_reads);
+    assert!(
+        reads > 48,
+        "the switch off serves the general plan: {reads}"
+    );
+}
+
+/// One served filtered page is one read however many prefixes it took
+/// (ADR-0957, ADR-1033): a hole at the front forces one widening.
+#[test]
+fn filtered_nearest_page_counts_one_read_across_widening() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1024) AS i CREATE (:Place \
+        {i:i, ok:i > 24, p:point({x:toFloat(i),y:0.0})})",
+    );
+    run(&mut conn, PLACES);
+    let reads = |conn: &mut relate::Connection| {
+        common::rows::rows(
+            conn,
+            "SHOW INDEXES YIELD name, readCount WHERE name='places' RETURN readCount",
+        )
+    };
+    assert_eq!(reads(&mut conn), vec![vec![Value::Int(0)]]);
+    let query = "MATCH (p:Place) WHERE p.ok = true RETURN p.i AS id, \
+        point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d, id LIMIT 3";
+    let profiled = run(&mut conn, &format!("PROFILE {query}"));
+    assert_eq!(common::rows::first_column_ints(&profiled), [25, 26, 27]);
+    assert_eq!(reads(&mut conn), vec![vec![Value::Int(1)]]);
+    run(&mut conn, query);
+    assert_eq!(reads(&mut conn), vec![vec![Value::Int(2)]]);
+}

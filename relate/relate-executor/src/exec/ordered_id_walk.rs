@@ -424,8 +424,16 @@ pub(super) fn id_walk_eligible(
     row: &Row,
     var: &relate_names::SmallName,
 ) -> bool {
-    np.properties.is_none()
-        && np.labels_serve_by_name()
+    np.properties.is_none() && unbound_scan_eligible(graph, np, row, var)
+}
+
+pub(super) fn unbound_scan_eligible(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    var: &relate_names::SmallName,
+) -> bool {
+    np.labels_serve_by_name()
         && np.variable.as_ref() == Some(var)
         && row.get_name(var).is_none()
         && graph.sees_exact_base_stats()
