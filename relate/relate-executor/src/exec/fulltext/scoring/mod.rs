@@ -265,6 +265,25 @@ impl<'a> Source<'a> {
         };
         (found, reads)
     }
+
+    /// The stream's next entry, reporting what it cost to reach, in the same
+    /// unit as [`Self::next_ge`]: a plain source yields one entry per step,
+    /// a restricted one may consume several inner entries to reach its next
+    /// allowed document.
+    pub(super) fn next_counted(&mut self) -> (Option<(u32, f64)>, u64) {
+        let entry = self.next();
+        let reads = match self {
+            Source::Restricted(restricted) => restricted.take_reads(),
+            _ => u64::from(entry.is_some()),
+        };
+        (entry, reads)
+    }
+
+    /// Whether this stream walks inner entries to reach an allowed document
+    /// rather than yielding one entry per step ([`Self::restricted_to`]).
+    pub(super) fn is_restricted(&self) -> bool {
+        matches!(self, Self::Restricted(_))
+    }
 }
 
 impl Iterator for Source<'_> {

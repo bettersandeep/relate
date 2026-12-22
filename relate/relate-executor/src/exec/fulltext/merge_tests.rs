@@ -385,3 +385,87 @@ fn a_matchless_leapfrog_observes_cancellation() {
         "{reads} postings read before the poll"
     );
 }
+
+/// `(ranked rows as (id, score bits), postings_read)` of one scan restricted
+/// to `ids`, the candidate stream pinned.
+fn restricted_scan(
+    memo: &CorpusMemo,
+    graph: &ExecGraph<'_>,
+    scan: &super::FulltextScan,
+    query: &str,
+    ids: &[i64],
+    join: Join,
+) -> (Vec<(i64, u64)>, u64) {
+    let filters = [crate::exec::search_filters::PreparedSearchFilter::Ids {
+        ids: ids.iter().copied().collect(),
+    }];
+    let _ = take_docs_scored();
+    let rows = rank_joined(
+        memo,
+        graph,
+        scan,
+        query,
+        TopWindow::new(0, 10),
+        &filters,
+        join,
+    )
+    .unwrap();
+    let reads = fulltext_scan_counters().postings_read;
+    let _ = take_docs_scored();
+    (
+        rows.into_iter().map(|(id, s)| (id, s.to_bits())).collect(),
+        reads,
+    )
+}
+
+/// A restricted stream counts the inner entries it walks to reach an allowed
+/// document in the sequential frontier too, the same unit the leapfrog's
+/// seeks report (ADR-0951): `comm*` reads its list through to document 1999
+/// and the phrase reads its four to the end, beside the two ordinary seeks.
+/// Both streams answer the same ids with bit-identical scores.
+#[test]
+fn a_restricted_frontier_counts_inner_reads_like_the_leapfrog() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    let memo = CorpusMemo::new(&graph);
+    let scan = resolve_analyzers(&graph, "sk", None).unwrap();
+    // 1 lone + 1 common + 2000 `comm*` entries read through to document 1999.
+    let wildcard = ("+lone +common comm*", 2002);
+    // 1 lone + 1 common + the phrase's four entries read through.
+    let phrase = ("+lone +common \"common needle\"", 6);
+    for (query, expected) in [wildcard, phrase] {
+        let sequential = restricted_scan(&memo, &graph, &scan, query, &[1999], Join::Sequential);
+        assert_eq!(sequential.1, expected, "{query:?} sequential reads");
+        assert_eq!(
+            sequential,
+            restricted_scan(&memo, &graph, &scan, query, &[1999], Join::Leapfrog),
+            "{query:?}: ids, order, score bits and reads"
+        );
+    }
+}
+
+/// A restricted scan no required leaf can satisfy still reports the entries
+/// its positioning read — the leapfrog stops with the same count, and the
+/// ordinary lookahead beside it stays free.
+#[test]
+fn an_unsatisfiable_restricted_scan_reports_its_positioning_reads() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    let memo = CorpusMemo::new(&graph);
+    let scan = resolve_analyzers(&graph, "sk", None).unwrap();
+    // Document 1999 is odd, so `+half` has no allowed document: one `lone`
+    // entry is read, `half` seeks past its list and reads none.
+    let sequential = restricted_scan(
+        &memo,
+        &graph,
+        &scan,
+        "+lone +half",
+        &[1999],
+        Join::Sequential,
+    );
+    assert_eq!(sequential, (Vec::new(), 1));
+    assert_eq!(
+        sequential,
+        restricted_scan(&memo, &graph, &scan, "+lone +half", &[1999], Join::Leapfrog)
+    );
+}
