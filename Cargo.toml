@@ -259,7 +259,7 @@ rustls-pemfile = "2"
 # Bolt over WebSocket (ADR-0266/ADR-0226). Server-side accept only
 # ("handshake" is the RFC 6455 handshake machinery); TLS is already
 # terminated by rustls (ADR-0109), so no tungstenite TLS feature.
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # SIGINT/SIGTERM handling without a runtime (ADR-0264/ADR-0226). On 0.4
 # while crossterm's chain still carries 0.3 (signal-hook-mio): the two
 # majors' `Signals`/`SigId` types are distinct, so no helper may be
