@@ -1,0 +1,77 @@
+name: ESP-IDF check
+
+# ADR-1037: the engine must keep building for ESP-IDF (the ESP32 family). A
+# compile-only check of the `relate` library for xtensa-esp32s3-espidf with
+# the Espressif Rust toolchain, plus the source guard that keeps 64-bit
+# atomics on the relate-core seam (ADR-1026). No tests, no clippy: the
+# Espressif toolchain is newer than the pinned one and fires lints the
+# pinned clippy does not. Device and emulator runs live in relate-embedded.
+concurrency:
+  group: espidf-check-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "relate/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/check_atomic64_seam.py"
+      - "scripts/tests/test_check_atomic64_seam.py"
+      - ".github/workflows/espidf-check.yml"
+  push:
+    branches: [main]
+    paths:
+      - "relate/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/espidf-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  atomics-seam:
+    name: 64-bit atomics come from the seam
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          python3 scripts/check_atomic64_seam.py
+          python3 scripts/tests/test_check_atomic64_seam.py
+
+  compile:
+    name: relate builds for xtensa-esp32s3-espidf
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          mold: "false"
+      - name: Install espup
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: espup
+      - name: espup install (the Xtensa Rust toolchain and LLVM)
+        timeout-minutes: 15
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: espup install --targets esp32s3 --export-file "$HOME/export-esp.sh"
+      - name: cargo check the library for the target
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          . "$HOME/export-esp.sh"
+          cargo +esp check --locked -p relate --lib --no-default-features \
+            -Z build-std=std,panic_abort --target xtensa-esp32s3-espidf

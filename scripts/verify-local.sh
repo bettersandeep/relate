@@ -55,6 +55,7 @@ skip() { # $1 = name, $2 = reason
 
 gate adr-numbers python3 scripts/check_adr_numbers.py --base "$BASE"
 gate cache-save-main-only python3 scripts/check_cache_save_main_only.py
+gate atomic64-seam python3 scripts/check_atomic64_seam.py
 gate fmt cargo fmt --all --check
 # Every repository guard (boundaries, shape, unsafe, invariants, gate-change,
 # dup, lint-baseline) from the one table CI's Lint job runs.

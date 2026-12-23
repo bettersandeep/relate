@@ -20,6 +20,7 @@ PY_GATES = {
     "release_dryrun_packages.py": "ADR-0970",
     "check_adr_numbers.py": "adr_mint.py",
     "check_cache_save_main_only.py": "save-if",
+    "check_atomic64_seam.py": "relate_core::atomic64",
     "zizmor_ratchet.py": "baseline",
     "golden_stores.py": "golden",
     "check-os-matrix.py": "Linux",
