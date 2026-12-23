@@ -81,3 +81,11 @@ against prefix references).
   patterns); it is a handful of interner map lookups per element.
 - The planner/executor duplication of start-selection policy is now
   explicit and tracked (LABS-351).
+
+## Later references
+
+- [ADR-1030](./1030-start-selection-for-id-and-anonymous-nodes.md) extends
+  start selection to price `id()`/`elementId()`/`n` identity comparisons
+  without requiring a label, to allow anonymous indexed nodes to start the
+  walk via `WalkPivot`, and to hoist id-naming inline `WHERE` predicates on
+  unlabeled nodes.

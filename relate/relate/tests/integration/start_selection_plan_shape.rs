@@ -41,6 +41,14 @@ fn element_id(c: &mut Connection, far: i64) -> String {
     id.to_string()
 }
 
+fn node_id(c: &mut Connection, far: i64) -> i64 {
+    let res = run(c, &format!("MATCH (f:Far {{id: {far}}}) RETURN id(f)"));
+    let Value::Int(id) = res.rows[0][0] else {
+        panic!("a node id is an int: {:?}", res.rows);
+    };
+    id
+}
+
 /// The statement answers `want` and reads far less than the near label.
 fn assert_starts_at_the_known_node(
     c: &mut Connection,
@@ -146,4 +154,52 @@ fn a_known_middle_node_starts_the_walk() {
     ] {
         assert_starts_at_the_known_node(&mut c, &params, query, &[30]);
     }
+}
+
+/// Additional edge cases: `id()` integer lookup, named paths anchored on an
+/// anonymous indexed pivot, and `OPTIONAL MATCH` with an inline id `WHERE`.
+#[test]
+fn id_fn_named_path_anonymous_pivot_and_optional_match() {
+    let mut c = graph();
+    let nid = node_id(&mut c, 20);
+    let eid = element_id(&mut c, 20);
+    let params = BTreeMap::from([
+        ("nid".to_string(), int(nid)),
+        ("eid".to_string(), Value::String(eid.as_str().into())),
+    ]);
+
+    // `id()` integer lookup on an unlabeled far node starts at `f`.
+    assert_starts_at_the_known_node(
+        &mut c,
+        &params,
+        "UNWIND [$nid] AS x MATCH (n:Near)-[:R]->(f) WHERE id(f) = x RETURN n.id AS id",
+        &[10],
+    );
+
+    // A named path whose pivot is anonymous preserves the full path length and
+    // nodes without scanning `:Near`.
+    assert_starts_at_the_known_node(
+        &mut c,
+        &params,
+        "UNWIND [20] AS k MATCH p = (n:Near)-[:R]->(:Far {id: k}) RETURN length(p) + n.id",
+        &[11],
+    );
+
+    // `OPTIONAL MATCH` with an unlabeled inline `WHERE` naming `f` by id
+    // preserves NULL for misses while seeking hits without scanning `:Near`.
+    let res = c
+        .query_with_params(
+            "PROFILE UNWIND [$eid, '4:rl-id:n999999'] AS x \
+             OPTIONAL MATCH (n:Near)-[:R]->(f WHERE elementId(f) = x) \
+             RETURN n.id AS id",
+            params,
+        )
+        .unwrap();
+    assert_eq!(res.rows, vec![vec![int(10)], vec![Value::Null]]);
+    let hits = tree_metric(plan(&res), |m| m.db_hits);
+    assert!(
+        hits < 60,
+        "OPTIONAL MATCH inline id WHERE scanned near label ({hits} db hits): {:?}",
+        plan(&res)
+    );
 }
