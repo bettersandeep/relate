@@ -98,27 +98,52 @@ impl EvalGroup {
             .any(|c| c.occur == Occur::Must && !c.node.can_match(live))
     }
 
-    /// The leaves every admitted document must match: the `Must` spine, in
-    /// query order. A `Must` leaf is required; a `Must` group requires the
-    /// leaves of its own `Must` clauses (a group with none - a pure
-    /// `Should` group - requires no particular leaf, only that some
-    /// alternative matches); a `Should` or `MustNot` clause requires
-    /// nothing. [`Self::has_unsatisfiable_must`] and [`Self::can_match`]
-    /// walk the same spine for the narrower question of whether it can
-    /// still be satisfied.
-    pub(super) fn required_leaves(&self) -> Vec<usize> {
+    /// The leaves every admitted document must match, in query order. A
+    /// `Must` leaf is required, and a `Must` group requires the leaves of
+    /// its own `Must` clauses. A group with no `Must` of its own requires no
+    /// particular leaf while two or more of its `Should` alternatives can
+    /// still match; when `live` leaves it exactly one, every admitted
+    /// document of the group must come through that alternative, so its
+    /// leaves are required too. A `Should` clause of a group with a `Must`,
+    /// and any `MustNot` clause, requires nothing.
+    /// [`Self::has_unsatisfiable_must`] and [`Self::can_match`] walk the
+    /// same spine for the narrower question of whether it can still be
+    /// satisfied.
+    pub(super) fn required_leaves(&self, live: &impl Fn(usize) -> bool) -> Vec<usize> {
         let mut required = Vec::new();
-        self.collect_required(&mut required);
+        self.collect_required(&mut required, live);
         required
     }
 
-    fn collect_required(&self, required: &mut Vec<usize>) {
-        for clause in self.clauses.iter().filter(|c| c.occur == Occur::Must) {
-            match &clause.node {
-                EvalNode::Leaf(leaf) => required.push(*leaf),
-                EvalNode::Group(group) => group.collect_required(required),
+    fn collect_required(&self, required: &mut Vec<usize>, live: &impl Fn(usize) -> bool) {
+        if self.clauses.iter().any(|c| c.occur == Occur::Must) {
+            for clause in self.clauses.iter().filter(|c| c.occur == Occur::Must) {
+                match &clause.node {
+                    EvalNode::Leaf(leaf) => required.push(*leaf),
+                    EvalNode::Group(group) => group.collect_required(required, live),
+                }
             }
+            return;
         }
+        // No `Must` of its own: the group admits on any `Should` matching.
+        let mut live_should = self.live_should(live);
+        let (Some(clause), None) = (live_should.next(), live_should.next()) else {
+            return;
+        };
+        match &clause.node {
+            EvalNode::Leaf(leaf) => required.push(*leaf),
+            EvalNode::Group(group) => group.collect_required(required, live),
+        }
+    }
+
+    /// The `Should` clauses whose node can still match.
+    fn live_should<'s>(
+        &'s self,
+        live: &'s impl Fn(usize) -> bool,
+    ) -> impl Iterator<Item = &'s EvalClause> {
+        self.clauses
+            .iter()
+            .filter(move |c| c.occur == Occur::Should && c.node.can_match(live))
     }
 
     /// The necessary condition [`Self::eval`]'s admission rule imposes:
@@ -129,9 +154,7 @@ impl EvalGroup {
         if self.clauses.iter().any(|c| c.occur == Occur::Must) {
             !self.has_unsatisfiable_must(live)
         } else {
-            self.clauses
-                .iter()
-                .any(|c| c.occur == Occur::Should && c.node.can_match(live))
+            self.live_should(live).next().is_some()
         }
     }
 

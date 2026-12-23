@@ -135,3 +135,11 @@ two-term path is not added.
   followers, a fuzzy required leaf, the cost crossover to the document, a tie,
   and shapes that must stay sequential.
 - A scan whose lists never meet observes cancellation within a sampling window.
+
+## Later references
+
+- [ADR-1031](./1031-fulltext-mandatory-group-live-alternative.md) widens the
+  required-leaf definition by one rule: a mandatory group with exactly one live
+  `Should` alternative contributes that alternative's leaves to the required
+  spine. The leapfrog, the cost comparison, the eligibility and the accounting
+  above stand unchanged.

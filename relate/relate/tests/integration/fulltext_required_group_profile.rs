@@ -81,9 +81,10 @@ fn a_dead_required_group_reads_no_postings_on_every_spelling() {
     }
 }
 
-/// A group with one live alternative is not vetoed: the scan reads the
-/// postings and the answer carries the same score bits as the query with
-/// the dead alternative removed.
+/// A group with one live alternative is not vetoed, and that alternative
+/// drives the AND (ADR-1031): the scan reads the plain query's entries and
+/// the answer carries the same score bits as the query with the dead
+/// alternative removed.
 #[test]
 fn a_group_with_one_live_alternative_still_scans_identically() {
     let mut c = store();
@@ -94,14 +95,15 @@ fn a_group_with_one_live_alternative_still_scans_identically() {
     assert_eq!(hit.0, DOCS);
     assert_eq!(hit, single_hit(&plain_rows, "common AND (needle)"));
     assert_eq!(dead_facts.postings_read, plain_facts.postings_read);
-    assert!(dead_facts.postings_read >= DOCS as u64, "{dead_facts:?}");
-    for query in [
-        "(absent OR needle) AND common",
-        "common AND (absent OR (needle AND common))",
+    assert_eq!(dead_facts.postings_read, 2, "{dead_facts:?}");
+    for (query, postings_read) in [
+        ("(absent OR needle) AND common", 2),
+        // The nested group's own `common` cursor is required as well.
+        ("common AND (absent OR (needle AND common))", 3),
     ] {
         for spelling in SPELLINGS {
             let (facts, rows) = profiled(&mut c, query, spelling);
-            assert!(facts.postings_read >= DOCS as u64, "{query}: {facts:?}");
+            assert_eq!(facts.postings_read, postings_read, "{query}: {facts:?}");
             assert_eq!(single_hit(&rows, query).0, DOCS, "{query}");
         }
     }

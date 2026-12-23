@@ -385,3 +385,67 @@ fn a_matchless_leapfrog_observes_cancellation() {
         "{reads} postings read before the poll"
     );
 }
+
+/// A mandatory group whose `Should` alternatives shrink to one live leaf
+/// admits only through that leaf, so it joins the required spine and the
+/// plain AND's seek applies: a boosted, nested or wildcard-dead alternative
+/// still reads the two entries. Answers and score bits stay the sequential
+/// merge's.
+#[test]
+fn a_mandatory_groups_only_live_alternative_drives_the_intersection() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for query in [
+        "common AND (lone OR missing)",
+        "common AND (missing OR (lone OR absent))",
+        "common AND (lone^2 OR absent)",
+        // `miss*` matches no term: the group still has one live leaf.
+        "common AND (lone OR miss*)",
+        "common AND (lone OR absent) AND (needle OR missing)",
+    ] {
+        let sequential = scan_with(&graph, "sk", query, Join::Sequential);
+        assert_eq!(scan_with(&graph, "sk", query, Join::Cost).2, sequential.2);
+        assert_eq!(
+            scan_with(&graph, "sk", query, Join::Leapfrog).2,
+            sequential.2
+        );
+    }
+    // The two-entry reads: the driver's entry and `common`'s at the surviving
+    // document.
+    for query in [
+        "common AND (lone OR missing)",
+        "common AND (missing OR (lone OR absent))",
+        "common AND (lone^2 OR absent)",
+        "common AND (lone OR miss*)",
+    ] {
+        assert_eq!(work(&graph, "sk", query, Join::Cost), (2, 1), "{query:?}");
+    }
+}
+
+/// The spine is unchanged where no single leaf is entailed: two live
+/// alternatives leave the group requiring no particular leaf, and a lone
+/// live alternative that cannot seek keeps the sequential merge. Both answer
+/// what the sequential merge answers.
+#[test]
+fn live_alternatives_that_do_not_single_out_a_seekable_leaf() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for query in [
+        "common AND (lone OR needle)",
+        "common AND (lone OR half)",
+        "common AND (needle OR pin)",
+        "common AND (lone* OR absent)",
+    ] {
+        let sequential = scan_with(&graph, "sk", query, Join::Sequential);
+        assert_eq!(
+            scan_with(&graph, "sk", query, Join::Cost),
+            sequential,
+            "{query:?}"
+        );
+        assert_eq!(
+            scan_with(&graph, "sk", query, Join::Leapfrog).2,
+            sequential.2,
+            "{query:?}"
+        );
+    }
+}

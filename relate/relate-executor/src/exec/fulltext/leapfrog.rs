@@ -1,6 +1,7 @@
-//! The leapfrog candidate stream (ADR-0951): when a query's required
-//! leaves (the `Must` spine, [`EvalGroup::required_leaves`]) are all
-//! seekable posting lists, the merge visits only the documents every
+//! The leapfrog candidate stream (ADR-0951, ADR-1031): when a query's required
+//! leaves (the `Must` spine, [`EvalGroup::required_leaves`], and a
+//! mandatory group's only live alternative) are all seekable posting
+//! lists, the merge visits only the documents every
 //! required leaf carries. It leapfrogs the required leaves, rarest first:
 //! the rarest leaf proposes a document, each other required leaf seeks to
 //! it ([`Source::next_ge`]), and a leaf that lands past it raises the
@@ -199,10 +200,12 @@ struct Rarest {
 /// The required leaves ordered rarest first (document frequency summed over
 /// the leaf's cursors, ties to the lowest leaf index, so a query's two
 /// spellings drive identically); `None` unless the query has a required
-/// leaf and every cursor of every required leaf can seek. Cursors are
-/// bucketed by leaf in one pass: the compiled query hands the merge a flat
-/// cursor slice, and carrying each leaf's span through `merge` would widen
-/// the shared signature for a grouping this one pass recovers.
+/// leaf and every cursor of every required leaf can seek. A leaf is live
+/// when a cursor opened for it, which is what lets a mandatory group's only
+/// live alternative count as required. Cursors are bucketed by leaf in one
+/// pass: the compiled query hands the merge a flat cursor slice, and
+/// carrying each leaf's span through `merge` would widen the shared
+/// signature for a grouping this one pass recovers.
 fn rarest_first(eval: &EvalGroup, cursors: &[Cursor<'_>]) -> Option<Rarest> {
     let mut by_leaf: Vec<Vec<usize>> = Vec::new();
     for (at, cursor) in cursors.iter().enumerate() {
@@ -212,7 +215,7 @@ fn rarest_first(eval: &EvalGroup, cursors: &[Cursor<'_>]) -> Option<Rarest> {
         by_leaf[cursor.leaf].push(at);
     }
     let mut leaves = Vec::new();
-    for leaf in eval.required_leaves() {
+    for leaf in eval.required_leaves(&|leaf| by_leaf.get(leaf).is_some_and(|at| !at.is_empty())) {
         // `rank_streamed` ends a scan whose required leaf has no cursor
         // before any candidate stream opens, so every required leaf is here.
         let at = by_leaf
