@@ -70,8 +70,10 @@ def main() -> int:
 
     with open(path, encoding="utf-8") as f:
         saved = f.read()
-    # Dot commands are entries too (only `.history` is not): `.quit` is last.
-    if saved != "RETURN 1 AS a;\nRETURN 2 AS b;\n.quit\n":
+    # Appended as entered, never rewritten at exit (ADR-1034): the recalled
+    # statement is a second line, and dot commands are entries too (only
+    # `.history` is not), so `.quit` is last.
+    if saved != "RETURN 1 AS a;\nRETURN 2 AS b;\nRETURN 2 AS b;\n.quit\n":
         pty_driver.fail(f"unexpected history file: {saved!r}")
     if os.name == "posix" and (os.stat(path).st_mode & 0o777) != 0o600:
         pty_driver.fail("the history file is not owner-only")

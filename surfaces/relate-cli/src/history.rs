@@ -15,6 +15,9 @@ use relate_feedback::atomic_file::{create_exclusive, write_atomic};
 pub(crate) const MAX_ENTRIES: usize = 1000;
 /// The history file is created owner-only.
 const FILE_MODE: u32 = 0o600;
+/// Exit compacts the file only past this many lines: twice the bound
+/// (ADR-1034), since appending leaves duplicates until compacted.
+const COMPACT_ABOVE: usize = 2 * MAX_ENTRIES;
 /// The largest history file read (1000 entries, with room to spare).
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// How many entries a bare `.history` prints.
@@ -204,13 +207,15 @@ impl SessionHistory {
     fn clear(&mut self) {
         self.entries.clear();
         self.version += 1;
-        self.persist();
+        self.write_store(write_all);
     }
 
-    /// Rewrite the file with the list (at exit and after a clear). A write
-    /// failure warns once and the session stays in memory.
+    /// The exit step (ADR-1034): entries are appended as they are entered, so
+    /// exit writes nothing to a file within its bound and only compacts one
+    /// that has grown past [`COMPACT_ABOVE`] lines. A write failure warns once
+    /// and the session stays in memory.
     pub(crate) fn persist(&mut self) {
-        self.write_store(write_all);
+        self.write_store(|path, _| compact_if_grown(path));
     }
 
     /// The entries, oldest first.
@@ -427,6 +432,30 @@ fn append_line(path: &Path, entry: &str) -> io::Result<()> {
     writeln!(file, "{}", escape(entry))
 }
 
+/// Compact the file at exit when it holds more than [`COMPACT_ABOVE`] lines
+/// (ADR-1034). The file is re-read here, never taken from the session's
+/// start-up copy, so entries other sessions appended survive; the result is
+/// what a reader would show (duplicates collapsed to the latest use, the most
+/// recent [`MAX_ENTRIES`]) and is written atomically. A missing file has
+/// nothing to compact.
+fn compact_if_grown(path: &Path) -> io::Result<()> {
+    check_target(path)?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let lines = || text.lines().filter(|l| !l.is_empty());
+    if lines().count() <= COMPACT_ABOVE {
+        return Ok(());
+    }
+    let mut list = SessionHistory::with_store(Store::Memory);
+    for line in lines() {
+        list.push(unescape(line));
+    }
+    write_all(path, &list.entries)
+}
+
 /// Rewrite the file with the list, atomically: a kill mid-write leaves the
 /// old file, and a symlink at the path is replaced, never written through.
 fn write_all(path: &Path, entries: &[String]) -> io::Result<()> {
@@ -586,14 +615,12 @@ mod tests {
         first.record("RETURN 1;");
         first.record("MATCH (n)\nRETURN n;");
         first.record("RETURN 1;");
-        // Appended as entered: the file holds the duplicate until rewritten.
+        // Appended as entered: the file holds the duplicate, and exit leaves
+        // a file within its bound as it is (ADR-1034).
         let raw = fs::read_to_string(&path).unwrap();
         assert_eq!(raw, "RETURN 1;\nMATCH (n)\\nRETURN n;\nRETURN 1;\n");
         first.persist();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "MATCH (n)\\nRETURN n;\nRETURN 1;\n"
-        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
 
         let second = SessionHistory::open_at(&setting, None, None);
         assert_eq!(second.entries(), ["MATCH (n)\nRETURN n;", "RETURN 1;"]);
@@ -606,6 +633,60 @@ mod tests {
         fs::write(&path, "A;\nB;\nA;\n").unwrap();
         let h = SessionHistory::open_at(&HistorySetting::Path(path), None, None);
         assert_eq!(h.entries(), ["B;", "A;"]);
+    }
+
+    #[test]
+    fn two_sessions_both_keep_their_entries_at_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let setting = HistorySetting::Path(path.clone());
+        let mut a = SessionHistory::open_at(&setting, None, None);
+        let mut b = SessionHistory::open_at(&setting, None, None);
+        a.record("A;");
+        b.record("B;");
+        a.persist();
+        b.persist();
+        let c = SessionHistory::open_at(&setting, None, None);
+        assert_eq!(c.entries(), ["A;", "B;"]);
+    }
+
+    #[test]
+    fn exit_compacts_a_file_past_twice_the_bound_from_a_fresh_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let setting = HistorySetting::Path(path.clone());
+        let mut a = SessionHistory::open_at(&setting, None, None);
+        // A line count past 2x the bound, with repeats of one entry.
+        for i in 0..COMPACT_ABOVE {
+            a.record(&format!("RETURN {};", i % 1500));
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().lines().count(),
+            COMPACT_ABOVE
+        );
+        // Another session appends after `a` started; `a` never saw it.
+        let mut b = SessionHistory::open_at(&setting, None, None);
+        b.record("FROM_B;");
+        a.record("FROM_A;");
+        a.persist();
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after.lines().count(), MAX_ENTRIES, "bounded and distinct");
+        let reread = SessionHistory::open_at(&setting, None, None);
+        let kept = reread.entries();
+        assert_eq!(&kept[MAX_ENTRIES - 2..], ["FROM_B;", "FROM_A;"]);
+        let distinct: std::collections::HashSet<_> = kept.iter().collect();
+        assert_eq!(distinct.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn exit_leaves_a_file_at_exactly_twice_the_bound_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let body: String = (0..COMPACT_ABOVE).map(|_| "A;\n").collect();
+        fs::write(&path, &body).unwrap();
+        let mut h = SessionHistory::open_at(&HistorySetting::Path(path.clone()), None, None);
+        h.persist();
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
     }
 
     #[test]
