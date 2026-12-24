@@ -100,10 +100,10 @@ fn warn_open_transaction(
     }
 }
 
-/// ADR-0945 §7: the history file is rewritten with the list when the
-/// session ends — one step both interactive exits run.
-fn persist_history(exec: &Exec<'_>) {
-    exec.history.borrow_mut().persist();
+/// ADR-1034 §3: the history file is compacted at exit only when it has
+/// grown past twice its bound — one step both interactive exits run.
+fn compact_history(exec: &Exec<'_>) {
+    exec.history.borrow_mut().compact_at_exit();
 }
 
 /// Close the database, then exit through [`exit_flushed`]. `process::exit`
@@ -118,7 +118,7 @@ fn exit_closed(exec: &mut Exec<'_>, code: i32) -> ! {
     // bootstrap), as `query_ctx.storage`; consult it here rather than
     // re-deriving it from the database path.
     let code = final_checkpoint(exec.db, exec.query_ctx.storage, code);
-    persist_history(exec);
+    compact_history(exec);
     exit_flushed(exec.telemetry, code)
 }
 
@@ -178,7 +178,7 @@ pub(crate) fn run_import_interactive(
     };
     let mut exec = Exec::interactive(db, conn, db_path, storage, telemetry);
     let code = run_repl(&mut exec, &HistorySetting::resolve(None));
-    persist_history(&exec);
+    compact_history(&exec);
     // The importing command layers own their final checkpoint, so warn
     // about an open transaction here, before it runs (ADR-0164).
     // Interactive, so the exit code is unchanged.

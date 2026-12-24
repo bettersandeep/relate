@@ -26,20 +26,16 @@ def send_line(fd: int, line: str) -> None:
     os.write(fd, line.encode() + b"\r")
 
 
-def prompt(fd: int, what: str) -> bytes:
-    return pty_driver.expect(fd, lambda b: b"cypher>" in b, what, 15.0)
-
-
 def main() -> int:
     if len(sys.argv) != 3:
         print("usage: pty_history.py PATH_TO_RELATE HISTORY_FILE", file=sys.stderr)
         return 2
     binary, path = sys.argv[1], sys.argv[2]
 
+    args = ("query", "--history", path)
+
     # Session one.
-    pid, fd = pty_driver.fork_exec([binary, "query", "--history", path])
-    try:
-        prompt(fd, "first prompt")
+    with pty_driver.session(binary, args=args) as (fd, _):
         send_line(fd, "RETURN 1 AS a;")
         pty_driver.expect(fd, has(r"\|\s*1\s*\|"), "the first result")
         send_line(fd, "RETURN 2 AS b;")
@@ -63,23 +59,19 @@ def main() -> int:
         time.sleep(0.2)
         os.write(fd, b"\r")
         pty_driver.expect(fd, has(r"\|\s*b\s*\|"), "the recalled statement's header")
-        send_line(fd, ".quit")
-        pty_driver.drain(fd, 1.0)
-    finally:
-        pty_driver.cleanup(pid, fd)
 
     with open(path, encoding="utf-8") as f:
         saved = f.read()
     # Dot commands are entries too (only `.history` is not): `.quit` is last.
-    if saved != "RETURN 1 AS a;\nRETURN 2 AS b;\n.quit\n":
+    # The up-arrow re-run appends the duplicate, and exit leaves a file
+    # within its bound as is (ADR-1034 §1); the next session collapses it.
+    if saved != "RETURN 1 AS a;\nRETURN 2 AS b;\nRETURN 2 AS b;\n.quit\n":
         pty_driver.fail(f"unexpected history file: {saved!r}")
     if os.name == "posix" and (os.stat(path).st_mode & 0o777) != 0o600:
         pty_driver.fail("the history file is not owner-only")
 
     # Session two starts from the file.
-    pid, fd = pty_driver.fork_exec([binary, "query", "--history", path])
-    try:
-        prompt(fd, "second prompt")
+    with pty_driver.session(binary, args=args) as (fd, _):
         send_line(fd, ".history 1")
         out = pty_driver.expect(fd, has(r"^\s*3  \.quit"), "the persisted last entry")
         if has(r"^\s*2  RETURN 2 AS b;")(out):
@@ -87,13 +79,9 @@ def main() -> int:
         send_line(fd, ".history AS a")
         pty_driver.expect(fd, has(r"^\s*1  RETURN 1 AS a;"), "the filtered entry")
         send_line(fd, ".history clear")
-        prompt(fd, "prompt after clear")
+        pty_driver.expect(fd, pty_driver.prompt_ready, "prompt after clear", 15.0)
         send_line(fd, ".history 0")
         pty_driver.expect(fd, has(r"Usage: \.history"), "the usage line")
-        send_line(fd, ".quit")
-        pty_driver.drain(fd, 1.0)
-    finally:
-        pty_driver.cleanup(pid, fd)
 
     with open(path, encoding="utf-8") as f:
         left = f.read()

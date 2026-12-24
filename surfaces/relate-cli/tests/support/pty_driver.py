@@ -187,15 +187,16 @@ def session(
     env: dict[str, str] | None = None,
     size: tuple[int, int] | None = None,
     ready: Pred = prompt_ready,
+    args: tuple[str, ...] = (),
 ) -> Iterator[tuple[int, bytes]]:
     """Run the shell on a PTY; yield ``(fd, startup_transcript)``.
 
-    Spawns ``binary`` with ``env``, optionally resizes to ``(cols, rows)``,
-    and waits (15 s) for ``ready``. On normal exit of the ``with`` body it
-    sends ``.quit`` and requires a clean exit; the child is always killed
-    and the fd closed.
+    Spawns ``binary`` with ``env`` and ``args``, optionally resizes to
+    ``(cols, rows)``, and waits (15 s) for ``ready``. On normal exit of the
+    ``with`` body it sends ``.quit`` and requires a clean exit; the child is
+    always killed and the fd closed.
     """
-    pid, fd = fork_exec([binary], extra_env=env)
+    pid, fd = fork_exec([binary, *args], extra_env=env)
     try:
         if size is not None:
             set_size(fd, *size)

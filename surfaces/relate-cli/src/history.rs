@@ -13,6 +13,9 @@ use relate_feedback::atomic_file::{create_exclusive, write_atomic};
 
 /// The most recent distinct entries kept in memory and in the file.
 pub(crate) const MAX_ENTRIES: usize = 1000;
+/// The line count past which exit compacts the history file (ADR-1034 §3):
+/// twice the entry bound, so compaction is rare and the file stays bounded.
+const COMPACT_ABOVE_LINES: usize = 2 * MAX_ENTRIES;
 /// The history file is created owner-only.
 const FILE_MODE: u32 = 0o600;
 /// The largest history file read (1000 entries, with room to spare).
@@ -132,18 +135,12 @@ impl SessionHistory {
             },
         };
         let mut history = Self::with_store(Store::Memory);
-        if let Err(e) = check_target(&path) {
-            warn(&path, "use", &e);
-            return history;
-        }
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                for line in text.lines().filter(|l| !l.is_empty()) {
-                    history.push(unescape(line));
-                }
+        match read_history(&path) {
+            Ok(Some(text)) => {
+                history.entries = collapse(&text);
                 history.store = Store::File(path);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => history.store = Store::File(path),
+            Ok(None) => history.store = Store::File(path),
             Err(e) => warn(&path, "read", &e),
         }
         history
@@ -165,23 +162,19 @@ impl SessionHistory {
     /// Add one entry at the end, dropping an earlier copy (ADR-0945 §3) and
     /// the oldest entry past the bound.
     fn push(&mut self, entry: String) {
-        self.entries.retain(|e| e != &entry);
-        self.entries.push(entry);
-        if self.entries.len() > MAX_ENTRIES {
-            self.entries.remove(0);
-        }
+        push_entry(&mut self.entries, entry);
         self.version += 1;
     }
 
-    /// The one file write of the history: run `write` against the store's
-    /// file, and on failure warn once and keep the history in memory
-    /// (ADR-0945 §7). A memory-only store has nothing to write.
-    fn write_store(&mut self, write: impl FnOnce(&Path, &[String]) -> io::Result<()>) {
+    /// Run `write` against the store's file, and on failure warn once and
+    /// keep the history in memory (ADR-0945 §7). A memory-only store has
+    /// nothing to write.
+    fn write_store(&mut self, verb: &str, write: impl FnOnce(&Path) -> io::Result<()>) {
         let Store::File(path) = &self.store else {
             return;
         };
-        if let Err(e) = write(path, &self.entries) {
-            warn(path, "write", &e);
+        if let Err(e) = write(path) {
+            warn(path, verb, &e);
             self.store = Store::Memory;
         }
     }
@@ -197,20 +190,22 @@ impl SessionHistory {
             return;
         };
         self.push(entry.to_string());
-        self.write_store(|path, _| append_line(path, entry));
+        self.write_store("write", |path| append_line(path, entry));
     }
 
     /// `.history clear`: empty the list and truncate the file.
     fn clear(&mut self) {
         self.entries.clear();
         self.version += 1;
-        self.persist();
+        self.write_store("write", |path| write_all(path, &[]));
     }
 
-    /// Rewrite the file with the list (at exit and after a clear). A write
-    /// failure warns once and the session stays in memory.
-    pub(crate) fn persist(&mut self) {
-        self.write_store(write_all);
+    /// Exit (ADR-1034 §3): compact the file only when it holds more than
+    /// twice the bound in lines, re-reading it immediately before the
+    /// atomic rewrite. A file within its bound is left alone, so entries a
+    /// concurrently running session appended stay. A failure warns once.
+    pub(crate) fn compact_at_exit(&mut self) {
+        self.write_store("compact", compact_if_oversized);
     }
 
     /// The entries, oldest first.
@@ -354,6 +349,31 @@ fn unescape(line: &str) -> String {
     out
 }
 
+/// Add one entry at the end, dropping an earlier copy (ADR-0945 §3) and the
+/// oldest entry past the bound.
+fn push_entry(entries: &mut Vec<String>, entry: String) {
+    entries.retain(|e| e != &entry);
+    entries.push(entry);
+    if entries.len() > MAX_ENTRIES {
+        entries.remove(0);
+    }
+}
+
+/// A history file's content lines: one entry per non-empty line.
+fn file_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !l.is_empty())
+}
+
+/// The entries a history file's text holds: one per content line,
+/// duplicates collapsed to their latest use and bounded (ADR-0945 §3).
+fn collapse(text: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    for line in file_lines(text) {
+        push_entry(&mut entries, unescape(line));
+    }
+    entries
+}
+
 /// The one renderer of the history-file policy (ADR-0945 §7): a problem
 /// with the file warns once and the history stays in memory.
 fn warn(path: &Path, verb: &str, error: &io::Error) {
@@ -393,6 +413,21 @@ fn check_target(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read `path` as text: `None` when it does not exist.
+fn read_text(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Vet and read the history file: `None` when it does not exist.
+fn read_history(path: &Path) -> io::Result<Option<String>> {
+    check_target(path)?;
+    read_text(path)
 }
 
 /// The owner-only parent directory, made when it is missing.
@@ -435,12 +470,34 @@ fn write_all(path: &Path, entries: &[String]) -> io::Result<()> {
     write_atomic(path, bytes.as_bytes(), FILE_MODE)
 }
 
+/// Compact the history file when it holds more than [`COMPACT_ABOVE_LINES`]
+/// lines (ADR-1034 §3): re-read it immediately before rewriting it with the
+/// distinct entries, latest use last, bounded by [`MAX_ENTRIES`]. A missing
+/// file has nothing to compact.
+fn compact_if_oversized(path: &Path) -> io::Result<()> {
+    let Some(text) = read_history(path)? else {
+        return Ok(());
+    };
+    if file_lines(&text).count() <= COMPACT_ABOVE_LINES {
+        return Ok(());
+    }
+    write_all(path, &collapse(&text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn memory() -> SessionHistory {
         SessionHistory::with_store(Store::Memory)
+    }
+
+    /// A temp dir holding one history file at `name`, and its setting.
+    fn on_disk(name: &str) -> (tempfile::TempDir, PathBuf, HistorySetting) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let setting = HistorySetting::Path(path.clone());
+        (dir, path, setting)
     }
 
     fn list(count: usize, filter: Option<&str>) -> HistoryCommand {
@@ -579,24 +636,59 @@ mod tests {
 
     #[test]
     fn the_file_persists_entries_across_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join("history");
-        let setting = HistorySetting::Path(path.clone());
+        let (_dir, path, setting) = on_disk("sub/history");
         let mut first = SessionHistory::open_at(&setting, None, None);
         first.record("RETURN 1;");
         first.record("MATCH (n)\nRETURN n;");
         first.record("RETURN 1;");
-        // Appended as entered: the file holds the duplicate until rewritten.
-        let raw = fs::read_to_string(&path).unwrap();
-        assert_eq!(raw, "RETURN 1;\nMATCH (n)\\nRETURN n;\nRETURN 1;\n");
-        first.persist();
+        // Appended as entered; a file within its bound is left as is at
+        // exit (ADR-1034 §1), so the duplicate stays on disk.
+        first.compact_at_exit();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "MATCH (n)\\nRETURN n;\nRETURN 1;\n"
+            "RETURN 1;\nMATCH (n)\\nRETURN n;\nRETURN 1;\n"
         );
 
         let second = SessionHistory::open_at(&setting, None, None);
         assert_eq!(second.entries(), ["MATCH (n)\nRETURN n;", "RETURN 1;"]);
+    }
+
+    #[test]
+    fn two_sessions_on_one_file_keep_both_sessions_entries() {
+        let (_dir, path, setting) = on_disk("history");
+        let mut a = SessionHistory::open_at(&setting, None, None);
+        let mut b = SessionHistory::open_at(&setting, None, None);
+        a.record("RETURN 1;");
+        b.record("RETURN 2;");
+        // B exits first, then A: neither exit rewrites the file, so B's
+        // entry is still there for A and for the next session.
+        b.compact_at_exit();
+        a.compact_at_exit();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "RETURN 1;\nRETURN 2;\n");
+        let next = SessionHistory::open_at(&setting, None, None);
+        assert_eq!(next.entries(), ["RETURN 1;", "RETURN 2;"]);
+    }
+
+    #[test]
+    fn an_oversized_file_is_compacted_at_exit() {
+        let (_dir, path, setting) = on_disk("history");
+        // Past twice the bound: the last line repeats the first, and the
+        // middle holds more distinct entries than the bound.
+        let mut lines: Vec<String> = (0..COMPACT_ABOVE_LINES + 1)
+            .map(|i| format!("Q{i};"))
+            .collect();
+        lines.push("Q0;".to_string());
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let mut h = SessionHistory::open_at(&setting, None, None);
+        h.compact_at_exit();
+        let saved: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(saved.len(), MAX_ENTRIES);
+        assert_eq!(saved[0], "Q1002;");
+        assert_eq!(saved[MAX_ENTRIES - 1], "Q0;");
     }
 
     #[test]
@@ -610,9 +702,8 @@ mod tests {
 
     #[test]
     fn clear_truncates_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history");
-        let mut h = SessionHistory::open_at(&HistorySetting::Path(path.clone()), None, None);
+        let (_dir, path, setting) = on_disk("history");
+        let mut h = SessionHistory::open_at(&setting, None, None);
         h.record("RETURN 1;");
         h.clear();
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
@@ -670,7 +761,7 @@ mod tests {
         let mut h = SessionHistory::open_at(&HistorySetting::Path(link), None, None);
         assert!(matches!(h.store, Store::Memory));
         h.record("RETURN 1;");
-        h.persist();
+        h.compact_at_exit();
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
     }
 
