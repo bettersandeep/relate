@@ -526,6 +526,18 @@ fn test_parse_return_all_star_is_not_confused_with_all_quantifier() {
         }
         _ => panic!("expected return"),
     }
+
+    // REL8-4053: `RETURN ALL(1)` and `MATCH (n:ALL) RETURN ALL(n)` are the
+    // `ALL` set quantifier followed by a parenthesized expression, not a
+    // call to an unknown `ALL()` function.
+    assert_eq!(
+        parse("RETURN ALL(1)").unwrap(),
+        parse("RETURN (1)").unwrap()
+    );
+    assert_eq!(
+        parse("MATCH (n:ALL) RETURN ALL(n)").unwrap(),
+        parse("MATCH (n:ALL) RETURN (n)").unwrap()
+    );
 }
 
 #[test]

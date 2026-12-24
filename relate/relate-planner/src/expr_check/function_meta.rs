@@ -137,7 +137,16 @@ const FUNCTION_META: &[FunctionMeta] = &[
         name: "exists",
         rule: Some(reject_removed_exists_property_form),
         int_sites: &[],
-        rejected_kinds: None,
+        rejected_kinds: Some((
+            &[
+                Binding::Node,
+                Binding::Rel,
+                Binding::Path,
+                Binding::List,
+                Binding::Group,
+            ],
+            "exists() requires a pattern or boolean expression",
+        )),
         env_rule: None,
         walk: ArgWalk {
             pos: ExprPos::Boolean("exists"),
@@ -607,5 +616,28 @@ mod tests {
         // A dynamic argument keeps the runtime backstop.
         assert!(apply_function_meta(&env, &length, &[Expr::Parameter("p".into())]).is_ok());
         assert!(apply_function_meta(&env, &length, &[Expr::Null]).is_ok());
+    }
+
+    /// REL8-4053: `RETURN ALL(1)` / `MATCH (n:ALL) RETURN ALL(n)` parse as
+    /// the `ALL` set quantifier followed by a parenthesized expression, while
+    /// `EXISTS(1)` and `EXISTS(n)` over an entity binding fail at compile time
+    /// with `InvalidArgumentType` (22G03).
+    #[test]
+    fn all_and_exists_function_shapes_match_neo4j() {
+        for ok in [
+            "RETURN ALL(1)",
+            "MATCH (n:ALL) RETURN ALL(n)",
+            "RETURN all(x IN [1, 2] WHERE x > 0)",
+            "MATCH (n) WHERE exists((n)-->()) RETURN n",
+        ] {
+            let _ = crate::plan_of(ok);
+        }
+        for bad in ["RETURN EXISTS(1)", "MATCH (n:EXISTS) RETURN EXISTS(n)"] {
+            let err = crate::rejection(bad);
+            assert!(
+                err.contains("InvalidArgumentType"),
+                "{bad}: expected InvalidArgumentType, got: {err}"
+            );
+        }
     }
 }

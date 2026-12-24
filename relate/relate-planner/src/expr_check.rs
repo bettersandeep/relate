@@ -623,6 +623,7 @@ fn check_call(
             continue;
         }
         check_expr_ctx(arg_ctx, is_write_procedure, a, walk.pos)?;
+        walk.pos.reject_static_non_bool(a)?;
     }
     Ok(())
 }

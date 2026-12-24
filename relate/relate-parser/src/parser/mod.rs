@@ -571,7 +571,16 @@ impl<'a> Parser<'a> {
     /// a nested `all(...)` inside an argument list cannot be swallowed as
     /// the aggregate's quantifier.
     pub(super) fn all_is_set_quantifier(&self) -> bool {
-        self.peek_type() == TokenType::ALL && self.peek_at(1).ty != TokenType::LeftParen
+        if self.peek_type() != TokenType::ALL {
+            return false;
+        }
+        // Only `all(<ident> IN ...)` is the list-predicate quantifier;
+        // `ALL(1)` / `ALL(n)` is the `ALL` set quantifier followed by a
+        // parenthesized expression (matching Neo4j 2026.11, REL8-4053).
+        let is_list_quantifier = self.peek_at(1).ty == TokenType::LeftParen
+            && self.peek_at(2).ty.is_schema_name()
+            && self.peek_at(3).ty == TokenType::IN;
+        !is_list_quantifier
     }
 
     /// Consume and return the current token. The value is cloned out of the
