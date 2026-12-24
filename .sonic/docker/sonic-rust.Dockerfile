@@ -1,5 +1,5 @@
 # Local CI image for the Rust lanes. Built by the Sonic before action; not published.
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_HOME=/usr/local/rustup \
