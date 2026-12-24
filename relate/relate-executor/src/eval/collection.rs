@@ -179,10 +179,11 @@ const ZIP_OP: &str = "coll.zip()";
 
 /// `coll.zip(list1, list2, ...)` (CIP-274): zips two or more lists into a
 /// list of per-index lists, to the length of the longest input, padding
-/// missing positions with null. A non-list argument is a type error and a
-/// null argument propagates null — but the type walk covers **every**
-/// argument first: `coll.zip([], null, false)` is the index-2 type error,
-/// never a null result short-circuiting past it (TCK `Zip lists; type
+/// missing positions with null. Any null argument answers null before a
+/// sibling's type is judged (the reference engine's order for an argument
+/// only a row types); otherwise a non-list argument is a type error. A
+/// statically known wrong type — `coll.zip([], null, false)` — never
+/// reaches here: the front refuses it at plan time (TCK `Zip lists; type
 /// errors compile time` @1.2).
 pub(crate) fn collection_zip(graph: &ExecGraph<'_>, vals: &[Value]) -> Result<Value> {
     if vals.len() < 2 {
@@ -192,17 +193,13 @@ pub(crate) fn collection_zip(graph: &ExecGraph<'_>, vals: &[Value]) -> Result<Va
             vals.len()
         )));
     }
-    let mut lists: Vec<Arc<Vec<Value>>> = Vec::with_capacity(vals.len());
-    let mut null_argument = false;
-    for v in vals {
-        match list_arg(v.clone(), ZIP_OP)? {
-            Some(items) => lists.push(items),
-            None => null_argument = true,
-        }
-    }
-    if null_argument {
+    if vals.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
+    let lists = vals
+        .iter()
+        .map(|v| non_null_list_arg(v.clone(), ZIP_OP))
+        .collect::<Result<Vec<_>>>()?;
     // The arity check above guarantees at least two arguments and the
     // null early-return kept every pushed entry a list, so the max is
     // invariant-bound — expect, never a fabricated 0 default.
@@ -244,15 +241,24 @@ fn coll_op(kind: QuantifierKind) -> &'static str {
     }
 }
 
-/// The one list-argument policy of the `coll.*` functions — `coll.zip`, the
-/// `coll.has*Of` family, and the one-argument list builtins: a null argument
-/// propagates null and anything but a list is the typed `{op} requires a
-/// list` error, so every rejection names its function. `None` is the
-/// null-propagation exit.
+/// The list-argument policy of the one-argument `coll.*` builtins: a null
+/// argument propagates null and anything but a list is the typed `{op}
+/// requires a list` error, so every rejection names its function. `None` is
+/// the null-propagation exit.
 fn list_arg(value: Value, op: &str) -> Result<Option<Arc<Vec<Value>>>> {
     match value {
-        Value::List(items) => Ok(Some(items)),
         Value::Null => Ok(None),
+        other => non_null_list_arg(other, op).map(Some),
+    }
+}
+
+/// The list-argument type check: a list, or the typed `{op} requires a
+/// list` error. A null is a type error here too — `coll.zip` and the
+/// `coll.has*Of` family answer null for any null argument before calling it,
+/// and the null-propagating builtins go through [`list_arg`].
+fn non_null_list_arg(value: Value, op: &str) -> Result<Arc<Vec<Value>>> {
+    match value {
+        Value::List(items) => Ok(items),
         _ => Err(Error::ty(format!("{op} requires a list"))),
     }
 }
@@ -272,14 +278,13 @@ pub(crate) fn collection_has(kind: QuantifierKind, vals: &[Value]) -> Result<Val
             vals.len()
         )));
     }
-    // Left-to-right, like collection_zip: a null argument propagates null
-    // before the other argument's type is checked.
-    let Some(list) = list_arg(vals[0].clone(), coll_op(kind))? else {
+    // Like collection_zip: any null argument propagates null before the
+    // other argument's type is judged.
+    if vals.iter().any(Value::is_null) {
         return Ok(Value::Null);
-    };
-    let Some(values) = list_arg(vals[1].clone(), coll_op(kind))? else {
-        return Ok(Value::Null);
-    };
+    }
+    let list = non_null_list_arg(vals[0].clone(), coll_op(kind))?;
+    let values = non_null_list_arg(vals[1].clone(), coll_op(kind))?;
     fold_quantifier(kind, values.iter(), |x| {
         // A null element of `list` could equal `x`: the membership is
         // unknown, never decided for this quantifier's exit. The one
@@ -298,4 +303,29 @@ pub(crate) fn collection_distinct(value: Value) -> Result<Value> {
     // deduped list instead of retaining it.
     let items = Arc::unwrap_or_clone(items);
     Value::checked_list(crate::distinct_set::dedup_first_seen(items)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relate_core::StaticArgKind;
+
+    /// The runtime type errors and the front's compile-time sentence name a
+    /// list-argument function by one spelling: the relate-core table's
+    /// display column is the owner, and these constants must equal it.
+    #[test]
+    fn the_runtime_function_spellings_equal_the_static_table_display() {
+        for (lower, display) in [
+            ("coll.zip", ZIP_OP),
+            ("coll.hasanyof", coll_op(QuantifierKind::Any)),
+            ("coll.hasallof", coll_op(QuantifierKind::All)),
+            ("coll.hasnoneof", coll_op(QuantifierKind::None)),
+        ] {
+            assert_eq!(
+                relate_core::static_list_argument_rejection(lower, 2, &StaticArgKind::Integer),
+                Some(display),
+                "{lower}"
+            );
+        }
+    }
 }

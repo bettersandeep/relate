@@ -225,6 +225,9 @@ pub(super) fn check_static_input_call(
     shadowed: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
     let canonical = crate::agg::canonical_function_name(name);
+    if relate_core::is_list_argument_function(canonical) {
+        check_list_arguments(canonical, args, bindings, params, shadowed)?;
+    }
     let Some(signature) = relate_core::static_input_signature(canonical) else {
         return Ok(());
     };
@@ -234,6 +237,42 @@ pub(super) fn check_static_input_call(
     check_positional_args(args, bindings, params, shadowed, |position, kind| {
         relate_core::static_input_rejection(signature, position, kind)
     })
+}
+
+/// The list-argument `coll.*` rule (ADR-0881): every argument position, left
+/// to right, whose statically-known kind is neither a list nor null is live's
+/// 22N27 sentence naming the function and the position — whatever the
+/// sibling arguments are, so `coll.hasAnyOf(null, 1)` is refused while a
+/// per-row argument keeps the runtime's null-before-type order. A Float
+/// caller parameter is undecided, like every operand position.
+fn check_list_arguments(
+    canonical: &str,
+    args: &[Expr],
+    bindings: &IdentHashMap<SmallName, StaticArgKind>,
+    params: &BTreeMap<String, Value>,
+    shadowed: &IdentHashSet<SmallName>,
+) -> Result<(), EngineError> {
+    for (position, arg) in args.iter().enumerate() {
+        let Some(resolved) = resolve_arg(arg, bindings, params, shadowed)
+            .filter(|resolved| !resolved.is_float_parameter())
+        else {
+            continue;
+        };
+        if let Some(display) =
+            relate_core::static_list_argument_rejection(canonical, args.len(), &resolved.kind)
+        {
+            return Err(EngineError::semantic(
+                ErrorKind::InvalidArgumentType,
+                format!(
+                    "Invalid input '{}' for argument at index {position} of function \
+                     {display}. Expected to be LIST.",
+                    resolved.kind.wire_name()
+                ),
+            )
+            .located(arg.span));
+        }
+    }
+    Ok(())
 }
 
 /// The statically-known kind of one argument, resolved through the

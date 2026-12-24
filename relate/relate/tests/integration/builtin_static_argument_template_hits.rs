@@ -12,7 +12,9 @@
 
 use crate::common;
 
-use common::builtin_arguments::{assert_compile_time_rejected, param_type_mismatch, type_mismatch};
+use common::builtin_arguments::{
+    assert_compile_time_rejected, list_rejection, param_type_mismatch, type_mismatch,
+};
 use common::fixtures::connection;
 use common::rows::scalar_one;
 use common::values::params;
@@ -281,25 +283,33 @@ fn a_shadowed_binder_name_through_an_operator_answers_at_runtime() {
 /// refused again under the hit, and a third admitted value still hits
 /// afterwards.
 fn assert_hit_is_vetoed_under_its_own_values(statement: &str, mismatch_sentence: &str) {
+    let admitted = ["a", "b", "c"].map(|s| Value::String(s.into()));
+    assert_hit_is_vetoed_under_values(statement, "p", mismatch_sentence, admitted, Value::Int(1));
+}
+
+/// [`assert_hit_is_vetoed_under_its_own_values`] over caller-chosen values:
+/// the statement's one bound parameter `param`, three admitted values and
+/// the refused one, for a position whose admitted kind is not a string.
+fn assert_hit_is_vetoed_under_values(
+    statement: &str,
+    param: &str,
+    mismatch_sentence: &str,
+    [first_value, sibling_value, after_value]: [Value; 3],
+    refused: Value,
+) {
     let mut conn = connection();
     assert_compile_time_rejected(
         &mut conn,
         statement,
-        params(&[("p", Value::Int(1))]),
+        params(&[(param, refused.clone())]),
         mismatch_sentence,
     );
     let mut conn = connection();
-    let first = common::rows::run_with_params(
-        &mut conn,
-        statement,
-        params(&[("p", Value::String("a".into()))]),
-    );
+    let first =
+        common::rows::run_with_params(&mut conn, statement, params(&[(param, first_value)]));
     assert_eq!(first.plan_cache(), PlanCacheOutcome::Miss, "{statement}");
-    let sibling = common::rows::run_with_params(
-        &mut conn,
-        statement,
-        params(&[("p", Value::String("b".into()))]),
-    );
+    let sibling =
+        common::rows::run_with_params(&mut conn, statement, params(&[(param, sibling_value)]));
     assert_eq!(
         sibling.plan_cache(),
         PlanCacheOutcome::HitRawFastPath,
@@ -308,14 +318,11 @@ fn assert_hit_is_vetoed_under_its_own_values(statement: &str, mismatch_sentence:
     assert_compile_time_rejected(
         &mut conn,
         statement,
-        params(&[("p", Value::Int(1))]),
+        params(&[(param, refused.clone())]),
         mismatch_sentence,
     );
-    let after = common::rows::run_with_params(
-        &mut conn,
-        statement,
-        params(&[("p", Value::String("c".into()))]),
-    );
+    let after =
+        common::rows::run_with_params(&mut conn, statement, params(&[(param, after_value)]));
     assert_eq!(
         after.plan_cache(),
         PlanCacheOutcome::HitRawFastPath,
@@ -579,4 +586,20 @@ fn a_cached_template_does_not_admit_a_mistyped_operator_operand() {
     ] {
         assert_warm_hit_never_serves(valid, mistyped, &sentence);
     }
+}
+
+/// The list-argument `coll.*` rule's cache half: a plan cached for a list
+/// parameter is vetoed on a hit whose parameter is an integer (a null
+/// beside it does not make it a null answer), and the admitted lists
+/// still hit their template.
+#[test]
+fn a_list_argument_coll_hit_never_serves_a_non_list_parameter() {
+    let lists = [1, 2, 3].map(|n| Value::List(vec![Value::Int(n)].into()));
+    assert_hit_is_vetoed_under_values(
+        "RETURN coll.hasAnyOf(null, $p) AS v",
+        "p",
+        &list_rejection("coll.hasAnyOf", 1, "INTEGER"),
+        lists,
+        Value::Int(1),
+    );
 }

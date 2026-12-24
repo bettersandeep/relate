@@ -283,6 +283,40 @@ fn coll_zip_rejects_non_list_arguments() {
     );
 }
 
+/// A null argument answers null before any sibling's type is judged — the
+/// runtime order for an argument only a row types (the front refuses a
+/// statically known wrong type first) — while two non-null arguments
+/// still raise for a non-list.
+#[test]
+fn coll_zip_and_has_answer_null_before_a_sibling_type_error() {
+    let g = Graph::default();
+    let graph = ExecGraph::read(&g);
+    for args in [
+        vec![Value::Null, Value::Int(1)],
+        vec![Value::Int(1), Value::Null],
+        vec![ints(&[1]), Value::Int(1), Value::Null],
+    ] {
+        assert_eq!(
+            bi_coll_zip(&graph, "coll.zip", args.clone()).unwrap(),
+            Value::Null,
+            "{args:?}"
+        );
+    }
+    for args in [
+        vec![Value::Null, Value::Int(1)],
+        vec![Value::Int(1), Value::Null],
+    ] {
+        assert_eq!(
+            bi_coll_has_any_of(&graph, "coll.hasAnyOf", args.clone()).unwrap(),
+            Value::Null,
+            "{args:?}"
+        );
+    }
+    let error =
+        bi_coll_has_any_of(&graph, "coll.hasAnyOf", vec![Value::Int(1), ints(&[1])]).unwrap_err();
+    assert_invalid_argument_value(error, "coll.hasAnyOf() requires a list");
+}
+
 /// LABS-709: the one-argument `coll.*` builtins reject extra arguments
 /// through the same `unary_arg` contract as the six list builtins — the
 /// planner's `FIXED_ARITY_FUNCTIONS` row owns the plan-time rejection,

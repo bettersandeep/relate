@@ -28,6 +28,16 @@ pub(crate) fn param_type_mismatch(param: &str, expected: &str, kind: &str) -> St
     format!("Type mismatch for parameter '{param}': expected {expected} but was {kind}")
 }
 
+/// The 22N27 sentence for a statically known non-list argument of a
+/// list-argument `coll.*` call, hand-spelled once beside [`type_mismatch`]:
+/// the function's name, the argument's index and its UPPER wire `kind`.
+pub(crate) fn list_rejection(function: &str, index: usize, kind: &str) -> String {
+    format!(
+        "Invalid input '{kind}' for argument at index {index} of function {function}(). \
+         Expected to be LIST."
+    )
+}
+
 /// One statement's compile-time verdict: the front's type-mismatch
 /// rejection carrying `sentence` (asserted as a substring — the
 /// parameter and cache-hit rows quote the sentence while the

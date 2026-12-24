@@ -1,9 +1,10 @@
 //! The statically-typed argument signature table: the row model
 //! (`StaticInputSignature`, `StaticInputSlot`, `ListAdmission`), the
-//! slot constants and the rows themselves, beside its two decision
-//! readers — builtin-signature positions ([`static_input_rejection`]) and
+//! slot constants and the rows themselves, beside its decision
+//! readers — builtin-signature positions ([`static_input_rejection`]),
 //! `PATH [ ... ]` element positions ([`static_path_element_rejection`],
-//! ADR-0872) — a private sibling of [`crate::static_input_types`] (the
+//! ADR-0872) and the list-argument `coll.*` functions
+//! ([`static_list_argument_rejection`], ADR-0881) — a private sibling of [`crate::static_input_types`] (the
 //! kind vocabulary the rows judge), which re-exports this module's public
 //! surface through its one public path. Every builtin row is live-verified
 //! (Neo4j 2026.10.1): a row joins on probe evidence, never by derivation
@@ -434,6 +435,73 @@ const PATH_SLOT: StaticInputSlot = StaticInputSlot {
     expected: "Path",
     lists: ListAdmission::Plain,
 };
+
+/// One `coll.*` function whose every argument is a list (ADR-0881): its
+/// lower-case call name, its display spelling in the rejection sentence,
+/// and the argument counts the reference engine type-checks (a count
+/// outside the range is the arity rule's, reported first).
+struct ListArgumentFunction {
+    name: &'static str,
+    display: &'static str,
+    min_args: usize,
+    /// `None` is no upper bound (the variadic `coll.zip`).
+    max_args: Option<usize>,
+}
+
+/// The list-argument functions. A statically known non-list argument is
+/// refused whatever its siblings are — live 2026.11.0 raises 22N27 for
+/// `coll.hasAnyOf(null, 1)` — while an argument only a row decides keeps
+/// the runtime order (any null argument answers null before a sibling's
+/// type is judged).
+const LIST_ARGUMENT_FUNCTIONS: &[ListArgumentFunction] = &[
+    ListArgumentFunction {
+        name: "coll.zip",
+        display: "coll.zip()",
+        min_args: 2,
+        max_args: None,
+    },
+    ListArgumentFunction {
+        name: "coll.hasanyof",
+        display: "coll.hasAnyOf()",
+        min_args: 2,
+        max_args: Some(2),
+    },
+    ListArgumentFunction {
+        name: "coll.hasallof",
+        display: "coll.hasAllOf()",
+        min_args: 2,
+        max_args: Some(2),
+    },
+    ListArgumentFunction {
+        name: "coll.hasnoneof",
+        display: "coll.hasNoneOf()",
+        min_args: 2,
+        max_args: Some(2),
+    },
+];
+
+/// Whether `name` (lower-case) is a list-argument `coll.*` function — the
+/// cheap gate before any argument is resolved.
+pub fn is_list_argument_function(name: &str) -> bool {
+    LIST_ARGUMENT_FUNCTIONS.iter().any(|f| f.name == name)
+}
+
+/// The compile-time rejection for one argument of a list-argument `coll.*`
+/// call: `Some(display name)` when `name` (lower-case) is such a function
+/// called with `arg_count` arguments and a statically-known `kind` is
+/// neither a list nor null — the sentence names the function, so the
+/// caller renders `Invalid input '<KIND>' for argument at index <i> of
+/// function <display>. Expected to be LIST.`
+pub fn static_list_argument_rejection(
+    name: &str,
+    arg_count: usize,
+    kind: &StaticArgKind,
+) -> Option<&'static str> {
+    let function = LIST_ARGUMENT_FUNCTIONS.iter().find(|f| f.name == name)?;
+    let judged =
+        arg_count >= function.min_args && function.max_args.is_none_or(|max| arg_count <= max);
+    (judged && slot_rejection(&LIST_SLOT, kind).is_some()).then_some(function.display)
+}
 
 /// The statically-typed argument signature a call name carries, or `None`.
 /// Names arrive lower-cased (the [`crate::builtin_returns_list`]

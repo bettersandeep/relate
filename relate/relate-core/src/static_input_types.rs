@@ -417,8 +417,9 @@ impl From<LiteralValueKind> for StaticArgKind {
 // its public surface re-exports through this module — the table's one
 // public path.
 pub use crate::static_input_table::{
-    static_input_rejection, static_input_signature, static_input_signatures,
-    static_path_element_rejection, StaticInputSignature,
+    is_list_argument_function, static_input_rejection, static_input_signature,
+    static_input_signatures, static_list_argument_rejection, static_path_element_rejection,
+    StaticInputSignature,
 };
 // The operator-operand judgments (the `IN` list slot, the `=~` string slot,
 // the subscript matrix) live in the private sibling `static_operand_table`,

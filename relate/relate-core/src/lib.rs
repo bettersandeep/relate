@@ -131,10 +131,11 @@ pub use query_threads::{resolve_query_threads, with_query_threads, QUERY_THREADS
 /// resolved position (ADR-0824).
 pub use relate_model::{HasSpan, Position, SourceSpan, Span};
 pub use static_input_types::{
-    static_in_list_rejection, static_input_rejection, static_input_signature,
-    static_input_signatures, static_path_element_rejection, static_regex_operand_rejection,
-    static_subscript_fault, StaticArgKind, StaticInputSignature, SubscriptExpectation,
-    SubscriptFault, SubscriptIndex, SubscriptPosition,
+    is_list_argument_function, static_in_list_rejection, static_input_rejection,
+    static_input_signature, static_input_signatures, static_list_argument_rejection,
+    static_path_element_rejection, static_regex_operand_rejection, static_subscript_fault,
+    StaticArgKind, StaticInputSignature, SubscriptExpectation, SubscriptFault, SubscriptIndex,
+    SubscriptPosition,
 };
 pub use temporal::{QueryClockGuard, Temporal, TransactionClock};
 pub use token_name::{invalid_token_name_message, is_valid_token_name};

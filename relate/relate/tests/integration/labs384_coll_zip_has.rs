@@ -10,6 +10,7 @@
 
 use crate::common;
 
+use common::builtin_arguments::list_rejection;
 use common::rows::{column_strings, err_text, scalar_one};
 use common::values::{list, string};
 use relate::Value;
@@ -70,14 +71,12 @@ fn coll_zip_takes_three_or_more_lists() {
 
 #[test]
 fn coll_zip_type_checks_every_argument_before_null_propagates() {
-    // TCK `Zip lists; type errors compile time` @1.2: the type walk covers
-    // every argument, so the boolean at index 2 raises even though the
-    // null at index 1 would propagate — never a short-circuit past it.
-    // A type-clean null pair still propagates null.
-    assert_eq!(
-        eval_err("RETURN coll.zip([], null, false) AS z"),
-        "type error: coll.zip() requires a list"
-    );
+    // TCK `Zip lists; type errors compile time` @1.2: a statically known
+    // wrong type is refused at compile time whatever its siblings are, so
+    // the boolean at index 2 raises even though the null at index 1 would
+    // propagate. A type-clean null pair still propagates null.
+    assert!(eval_err("RETURN coll.zip([], null, false) AS z")
+        .contains(&list_rejection("coll.zip", 2, "BOOLEAN")));
     assert_eq!(eval("RETURN coll.zip([], null) AS z"), Value::Null);
 }
 
@@ -195,14 +194,16 @@ fn coll_zip_requires_two_or_more_list_arguments() {
         eval_err("RETURN coll.zip([1, 2, 3]) AS result").contains("InvalidNumberOfArguments"),
         "one argument must be an arity error"
     );
-    // The non-list argument is a type error in either position.
-    for query in [
-        "RETURN coll.zip(5, []) AS result",
-        "RETURN coll.zip([], 5) AS result",
+    // A statically known non-list argument is the compile-time sentence
+    // naming its position, in either position.
+    for (query, index) in [
+        ("RETURN coll.zip(5, []) AS result", 0),
+        ("RETURN coll.zip([], 5) AS result", 1),
     ] {
+        let text = eval_err(query);
         assert!(
-            eval_err(query).contains("type error: coll.zip() requires a list"),
-            "{query}: expected the coll.* family's type error"
+            text.contains(&list_rejection("coll.zip", index, "INTEGER")),
+            "{query}: {text}"
         );
     }
 }
@@ -400,10 +401,6 @@ fn coll_has_functions_propagate_a_null_argument() {
         assert_eq!(eval(&query), Value::Null, "{query}");
         let query = format!("RETURN {function}(null, [1, 2]) AS result");
         assert_eq!(eval(&query), Value::Null, "{query}");
-        // Left-to-right like coll.zip: a null first argument propagates
-        // null before the second argument's type is checked.
-        let query = format!("RETURN {function}(null, 5) AS result");
-        assert_eq!(eval(&query), Value::Null, "{query}");
     }
 }
 
@@ -419,13 +416,20 @@ fn coll_has_functions_require_two_list_arguments() {
                 "{query}: expected an InvalidNumberOfArguments error"
             );
         }
-        // A non-list argument is the coll.* family's type error in either
-        // position.
-        for args in ["[1, 2, 3, 4], 1", "1, [1, 2, 3, 4]"] {
+        // A statically known non-list argument is the compile-time 22N27
+        // sentence naming the position, whatever the sibling is — a null
+        // beside it does not make it a null result.
+        for (args, index, kind) in [
+            ("[1, 2, 3, 4], 1", 1, "INTEGER"),
+            ("1, [1, 2, 3, 4]", 0, "INTEGER"),
+            ("null, 5", 1, "INTEGER"),
+            ("'x', null", 0, "STRING"),
+        ] {
             let query = format!("RETURN {function}({args}) AS result");
+            let text = eval_err(&query);
             assert!(
-                eval_err(&query).contains(&format!("type error: {function}() requires a list")),
-                "{query}: expected the coll.* family's type error"
+                text.contains(&list_rejection(function, index, kind)),
+                "{query}: {text}"
             );
         }
     }
@@ -620,6 +624,53 @@ fn coll_zip_answers_what_the_released_server_answers() {
             &eval(&format!("RETURN {call} AS result")),
             expected,
             "{call}"
+        );
+    }
+}
+
+/// A null argument beside a sibling whose type only a row decides answers
+/// null (live 2026.11.0), for every position and both families; two
+/// non-null siblings of which one is no list keep the per-row type error.
+/// A statically known wrong type stays the compile-time rejection — the
+/// binder forms (`WITH`/`UNWIND`-bound constants) included.
+#[test]
+fn a_null_beside_a_per_row_typed_argument_answers_null() {
+    let mut conn = common::fixtures::connection();
+    conn.query("CREATE (:N {a: 1, l: [1], s: 'x'})").unwrap();
+    for call in [
+        "coll.zip(n.zz, n.a)",
+        "coll.zip(n.a, n.zz)",
+        "coll.zip(n.l, n.a, n.zz)",
+        "coll.zip(n.l, n.zz)",
+        "coll.zip(n.zz, n.zz)",
+        "coll.hasAnyOf(n.a, n.zz)",
+        "coll.hasAnyOf(n.zz, n.a)",
+        "coll.hasAllOf(n.zz, n.s)",
+        "coll.hasNoneOf(n.s, n.zz)",
+    ] {
+        let query = format!("MATCH (n:N) RETURN {call} AS result");
+        assert_eq!(scalar_one(&mut conn, &query), Value::Null, "{query}");
+    }
+    for call in [
+        "coll.zip(n.l, n.a)",
+        "coll.hasAnyOf(n.l, n.a)",
+        "coll.hasAllOf(n.a, n.l)",
+    ] {
+        let query = format!("MATCH (n:N) RETURN {call} AS result");
+        let text = err_text(conn.query(&query).map(|_| ()));
+        assert!(text.contains("requires a list"), "{query}: {text}");
+    }
+    for (query, index) in [
+        ("WITH 1 AS x RETURN coll.hasAnyOf(null, x) AS result", 1),
+        (
+            "UNWIND [null] AS x UNWIND [1] AS y RETURN coll.zip(x, y) AS result",
+            1,
+        ),
+    ] {
+        let text = err_text(conn.query(query).map(|_| ()));
+        assert!(
+            text.contains(&format!("for argument at index {index} of function")),
+            "{query}: {text}"
         );
     }
 }

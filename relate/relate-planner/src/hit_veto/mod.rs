@@ -587,18 +587,29 @@ fn plan_has_bound_typed_argument(
         let Expr::Function { name, args, .. } = expr else {
             return false;
         };
-        let Some(signature) =
-            name.with_str(|name| relate_core::static_input_signature(&name.to_ascii_lowercase()))
-        else {
+        let lower = name.with_str(str::to_ascii_lowercase);
+        // The list-argument `coll.*` rule (a kind the values decide for any
+        // argument, whatever its siblings are), then the signature rule —
+        // both run, in the order the front runs them.
+        let list_rule = relate_core::is_list_argument_function(&lower)
+            && args.iter().any(|arg| {
+                pinned_arg_kinds(arg, &pins.pins, params, budget)
+                    .into_iter()
+                    .any(|kind| {
+                        relate_core::static_list_argument_rejection(&lower, args.len(), &kind)
+                            .is_some()
+                    })
+            });
+        if list_rule {
+            return true;
+        }
+        let Some(signature) = relate_core::static_input_signature(&lower) else {
             return false;
         };
-        if !signature.judges_count(args.len()) {
-            return false;
-        }
-        let rejected = args.iter().enumerate().any(|(position, arg)| {
-            bound_arg_rejects(arg, &pins.pins, params, budget, signature, position)
-        });
-        rejected
+        signature.judges_count(args.len())
+            && args.iter().enumerate().any(|(position, arg)| {
+                bound_arg_rejects(arg, &pins.pins, params, budget, signature, position)
+            })
     })
 }
 
