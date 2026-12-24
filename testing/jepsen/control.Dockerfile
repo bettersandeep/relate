@@ -6,7 +6,7 @@
 #
 # The harness source is NOT baked in: docker-compose.yml bind-mounts the
 # repo, so host-side edits take effect on the next run with no rebuild.
-FROM clojure:temurin-21-bookworm
+FROM clojure:temurin-26-bookworm
 
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
 RUN apt-get update \
