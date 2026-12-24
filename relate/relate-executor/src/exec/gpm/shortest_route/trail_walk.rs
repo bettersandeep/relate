@@ -34,6 +34,9 @@ pub(super) struct TrailWalk<'r, 'a> {
     srow: &'r Row,
     trail: Vec<RelId>,
     used: UsedSet,
+    /// Outgoing hops of `start`, read lazily once and shared between the
+    /// self-pair closed-trail floor lookup and every positive length step.
+    start_hops: Option<Vec<(NodeId, RelId)>>,
 }
 
 impl<'r, 'a> TrailWalk<'r, 'a> {
@@ -47,7 +50,26 @@ impl<'r, 'a> TrailWalk<'r, 'a> {
             srow,
             trail: Vec::new(),
             used: UsedSet::default(),
+            start_hops: None,
         }
+    }
+
+    fn start_hops(&mut self) -> Result<&[(NodeId, RelId)]> {
+        if self.start_hops.is_none() {
+            self.start_hops = Some(self.route.search.hops(self.start)?);
+        }
+        Ok(self.start_hops.as_deref().expect("just initialized"))
+    }
+
+    /// Length of the shortest closed trail through `start`, reusing the cached
+    /// root hop list so a self-loop floor check pays no second expansion.
+    pub(super) fn closed_min_length(&mut self) -> Result<Option<u32>> {
+        if self.route.search.max == 0 {
+            return Ok(None);
+        }
+        let _ = self.start_hops()?;
+        let firsts = self.start_hops.as_deref().expect("just initialized");
+        self.route.search.closed_min_length_from(self.start, firsts)
     }
 
     /// Enumerate the trails of exactly `length` relationships from the
@@ -76,7 +98,7 @@ impl<'r, 'a> TrailWalk<'r, 'a> {
             return self.offer_if_end(self.start, length, out);
         }
         let mut levels = vec![Level {
-            hops: self.route.search.hops(self.start)?,
+            hops: self.start_hops()?.to_vec(),
             next: 0,
         }];
         // The whole walk's one aggregate: whether any completed trail

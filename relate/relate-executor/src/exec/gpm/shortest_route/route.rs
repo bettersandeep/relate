@@ -582,8 +582,8 @@ impl<'a> Route<'a> {
     ) -> Result<()> {
         let max = self.walk_max();
         let mut walk = trail_walk::TrailWalk::new(self, s, e, srow);
-        let mut gate = LadderGate::new((s, e), self.shape.min, max);
-        while let Some(length) = gate.next(self)? {
+        let mut gate = LadderGate::skipping_to_closed((s, e), self.shape.min, max);
+        while let Some(length) = gate.next_with_closed(self, || walk.closed_min_length())? {
             if walk.any_of_length(length, out)? {
                 return Ok(());
             }

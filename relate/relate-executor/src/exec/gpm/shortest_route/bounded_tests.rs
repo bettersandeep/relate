@@ -229,3 +229,80 @@ fn self_loop_end_node_where_cost_stays_flat_across_sizes() {
         );
     }
 }
+
+/// REL8-4043: a filtered self-pair with no closed trail skips the length
+/// ladder via `closed_min_length` instead of enumerating every length up to
+/// `walk_max`. On the 12-diamond acyclic chain (48 edges, 4,096 trails at
+/// length 24), the single closed-trail check expands each edge at most once.
+#[test]
+fn filtered_self_pair_without_closed_trail_skips_the_ladder() {
+    let g = diamond_chain();
+    let q = "MATCH p = SHORTEST 1 (a {id: 's'})-[rs:E]->*(a WHERE size(rs) >= 2) RETURN size(rs)";
+    let (rows, counts) = run(&g, q);
+    assert!(rows.is_empty(), "acyclic DAG has no closed trail: {rows:?}");
+    assert!(counts.route_runs > 0, "must run on shortest route");
+    assert!(counts.expands > 0, "must actually search the :E DAG");
+    // 48 edges total in diamond_chain; one closed-trail BFS expands each
+    // reachable edge at most twice (one per first hop), vs >8,000 expands
+    // without the floor.
+    assert!(
+        counts.expands <= 3 * DIAMOND_RELS,
+        "filtered self-pair without closed trail expanded {} edges (ladder did not skip)",
+        counts.expands
+    );
+}
+
+/// REL8-4043: skipping to the closed-trail floor preserves exact answers
+/// across self-loops, non-loop cycles, dead-end branches, and predicates that
+/// accept or reject lengths 0, 1, and cycle length.
+#[test]
+fn filtered_self_pair_closed_floor_preserves_answers_across_shapes() {
+    let b = Builder::new();
+    // Node `a` has a self-loop (len 1), a 3-cycle (len 3), and a dead-end chain.
+    let a = b.node("a", &["A"]);
+    b.chain(&[a, a]);
+    let am1 = b.node("am1", &[]);
+    let am2 = b.node("am2", &[]);
+    b.chain(&[a, am1, am2, a]);
+    let ad1 = b.node("ad1", &[]);
+    let ad2 = b.node("ad2", &[]);
+    b.chain(&[a, ad1, ad2]);
+
+    // Node `b` has only a 3-cycle (len 3) and a dead-end chain (no self-loop).
+    let bn = b.node("b", &["B"]);
+    let bm1 = b.node("bm1", &[]);
+    let bm2 = b.node("bm2", &[]);
+    b.chain(&[bn, bm1, bm2, bn]);
+    let bd1 = b.node("bd1", &[]);
+    let bd2 = b.node("bd2", &[]);
+    b.chain(&[bn, bd1, bd2]);
+    let g = b.done();
+
+    let cases = [
+        (
+            "MATCH p = SHORTEST 1 (a:A)-[rs:E]->*(a WHERE size(rs) >= 0) RETURN size(rs)",
+            vec![vec![Int(0)]],
+        ),
+        (
+            "MATCH p = SHORTEST 1 (a:A)-[rs:E]->*(a WHERE size(rs) >= 1) RETURN size(rs)",
+            vec![vec![Int(1)]],
+        ),
+        (
+            "MATCH p = SHORTEST 1 (a:A)-[rs:E]->*(a WHERE size(rs) >= 2) RETURN size(rs)",
+            vec![vec![Int(3)]],
+        ),
+        (
+            "MATCH p = SHORTEST 1 (b:B)-[rs:E]->*(b WHERE size(rs) >= 1) RETURN size(rs)",
+            vec![vec![Int(3)]],
+        ),
+        (
+            "MATCH p = SHORTEST 1 (b:B)-[rs:E]->*(b WHERE size(rs) >= 4) RETURN size(rs)",
+            vec![],
+        ),
+    ];
+    for (q, want) in cases {
+        let (rows, counts) = run(&g, q);
+        assert_eq!(rows, want, "{q}");
+        assert!(counts.route_runs > 0, "must run on shortest route: {q}");
+    }
+}
