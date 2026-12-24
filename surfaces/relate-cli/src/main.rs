@@ -5,6 +5,13 @@ use std::io::{self, IsTerminal};
 use flags::LifecycleCommand;
 use relate_formatter::{sanitize_error_text, Mode};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
 #[cfg(feature = "agent-context")]
 mod agent_context_cmd;
 mod agent_mode;
@@ -623,6 +630,12 @@ pub(crate) fn open_cli_database(
     parsed_preview: Option<&relate::ParsedPreview>,
 ) -> relate::Result<relate::Database> {
     let db = relate::Database::open_with(uri, options)?;
+    // SAFETY: `mi_collect` is provided by `libmimalloc-sys` (linked via the
+    // `mimalloc` global allocator above) and is safe to call from any thread
+    // to force immediate return of freed restore/Parquet buffers to the OS.
+    unsafe {
+        mi_collect(true);
+    }
     if let Some(parsed) = parsed_preview {
         for warning in parsed.warnings() {
             print_notice(warning);
