@@ -753,6 +753,9 @@ fn finish_open(
         committed.as_ref(),
         folder_keys,
     )?;
+    if shared.resolved.mode.is_fixed_read_only() {
+        shared.graph.drop_readonly_reverse_maps();
+    }
     crate::ontology::set_committed_source(shared, committed.is_some());
     // ADR-0687: the state this open installed — the WAL replay and the
     // committed schema above — is the token table's baseline, not a change:

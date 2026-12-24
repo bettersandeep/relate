@@ -359,3 +359,76 @@ fn an_infinite_float_bound_scans_the_integer_side() {
         "the int rows are swept too: {greater:?}"
     );
 }
+
+#[test]
+fn postings_sorted_vec_semantics_and_demotion() {
+    let mut p = Postings::One(30);
+    assert_eq!(p.lowest(), Some(30));
+    assert_eq!(p.copy_ids(), vec![30]);
+    assert!(p.contains(30));
+    assert!(!p.contains(10));
+
+    // Duplicate insert keeps One.
+    p.insert(30);
+    assert!(matches!(p, Postings::One(30)));
+
+    // Lower id promotes in ascending order.
+    p.insert(10);
+    assert!(matches!(p, Postings::Many(_)));
+    assert_eq!(p.copy_ids(), vec![10, 30]);
+    assert_eq!(p.lowest(), Some(10));
+
+    // Middle, duplicate, and high inserts preserve strict ascending order.
+    p.insert(20);
+    p.insert(20);
+    p.insert(40);
+    assert_eq!(p.len(), 4);
+    assert_eq!(p.copy_ids(), vec![10, 20, 30, 40]);
+    assert_eq!(p.lowest(), Some(10));
+    assert!(p.contains(20));
+    assert!(!p.contains(25));
+
+    // Removing an absent id is a no-op.
+    assert!(!p.remove(25));
+    assert_eq!(p.len(), 4);
+
+    // Removing down to 1 demotes back to One.
+    assert!(!p.remove(10));
+    assert_eq!(p.lowest(), Some(20));
+    assert!(!p.remove(40));
+    assert!(!p.remove(20));
+    assert!(matches!(p, Postings::One(30)));
+    assert_eq!(p.lowest(), Some(30));
+    assert_eq!(p.copy_ids(), vec![30]);
+
+    // Removing the last id returns true.
+    assert!(!p.remove(99));
+    assert!(p.remove(30));
+}
+
+#[test]
+fn duration_order_key_ordering_and_sizes() {
+    let d1 = order_key(&Value::temporal(Temporal::Duration {
+        months: 1,
+        days: 2,
+        nanos: 3,
+    }))
+    .unwrap();
+    let d2 = order_key(&Value::temporal(Temporal::Duration {
+        months: 1,
+        days: 2,
+        nanos: 4,
+    }))
+    .unwrap();
+    let d3 = order_key(&Value::temporal(Temporal::Duration {
+        months: 2,
+        days: 0,
+        nanos: 0,
+    }))
+    .unwrap();
+    assert!(d1 < d2);
+    assert!(d2 < d3);
+    assert_eq!(d1, d1.clone());
+    assert!(variant_lower(&d1) <= d1);
+    assert!(matches!(variant_upper(&d1), Bound::Unbounded));
+}

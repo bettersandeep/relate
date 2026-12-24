@@ -458,24 +458,40 @@ impl Graph {
         for pair in self.indexes.range_pairs.iter() {
             c.range_pairs += 1;
             let st = pair.value();
-            for postings in st.order.values() {
+            for (key, postings) in &st.order {
                 c.range_order_keys += 1;
                 c.range_bytes += size_of::<order::OrderKey>() as u64
                     + size_of::<order::Postings>() as u64
                     + OVERHEAD_MAP_ENTRY;
+                if matches!(key, order::OrderKey::Duration(_)) {
+                    c.range_bytes += size_of::<(i64, i64, i128)>() as u64;
+                }
                 match postings {
                     order::Postings::One(_) => c.range_posted_ids += 1,
-                    order::Postings::Many(set) => {
-                        c.range_posted_ids += set.len() as u64;
-                        c.range_bytes += hashset_i64_bytes(set.capacity());
+                    order::Postings::Many(ids) => {
+                        c.range_posted_ids += ids.len() as u64;
+                        c.range_bytes +=
+                            vec_heap(ids.capacity(), size_of::<relate_core::NodeId>() as u64);
                     }
                 }
             }
             for keys in st.by_node.values() {
                 c.range_bytes +=
                     OVERHEAD_MAP_ENTRY + size_of::<order::RevKeys<order::OrderKey>>() as u64;
-                if let order::RevKeys::Many(keys) = keys {
-                    c.range_bytes += vec_heap(keys.len(), size_of::<order::OrderKey>() as u64);
+                match keys {
+                    order::RevKeys::One(key) => {
+                        if matches!(key, order::OrderKey::Duration(_)) {
+                            c.range_bytes += size_of::<(i64, i64, i128)>() as u64;
+                        }
+                    }
+                    order::RevKeys::Many(keys) => {
+                        c.range_bytes += vec_heap(keys.len(), size_of::<order::OrderKey>() as u64);
+                        for key in keys {
+                            if matches!(key, order::OrderKey::Duration(_)) {
+                                c.range_bytes += size_of::<(i64, i64, i128)>() as u64;
+                            }
+                        }
+                    }
                 }
             }
             // The per-id sets are charged by element count: the transient
@@ -604,6 +620,75 @@ mod tests {
         // A pattern label the interner never saw is carried by no node.
         let ghost = vec!["N".to_string(), "Ghost".to_string()];
         assert_eq!(g.lookup_range_seek(&ghost, "x", &seek, after), Some(vec![]));
+    }
+
+    #[test]
+    fn drop_readonly_reverse_maps_clears_range_and_text_reverse_maps() {
+        let g = Graph::default();
+        g.begin_write().unwrap();
+        let id = g
+            .create_node(
+                vec!["Person".into()],
+                std::collections::BTreeMap::from([
+                    ("name".into(), Value::String("alice".into())),
+                    ("tags".into(), Value::List(vec![Value::Int(1)].into())),
+                ]),
+            )
+            .unwrap();
+        g.commit_write();
+        g.materialize_range_index("Person", "name");
+        g.materialize_range_index("Person", "tags");
+        g.materialize_text_index("Person", "name");
+
+        let name_pair = g.intern_pair("Person", "name");
+        let tags_pair = g.intern_pair("Person", "tags");
+        assert!(!g
+            .indexes
+            .range_pairs
+            .get(&name_pair)
+            .unwrap()
+            .by_node
+            .is_empty());
+        assert!(!g
+            .indexes
+            .range_pairs
+            .get(&tags_pair)
+            .unwrap()
+            .eq_by_node
+            .is_empty());
+        assert!(!g
+            .indexes
+            .gram_pairs
+            .get(&name_pair)
+            .unwrap()
+            .by_node
+            .is_empty());
+
+        g.drop_readonly_reverse_maps();
+
+        for entry in g.indexes.range_pairs.iter() {
+            assert!(entry.value().by_node.is_empty());
+            assert_eq!(entry.value().by_node.capacity(), 0);
+            assert!(entry.value().eq_by_node.is_empty());
+            assert_eq!(entry.value().eq_by_node.capacity(), 0);
+        }
+        for entry in g.indexes.gram_pairs.iter() {
+            assert!(entry.value().by_node.is_empty());
+            assert_eq!(entry.value().by_node.capacity(), 0);
+        }
+        let ts = g.commit_ts();
+        let seek = RangeSeek::from_ordering(
+            crate::eval::ordering_operator(relate_ir::BinaryOp::Gte).unwrap(),
+            Value::String("a".into()),
+        );
+        assert_eq!(
+            g.lookup_range_seek(&["Person".to_string()], "name", &seek, ts),
+            Some(vec![id])
+        );
+        assert_eq!(
+            g.lookup_text_contains(&["Person".to_string()], "name", "lic", ts),
+            Some(vec![id])
+        );
     }
 }
 

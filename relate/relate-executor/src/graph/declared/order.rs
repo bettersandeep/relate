@@ -15,25 +15,33 @@ use super::DrainState;
 use crate::graph::unposted::UnpostedMark;
 
 /// Node ids posted under one key. A unique value stays a single id; a
-/// second distinct id promotes the arm to a set.
+/// second distinct id promotes the arm to a sorted vec.
 #[derive(Clone, Debug)]
 pub(super) enum Postings {
     One(NodeId),
-    Many(HashSet<NodeId>),
+    Many(Vec<NodeId>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Postings>() <= 32);
 
 impl Postings {
     fn insert(&mut self, id: NodeId) {
         match self {
             Postings::One(existing) if *existing == id => {}
             Postings::One(existing) => {
-                let mut set = HashSet::with_capacity(2);
-                set.insert(*existing);
-                set.insert(id);
-                *self = Postings::Many(set);
+                let first = *existing;
+                let ids = if first < id {
+                    vec![first, id]
+                } else {
+                    vec![id, first]
+                };
+                *self = Postings::Many(ids);
             }
-            Postings::Many(set) => {
-                set.insert(id);
+            Postings::Many(ids) => {
+                if let Err(pos) = ids.binary_search(&id) {
+                    ids.insert(pos, id);
+                }
             }
         }
     }
@@ -43,11 +51,13 @@ impl Postings {
         let demote = match self {
             Postings::One(existing) if *existing == id => return true,
             Postings::One(_) => return false,
-            Postings::Many(set) => {
-                set.remove(&id);
-                match set.len() {
+            Postings::Many(ids) => {
+                if let Ok(pos) = ids.binary_search(&id) {
+                    ids.remove(pos);
+                }
+                match ids.len() {
                     0 => return true,
-                    1 => set.iter().copied().next(),
+                    1 => Some(ids[0]),
                     _ => None,
                 }
             }
@@ -61,42 +71,36 @@ impl Postings {
     pub(super) fn contains(&self, id: NodeId) -> bool {
         match self {
             Postings::One(existing) => *existing == id,
-            Postings::Many(set) => set.contains(&id),
+            Postings::Many(ids) => ids.binary_search(&id).is_ok(),
         }
     }
 
     fn len(&self) -> usize {
         match self {
             Postings::One(_) => 1,
-            Postings::Many(set) => set.len(),
+            Postings::Many(ids) => ids.len(),
         }
     }
 
-    /// The bucket's ids copied out in ascending id order — the one way a
-    /// walker takes the postings without the pair's guard: the copy is
+    /// The bucket's ids copied out in ascending id order: the one way a
+    /// walker takes the postings without the pair's guard. The copy is
     /// made under the guard and the walk runs outside it, so no
-    /// `Postings` clone and no guard across node reads. The order is the
-    /// walk's contract (ascending ids within a key), not an artifact of
-    /// the set's hash layout.
+    /// `Postings` clone and no guard across node reads.
     pub(super) fn copy_ids(&self) -> Vec<NodeId> {
         match self {
             Postings::One(id) => vec![*id],
-            Postings::Many(set) => {
-                let mut ids: Vec<NodeId> = set.iter().copied().collect();
-                ids.sort_unstable();
-                ids
-            }
+            Postings::Many(ids) => ids.clone(),
         }
     }
 
-    /// The lowest id of the bucket, `None` for an empty one — the member an
+    /// The lowest id of the bucket, `None` for an empty one: the member an
     /// id-ordered scan meets first, found without copying the rest. The facet
     /// read offers it so that a key shared by an `Int` and an integral `Float`
     /// (one order key) shows the value the scan shows.
     pub(super) fn lowest(&self) -> Option<NodeId> {
         match self {
             Postings::One(id) => Some(*id),
-            Postings::Many(set) => set.iter().min().copied(),
+            Postings::Many(ids) => ids.first().copied(),
         }
     }
 
@@ -111,9 +115,9 @@ impl Postings {
     ) -> ControlFlow<B> {
         match self {
             Postings::One(id) => visit(*id),
-            Postings::Many(set) => {
-                for id in set {
-                    visit(*id)?;
+            Postings::Many(ids) => {
+                for &id in ids {
+                    visit(id)?;
                 }
                 ControlFlow::Continue(())
             }
@@ -125,7 +129,7 @@ impl Postings {
             Postings::One(id) => {
                 out.insert(*id);
             }
-            Postings::Many(set) => out.extend(set.iter().copied()),
+            Postings::Many(ids) => out.extend(ids.iter().copied()),
         }
     }
 }
@@ -184,7 +188,7 @@ pub(crate) struct RangeIndex {
     /// (lists, maps, points, uuids, temporals outside the order window, and
     /// every zoned datetime — see [`order_key_finer_than_equality`]).
     eq_only: HashMap<GroupKey, Postings>,
-    eq_by_node: HashMap<NodeId, RevKeys<GroupKey>>,
+    pub(super) eq_by_node: HashMap<NodeId, RevKeys<GroupKey>>,
     /// Nodes whose temporal value does not fit an `OrderKey`. A comparison
     /// seek must scan while this is non-empty: serving the index would miss
     /// them.
@@ -198,6 +202,14 @@ pub(crate) struct RangeIndex {
 }
 
 impl RangeIndex {
+    /// Drop write-side reverse lookup maps on a fixed read-only open.
+    /// Read-only graphs never mutate or drain declared indexes, so these
+    /// reverse maps are never consulted after startup.
+    pub(crate) fn drop_reverse_maps(&mut self) {
+        self.by_node = HashMap::new();
+        self.eq_by_node = HashMap::new();
+    }
+
     /// Every posting sits in the order map: no equality-only side map, no
     /// unbounded temporals and no unposted NaN values, so each posted value's
     /// order key is its own `=` identity and a walk of the map sees every
@@ -306,8 +318,11 @@ pub(in crate::graph) enum OrderKey {
     Time(i64),
     LocalDateTime(i64),
     DateTime(i64),
-    Duration(i64, i64, i128),
+    Duration(Box<(i64, i64, i128)>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<OrderKey>() <= 24);
 
 impl OrderKey {
     /// Whether `self` and `other` belong to the same single-variant
@@ -413,7 +428,7 @@ pub(in crate::graph) fn order_key(v: &Value) -> Option<OrderKey> {
                 months,
                 days,
                 nanos,
-            } => Some(OrderKey::Duration(*months, *days, *nanos)),
+            } => Some(OrderKey::Duration(Box::new((*months, *days, *nanos)))),
             // The civil out-of-range forms carry no order key (the wide
             // day arithmetic is out of the key window); named so a new
             // `Temporal` variant is a compile error here.
@@ -466,7 +481,7 @@ fn date_time_lower() -> OrderKey {
 }
 
 fn duration_lower() -> OrderKey {
-    OrderKey::Duration(i64::MIN, i64::MIN, i128::MIN)
+    OrderKey::Duration(Box::new((i64::MIN, i64::MIN, i128::MIN)))
 }
 
 /// `k`'s variant lower bound: the payload-free sentinel of its own variant.
@@ -481,7 +496,7 @@ pub(super) fn variant_lower(k: &OrderKey) -> OrderKey {
         OrderKey::Time(_) => time_lower(),
         OrderKey::LocalDateTime(_) => local_date_time_lower(),
         OrderKey::DateTime(_) => date_time_lower(),
-        OrderKey::Duration(_, _, _) => duration_lower(),
+        OrderKey::Duration(_) => duration_lower(),
     }
 }
 
@@ -503,7 +518,7 @@ fn successor(k: &OrderKey) -> Option<OrderKey> {
         OrderKey::Time(_) => local_date_time_lower(),
         OrderKey::LocalDateTime(_) => date_time_lower(),
         OrderKey::DateTime(_) => duration_lower(),
-        OrderKey::Duration(_, _, _) => return None,
+        OrderKey::Duration(_) => return None,
     })
 }
 

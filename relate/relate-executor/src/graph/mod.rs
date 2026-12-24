@@ -951,6 +951,17 @@ impl Graph {
     pub(crate) fn invalidate_schema_snapshot(&self) {
         self.schema_cache.invalidate();
     }
+
+    /// Drop write-side reverse lookup maps (`by_node`, `eq_by_node`) from
+    /// declared Range and Text indexes after a fixed read-only open.
+    pub fn drop_readonly_reverse_maps(&self) {
+        for mut entry in self.indexes.range_pairs.iter_mut() {
+            entry.value_mut().drop_reverse_maps();
+        }
+        for mut entry in self.indexes.gram_pairs.iter_mut() {
+            entry.value_mut().drop_reverse_maps();
+        }
+    }
 }
 
 #[cfg(test)]

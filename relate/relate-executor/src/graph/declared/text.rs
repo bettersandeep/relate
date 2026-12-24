@@ -125,11 +125,16 @@ pub(crate) struct GramIndex {
     /// Lookups this index served (ADR-0957).
     reads: super::super::index_reads::IndexReads,
     grams: GramPostings,
-    by_node: HashMap<NodeId, Vec<Arc<str>>>,
+    pub(super) by_node: HashMap<NodeId, Vec<Arc<str>>>,
     dirty: HashSet<NodeId>,
 }
 
 impl GramIndex {
+    /// Drop the write-side reverse lookup map on a fixed read-only open.
+    pub(crate) fn drop_reverse_maps(&mut self) {
+        self.by_node = HashMap::new();
+    }
+
     #[cfg(any(test, feature = "research"))]
     pub(super) fn gram_count(&self) -> usize {
         self.grams.len()
