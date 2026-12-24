@@ -25,6 +25,7 @@ path = "tests/fixtures/mcp-extension-fixture.rs"
 required-features = ["extensions"]
 
 [dependencies]
+mimalloc = { workspace = true, default-features = false }
 relate-formatter = { workspace = true }
 relate-splitter = { workspace = true }
 relate-core = { workspace = true }

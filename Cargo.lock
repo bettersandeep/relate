@@ -3585,6 +3585,7 @@ dependencies = [
  "indexmap",
  "kla",
  "libc",
+ "mimalloc",
  "relate",
  "relate-auth",
  "relate-bolt",
