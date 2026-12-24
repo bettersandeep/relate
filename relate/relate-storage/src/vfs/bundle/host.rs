@@ -14,7 +14,7 @@ use relate_core::{Error, Result};
 use crate::native_ownership::reject_nested;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::super::native::lease::{existing_entry_or_not_found, take_lock, LockMode, OpenAdmit};
+use super::super::native::lease::{existing_entry_or_not_found, take_lock, OpenAdmit};
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::native::{native_entry_kind, NativeEntryKind, NativeVfs};
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,6 +23,8 @@ use super::catalog::{init_empty, load_peek};
 #[cfg(not(target_arch = "wasm32"))]
 use super::io::{LockedHostFile, WritableHostFile};
 use super::{Bundle, BundleAccess, BundleVfs, Inner, ReadOnlyIo};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::file_lock::LockMode;
 
 /// How the host path is admitted before the lock is taken.
 #[cfg(not(target_arch = "wasm32"))]

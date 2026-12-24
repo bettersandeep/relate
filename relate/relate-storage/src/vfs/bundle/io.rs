@@ -29,7 +29,7 @@ pub(super) struct LockedHostFile(File);
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LockedHostFile {
     fn drop(&mut self) {
-        let _ = fs4::FileExt::unlock(&self.0);
+        let _ = crate::file_lock::unlock(&self.0);
     }
 }
 

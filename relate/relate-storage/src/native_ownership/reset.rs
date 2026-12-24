@@ -74,7 +74,7 @@ impl Drop for ResetDirLease {
     fn drop(&mut self) {
         match self {
             Self::Held(lease) => {
-                let _ = fs4::FileExt::unlock(lease);
+                let _ = crate::file_lock::unlock(lease);
             }
             #[cfg(any(windows, test))]
             Self::Released => {}

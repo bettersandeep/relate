@@ -36,6 +36,22 @@ pub(crate) fn host_durability_barrier(file: &File) -> Result<()> {
     }
 }
 
+/// Persist the entries of host directory `path` (a created, renamed or
+/// removed child) — the one directory barrier every native write path
+/// takes. Unix opens the directory and fsyncs it. ESP-IDF is unix-family,
+/// but its VFS refuses to open a directory as a file (EISDIR): its
+/// filesystems commit a directory entry with the file sync, rename or
+/// close that changed it (LittleFS updates its metadata pairs atomically;
+/// FatFs writes the entry through on sync), so there is no separate
+/// barrier to take. Other platforms have no directory fsync.
+pub(crate) fn sync_host_directory(path: &Path) -> Result<()> {
+    #[cfg(all(unix, not(target_os = "espidf")))]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(all(unix, not(target_os = "espidf"))))]
+    let _ = path;
+    Ok(())
+}
+
 /// Rename `from` onto `to` without *ever* replacing an existing `to` —
 /// the host platform's exclusive-rename plumbing (Linux `renameat2`
 /// `RENAME_NOREPLACE`, macOS `renamex_np` `RENAME_EXCL`, Windows

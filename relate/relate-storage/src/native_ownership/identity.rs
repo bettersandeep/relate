@@ -17,7 +17,7 @@ mod scan;
 pub(crate) use evidence::{direct_wal, lstat_exists, lstat_meta, root_holds_no_store_data};
 pub(crate) use preflight::{
     accept_readonly_marker, check_locked_role, preflight_manual_wal, preflight_role,
-    sync_marker_parent, write_locked_role, write_shared_lease_role, wrong_role, RoleCheck,
+    write_locked_role, write_shared_lease_role, wrong_role, RoleCheck,
 };
 pub(crate) use scan::{
     overlap, scan_nested_databases, validate_reset_overlap, NestedScanOp, Overlap, WalExemption,

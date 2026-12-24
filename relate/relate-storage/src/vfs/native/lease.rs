@@ -17,7 +17,7 @@ use std::sync::Mutex;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use fs4::FileExt;
+use crate::file_lock::LockMode;
 use relate_core::file_identity::{self, nofollow};
 use relate_core::{Error, Result};
 
@@ -92,7 +92,7 @@ impl std::ops::Deref for PreflightLease {
 
 impl Drop for PreflightLease {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = crate::file_lock::unlock(&self.0);
     }
 }
 
@@ -110,7 +110,7 @@ impl Drop for NativeLease {
                 .take(),
         );
         for file in [self.wal.as_ref(), Some(&self.root)].into_iter().flatten() {
-            let _ = FileExt::unlock(file);
+            let _ = crate::file_lock::unlock(file);
         }
     }
 }
@@ -125,19 +125,6 @@ pub(crate) enum OpenAdmit {
     /// Create exclusively (ADR-0161): an existing entry fails with a
     /// destination-already-exists storage error instead of being adopted.
     CreateExclusive,
-}
-
-/// Which OS lock a lock taker holds on its file — the typed mode behind
-/// every [`NativeVfs::lock_file`] call, never a bare `bool` (mirrors
-/// [`OpenAdmit`] one module up).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LockMode {
-    /// `LOCK_EX`: the admission half — reset, offline adoption, the
-    /// writer lease, and the bundle preflight tests.
-    Exclusive,
-    /// `LOCK_SH`: the shared identity lock a live opener or a role
-    /// preflight holds (ADR-0136).
-    Shared,
 }
 
 /// The canonical directory a lock targets: refuse a non-directory with
@@ -496,11 +483,16 @@ impl NativeVfs {
 /// module: the lock-taking policy is exported as the two operations the
 /// backends call — [`take_lock`] and [`probe_lock`] — never as the mapping
 /// step or the internal helpers for a backend to hand-roll.
-fn map_lock_result(result: std::result::Result<(), fs4::TryLockError>, path: &Path) -> Result<()> {
+fn map_lock_result(
+    result: std::result::Result<(), crate::file_lock::TryLockError>,
+    path: &Path,
+) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(fs4::TryLockError::WouldBlock) => Err(Error::Locked(path.display().to_string())),
-        Err(fs4::TryLockError::Error(e)) => Err(e.into()),
+        Err(crate::file_lock::TryLockError::WouldBlock) => {
+            Err(Error::Locked(path.display().to_string()))
+        }
+        Err(crate::file_lock::TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
@@ -508,11 +500,7 @@ fn map_lock_result(result: std::result::Result<(), fs4::TryLockError>, path: &Pa
 /// [`Error::Locked`] — the one home of the lock-taking policy every lock
 /// site in the crate consults.
 fn lock_in_place(file: &File, mode: LockMode, path: &Path) -> Result<()> {
-    let locked = match mode {
-        LockMode::Exclusive => FileExt::try_lock(file),
-        LockMode::Shared => FileExt::try_lock_shared(file),
-    };
-    map_lock_result(locked, path)
+    map_lock_result(crate::file_lock::try_lock(file, mode, path), path)
 }
 
 /// [`lock_in_place`] on an owned handle — shared by the Native lease opens
@@ -530,7 +518,7 @@ pub(crate) fn take_lock(file: File, mode: LockMode, path: &Path) -> Result<File>
 #[cfg(windows)]
 pub(crate) fn probe_lock(file: &File, mode: LockMode, path: &Path) -> Result<()> {
     lock_in_place(file, mode, path)?;
-    FileExt::unlock(file)?;
+    crate::file_lock::unlock(file)?;
     Ok(())
 }
 
@@ -565,7 +553,7 @@ fn with_exclusive_upgrade(
 /// upgrade and shared restore (ADR-0136).
 #[cfg(windows)]
 fn swap_lock(file: &File, from: LockMode, to: LockMode, path: &Path) -> Result<()> {
-    FileExt::unlock(file)?;
+    crate::file_lock::unlock(file)?;
     if let Err(e) = lock_in_place(file, to, path) {
         if let Err(restore) = lock_in_place(file, from, path) {
             return Err(Error::storage(format!(

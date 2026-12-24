@@ -231,13 +231,7 @@ pub(crate) fn probe_manifest_at(
 fn read_regular_bounded(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(not(unix))]
-    relate_core::file_identity::nofollow(&mut opts);
+    relate_core::file_identity::nofollow_nonblocking(&mut opts);
     let file = opts.open(path)?;
     if !file.metadata()?.file_type().is_file() {
         return Ok(None);

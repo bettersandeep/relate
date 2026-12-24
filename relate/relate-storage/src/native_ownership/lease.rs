@@ -315,12 +315,11 @@ impl LeaseBuild {
 
 impl Drop for LeaseBuild {
     fn drop(&mut self) {
-        use fs4::FileExt;
         if let Some(held) = self.held.take() {
             if let Some(wal) = &held.wal {
-                let _ = FileExt::unlock(wal);
+                let _ = crate::file_lock::unlock(wal);
             }
-            let _ = FileExt::unlock(&held.root);
+            let _ = crate::file_lock::unlock(&held.root);
         }
     }
 }
@@ -377,11 +376,10 @@ pub struct WriterLease {
 
 impl Drop for WriterLease {
     fn drop(&mut self) {
-        use fs4::FileExt;
         if let Some(wal) = &self.wal {
-            let _ = FileExt::unlock(wal);
+            let _ = crate::file_lock::unlock(wal);
         }
-        let _ = FileExt::unlock(&self.root);
+        let _ = crate::file_lock::unlock(&self.root);
     }
 }
 
@@ -395,8 +393,7 @@ pub fn take_writer_lease(root: &Path, wal: &Path) -> Result<WriterLease> {
         match NativeVfs::lock_writer_lease(wal, WRITER_LEASE) {
             Ok(file) => Some(file),
             Err(e) => {
-                use fs4::FileExt;
-                let _ = FileExt::unlock(&root_file);
+                let _ = crate::file_lock::unlock(&root_file);
                 return Err(e);
             }
         }

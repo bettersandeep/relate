@@ -380,9 +380,8 @@ fn adopt_default_wal_at(root: &Path) -> Result<()> {
     // Explicitly unlock before the handles close: on macOS a close-only release
     // can delay immediate reacquisition of the same inode by a later opener
     // (same discipline as NativeLease/PreflightLease).
-    use fs4::FileExt;
-    let _ = FileExt::unlock(&wal_file);
-    let _ = FileExt::unlock(&root_file);
+    let _ = crate::file_lock::unlock(&wal_file);
+    let _ = crate::file_lock::unlock(&root_file);
     Ok(())
 }
 

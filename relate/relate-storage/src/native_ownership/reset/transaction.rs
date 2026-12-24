@@ -7,11 +7,11 @@
 //! the transaction's own machinery; the exclusive-rename primitive it
 //! restores through is host plumbing in the VFS layer
 //! (`crate::vfs::host::host_rename_noreplace`).
-use super::super::identity::sync_marker_parent as sync_reset_dir;
 use super::super::identity::verify_reset_identity;
 use super::super::{LOCK_MARKER, RESET_INCOMPLETE};
 use super::{verify_requested_root, LockedResetDir, ResetPlan, ResetPlanKind};
 use crate::vfs::host::host_rename_noreplace;
+use crate::vfs::host::sync_host_directory as sync_reset_dir;
 use crate::vfs::NativeVfs;
 use relate_core::{Error, Result};
 use std::path::{Path, PathBuf};

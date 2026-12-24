@@ -10,22 +10,43 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+/// `O_NONBLOCK` where `O_NOFOLLOW` exists to pair it with; no flag elsewhere.
+#[cfg(all(unix, not(target_os = "espidf")))]
+const NONBLOCK: libc::c_int = libc::O_NONBLOCK;
+#[cfg(not(all(unix, not(target_os = "espidf"))))]
+const NONBLOCK: i32 = 0;
+
 /// A final-component symlink must not be followed between inspection and open
 /// (ADR-0097, ADR-0108). Windows opens the reparse point itself and validates
 /// the returned handle.
 pub fn nofollow(opts: &mut OpenOptions) {
-    #[cfg(unix)]
+    no_follow_with(opts, 0);
+}
+
+/// [`nofollow`] plus a non-blocking open, so a FIFO swapped in after the
+/// stat never blocks the opener. Where there is no non-blocking flag to
+/// pair, it is [`nofollow`].
+pub fn nofollow_nonblocking(opts: &mut OpenOptions) {
+    no_follow_with(opts, NONBLOCK);
+}
+
+/// The one platform table: Unix sets `O_NOFOLLOW | extra` in a single call
+/// (each `custom_flags` call replaces the last); Windows opens the reparse
+/// point; ESP-IDF's VFS (FAT/SPIFFS) has no symlinks and no `O_NOFOLLOW`.
+fn no_follow_with(opts: &mut OpenOptions, extra: i32) {
+    #[cfg(all(unix, not(target_os = "espidf")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | extra);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        let _ = extra;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = opts;
+    #[cfg(not(any(all(unix, not(target_os = "espidf")), windows)))]
+    let _ = (opts, extra);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

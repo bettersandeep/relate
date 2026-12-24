@@ -1,6 +1,8 @@
 mod checkpoint;
 mod codec;
 #[cfg(not(target_arch = "wasm32"))]
+mod file_lock;
+#[cfg(not(target_arch = "wasm32"))]
 mod info;
 mod manifest;
 #[cfg(not(target_arch = "wasm32"))]

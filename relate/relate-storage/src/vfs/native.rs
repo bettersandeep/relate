@@ -101,6 +101,14 @@ pub struct NativeVfs {
     _lease: Option<Arc<lease::NativeLease>>,
 }
 
+/// A path's parent, with the empty parent of a bare relative name read as `.`.
+#[cfg(unix)]
+fn parent_or_dot(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 impl NativeVfs {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -221,12 +229,6 @@ impl NativeVfs {
     }
 
     #[cfg(unix)]
-    fn sync_host_dir(path: &Path) -> Result<()> {
-        File::open(path)?.sync_all()?;
-        Ok(())
-    }
-
-    #[cfg(unix)]
     fn create_dir_all_for_atomic_host(path: &Path) -> Result<()> {
         let mut missing = Vec::new();
         let mut cursor = path;
@@ -238,20 +240,13 @@ impl NativeVfs {
                 )));
             }
             missing.push(cursor.to_path_buf());
-            cursor = cursor
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
+            cursor = parent_or_dot(cursor);
         }
         for dir in missing.iter().rev() {
             let created = fs::DirBuilder::new().mode(0o700).create(dir);
             match created {
                 Ok(()) => {
-                    let parent = dir
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new("."));
-                    Self::sync_host_dir(parent)?;
+                    super::host::sync_host_directory(parent_or_dot(dir))?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => (),
                 Err(e) => return Err(e.into()),
@@ -484,7 +479,7 @@ impl Vfs for NativeVfs {
 
     fn sync_dir(&self, path: &str) -> Result<()> {
         #[cfg(unix)]
-        return Self::sync_host_dir(&self.resolve(path)?);
+        return super::host::sync_host_directory(&self.resolve(path)?);
         // A read-only directory handle is not a verified FlushFileBuffers
         // barrier on Windows. The file itself was synced before the rename.
         #[cfg(not(unix))]

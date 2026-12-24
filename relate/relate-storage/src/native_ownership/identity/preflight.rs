@@ -249,22 +249,12 @@ pub(crate) fn check_locked_role(path: &Path, file: &File, check: RoleCheck) -> R
 /// Role write for a marker this process holds `LOCK_SH` (ADR-0136).
 pub(crate) fn write_shared_lease_role(path: &Path, file: &File, role: DirectoryRole) -> Result<()> {
     NativeVfs::write_under_shared_lock(file, &path.join(LOCK_MARKER), role.marker())?;
-    sync_marker_parent(path)
+    crate::vfs::host::sync_host_directory(path)
 }
 
 pub(crate) fn write_locked_role(path: &Path, file: &File, role: DirectoryRole) -> Result<()> {
     (&*file).write_all(role.marker())?;
     file.sync_all()?;
     // On Windows external-WAL reset is refused before we reach this point.
-    sync_marker_parent(path)
-}
-
-/// Persist a newly created marker directory entry. Unix fsyncs the parent
-/// directory; other platforms have no directory fsync.
-pub(crate) fn sync_marker_parent(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    crate::vfs::host::sync_host_directory(path)
 }
