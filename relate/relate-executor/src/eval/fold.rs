@@ -13,7 +13,7 @@ use relate_core::{Result, Value};
 use relate_ir::QuantifierKind;
 
 /// The one three-valued quantifier fold — the `(kind, truthiness)` state
-/// machine the list quantifiers and the `coll.has*Of` functions (CIP-286)
+/// machine the list quantifiers and the `coll.has*Of` functions (ADR-0881)
 /// share: an early exit per kind (All on the first false, Any on the first
 /// true, None on the first true, Single on the second true), a `None`
 /// truthiness records the unknown, and the final resolution is
@@ -62,7 +62,7 @@ pub(crate) fn fold_quantifier<V>(
 /// in an empty list, `null` in a non-empty one: a null `x` decides through
 /// the same equals relation (every comparison is unknown), never a special
 /// case. The reference membership policy of the `IN` operator and the
-/// `coll.has*Of` functions (CIP-286), which are quantifiers over exactly
+/// `coll.has*Of` functions (ADR-0881), which are quantifiers over exactly
 /// this predicate — production reaches it through `membership_index`'s one
 /// entry, which answers from its index when it has one and scans here
 /// otherwise.

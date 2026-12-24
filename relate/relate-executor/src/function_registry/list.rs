@@ -1,5 +1,6 @@
 //! Collection function rows: the `List`-category accessors, the `coll.*`
-//! family (CIP-222/CIP-274/CIP-286), the element-wise conversions and
+//! family (the `coll.zip` and `coll.has*` rows are ADR-0881's graduated
+//! four), the element-wise conversions and
 //! `reverse`, which the corpus classifies under `String`.
 
 use super::{FunctionCategory, FunctionMeta};

@@ -177,7 +177,7 @@ pub(crate) fn collection_extreme(value: Value, extreme: Extreme) -> Result<Value
 /// consulted by [`collection_zip`]'s checks and [`list_arg`]'s type error.
 const ZIP_OP: &str = "coll.zip()";
 
-/// `coll.zip(list1, list2, ...)` (CIP-274): zips two or more lists into a
+/// `coll.zip(list1, list2, ...)`: zips two or more lists into a
 /// list of per-index lists, to the length of the longest input, padding
 /// missing positions with null. A non-list argument is a type error and a
 /// null argument propagates null — but the type walk covers **every**
@@ -230,7 +230,7 @@ pub(crate) fn collection_zip(graph: &ExecGraph<'_>, vals: &[Value]) -> Result<Va
 
 /// The one mapping of the existing quantifier vocabulary
 /// (`relate_ir::QuantifierKind`) onto the `coll.has*Of` function names
-/// (CIP-286) — the names travel with the variants, never as a second
+/// (ADR-0881) — the names travel with the variants, never as a second
 /// stringly argument. No `coll.has*Of` adapter constructs the `Single`
 /// quantifier, so that arm is unreachable.
 fn coll_op(kind: QuantifierKind) -> &'static str {
@@ -257,7 +257,7 @@ fn list_arg(value: Value, op: &str) -> Result<Option<Arc<Vec<Value>>>> {
     }
 }
 
-/// `coll.hasAnyOf` / `coll.hasAllOf` / `coll.hasNoneOf` (CIP-286): the
+/// `coll.hasAnyOf` / `coll.hasAllOf` / `coll.hasNoneOf` (ADR-0881): the
 /// [`QuantifierKind`] reduction over the one production membership entry
 /// (`eval::member_of`), via the one shared three-valued quantifier fold
 /// (`eval::fold_quantifier`). Each quantifier exits early on

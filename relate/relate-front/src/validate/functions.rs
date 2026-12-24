@@ -174,7 +174,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "string.join",
     "string.regexreplace",
     "string.indexof",
-    // GQL function aliases (CIP-245)
+    // GQL function aliases
     "ceiling",
     "ln",
     "local_time",
@@ -183,7 +183,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "zoned_datetime",
     "duration_between",
     "path_length",
-    // GQL collection functions (CIP-222)
+    // GQL collection functions
     "coll.flatten",
     "coll.sort",
     "coll.indexof",
@@ -197,7 +197,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "coll.hasanyof",
     "coll.hasallof",
     "coll.hasnoneof",
-    // GQL compliance (CIP-263, CIP-247)
+    // GQL compliance functions
     "cardinality",
     "property_exists",
 ];
@@ -218,7 +218,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
 ///   relate-core's `GRAPH_SELECTOR_FUNCTIONS` (the planner's per-name rule
 ///   answers them with the composite-only refusal, not UnknownFunction),
 ///   never listed; the one table is read, not re-spelled.
-/// - `string.interp` -- the CIP-261 interpolated string literal's lowered
+/// - `string.interp` -- the interpolated string literal's lowered
 ///   form (`s'...{expr}...'`); users write the literal, never the call.
 /// - `trim_spec` -- the comma spelling of the GQL trim special form
 ///   `trim(trimSpecification [, trimCharacterString], input)`; users write
@@ -245,7 +245,7 @@ pub(crate) const UNADVERTISED_FUNCTIONS: &[&str] = &[
 
 /// Advertised catalogue rows whose only call shape is their own grammar
 /// form — the list-predicate quantifiers (`any(x IN list WHERE p)`),
-/// `reduce`, `allReduce` (ADR-0497's add: CIP-217's form parses to its own
+/// `reduce`, `allReduce` (ADR-0497's add: its form parses to its own
 /// AST node) and the shortest-path pair. `SHOW FUNCTIONS` lists them beside
 /// [`KNOWN_FUNCTIONS`], but they are not callable names: a plain call
 /// spelling (`any(1)`, which the parser leaves a function call when no
@@ -295,10 +295,11 @@ struct PreviewFunction {
 /// ([`validate_function_admission`]) and listing
 /// ([`function_passes_name_gate`]) both read it, so a name cannot be
 /// rejected while advertised or admitted
-/// while unlisted. The table is temporary by construction: a row is deleted
-/// when its function ships in a reference release (the registry row then
-/// becomes default surface) or when its scenario is re-pinned. It is empty
-/// while every approved name has shipped.
+/// while unlisted. A row lasts while its function is preview-only: it is
+/// deleted when the function ships in a reference release (the registry row
+/// then becomes default surface). The table is intentionally empty now,
+/// every approved name having shipped, and the machinery around it is kept
+/// for future preview-gated functions.
 const PREVIEW_FUNCTIONS: &[PreviewFunction] = &[];
 
 /// The gated name's row, if `name` is preview-gated (case-insensitive, like
@@ -383,7 +384,7 @@ pub(crate) fn validate_function_admission(
 
 /// True when `name` (any casing) is a function the engine accepts: every
 /// advertised built-in (`KNOWN_FUNCTIONS`, which includes the aggregate
-/// names and their CIP-128 aliases) plus the unadvertised lowered-internal
+/// names and their GQL aliases) plus the unadvertised lowered-internal
 /// names (`UNADVERTISED_FUNCTIONS`). The advertised grammar-form rows
 /// (`SYNTAX_FORM_FUNCTIONS`) are not callable names, so they are not here. This is the single known-function
 /// registry the planner binds against, so `SHOW FUNCTIONS` can no longer
