@@ -265,6 +265,8 @@ fn a_result_returning_call_subquery_cannot_conclude_a_part() {
         "CALL () { MATCH (g:Genre) RETURN g.name AS k }",
         "MATCH (a:Person) CALL (a) { MATCH (a)-[:KNOWS]->(b) RETURN b.name AS k }",
         "MATCH (n) RETURN 1 AS a NEXT CALL () { RETURN 2 AS b }",
+        "CALL { RETURN 1 AS c } NEXT RETURN 1",
+        "CALL () { RETURN 1 AS c } NEXT RETURN 1",
         "CALL () { RETURN 1 AS a } UNION ALL CALL () { RETURN 2 AS a }",
         "WHEN true THEN { CALL () { RETURN 1 AS x } }",
     ] {
@@ -291,6 +293,8 @@ fn a_result_returning_call_subquery_cannot_conclude_a_part() {
 fn unit_batched_and_followed_call_forms_stay_legal_conclusions() {
     for cypher in [
         "CALL () { CREATE (:X) }",
+        "CALL { CREATE (:X) } NEXT RETURN 1",
+        "CALL { RETURN 1 AS c } RETURN 1",
         "MATCH (n) CALL (n) { CREATE (:X) }",
         "CALL () { MATCH (n) CREATE (:X) }",
         "CALL () { MATCH (g:Genre) RETURN g.name AS k } RETURN k",

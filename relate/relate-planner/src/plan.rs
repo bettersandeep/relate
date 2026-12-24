@@ -682,9 +682,12 @@ mod authored_alias_lift_tests {
     /// the top.
     #[test]
     fn a_kept_next_stage_carries_no_record_of_its_own() {
-        let plan = plan_of("CALL () { RETURN stdev_pop(1) AS a } NEXT RETURN a");
+        let plan = plan_of("CALL () { CREATE (:X {v: stdev_pop(1)}) } NEXT RETURN 1");
         assert_eq!(plan.authored_alias_calls.len(), 1);
-        let nested = plan.next.as_ref().expect("the CALL-ended stage is kept");
+        let nested = plan
+            .next
+            .as_ref()
+            .expect("the unit CALL-ended stage is kept");
         assert!(
             nested.authored_alias_calls.is_empty(),
             "a nested stage never carries the statement's record"

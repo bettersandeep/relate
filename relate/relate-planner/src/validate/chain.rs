@@ -370,6 +370,9 @@ pub(crate) fn validate_query_with_provenance(
     if let ScopeClause::Declared { excluded_imports } = &seed.scope_clause {
         validate_stage_star_rule(query, &seed.names, excluded_imports)?;
     }
+    if concluding == ConcludingScope::Judged {
+        refuse_concluding_result_subquery(query)?;
+    }
     match query.next.as_deref() {
         Some(next) => {
             super::refuse_unaliased_terminal_returns(
@@ -384,12 +387,7 @@ pub(crate) fn validate_query_with_provenance(
                 concluding,
             )
         }
-        None => {
-            if concluding == ConcludingScope::Judged {
-                refuse_concluding_result_subquery(query)?;
-            }
-            Ok((output_names, output_prov))
-        }
+        None => Ok((output_names, output_prov)),
     }
 }
 
@@ -418,14 +416,14 @@ pub(crate) fn refuse_value_const_rebind_before_next(
     Ok(())
 }
 
-/// The conclude rule's subquery arm: the final stage's last part — the
-/// query's own last clause — may not be a result-returning, unbatched
-/// `CALL { … }` ([`clause_is_result_subquery`]'s one body-dependent
-/// fact); a unit subquery call, a batched call, a procedure call and
-/// every clause another clause follows stay legal, the feeding family
+/// The conclude rule's subquery arm: each judged stage's last part — whether
+/// followed by `NEXT` or the final stage — may not conclude with a
+/// result-returning, unbatched `CALL { … }` ([`clause_is_result_subquery`]'s
+/// one body-dependent fact); a unit subquery call, a batched call, a procedure
+/// call and every clause another clause follows stay legal, the feeding family
 /// having been refused by the per-part check already.
 fn refuse_concluding_result_subquery(query: &Query) -> Result<()> {
-    let concluding = query.final_stage_concluding_clauses().last();
+    let concluding = query.parts.last().and_then(|part| part.clauses.last());
     if concluding.is_some_and(crate::clause_kind::clause_is_result_subquery) {
         return Err(Error::syntax(CONCLUDE_REFUSAL));
     }
