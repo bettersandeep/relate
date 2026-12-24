@@ -83,8 +83,15 @@ impl<'a> Heartbeat<'a> {
 /// // The budget ADR-0259 probe-verified against the depth-500 cap.
 /// assert_eq!(relate::QUERY_WORKER_STACK_BYTES, 64 * 1024 * 1024);
 /// ```
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 pub const QUERY_WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// ESP-IDF: 2 MiB. An ESP32-S3 has 8 MiB of PSRAM in all, so the native
+/// budget cannot be allocated; the host places this stack in PSRAM
+/// (`esp_pthread_set_cfg` with `MALLOC_CAP_SPIRAM`). The parser's host-stack
+/// budget on ESP-IDF (ADR-0982's mechanism) is sized against this stack.
+#[cfg(target_os = "espidf")]
+pub const QUERY_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// One parked 64 MiB thread and the slot a caller uses to hand it a job.
 ///
@@ -260,7 +267,8 @@ impl QueryWorker {
             .spawn(move || worker_loop(worker_slot))
             .map_err(|e| {
                 Error::internal(format!(
-                    "failed to spawn query worker thread (64 MiB stack): {e}"
+                    "failed to spawn query worker thread ({} MiB stack): {e}",
+                    QUERY_WORKER_STACK_BYTES / (1024 * 1024)
                 ))
             })?;
         Ok(Self {

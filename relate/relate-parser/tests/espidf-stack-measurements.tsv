@@ -1,0 +1,56 @@
+# ESP-IDF stack measurements for the parser's host-stack budget (ADR-0982's
+# mechanism, sized on the device). One row per recursion-inventory construct:
+# the deepest N that ran on an ESP32-S3 (ESP32-S3-WROOM-1 N16R8, ESP-IDF v5.5.3,
+# release build, opt-level z) with a 2 MiB query worker and no budget, and how
+# the next probed depth failed. Measured 2026-12-22 by bisection to within 5%.
+#
+# construct  deepest_ok  first_failure  outcome
+#   outcome: crash (stack overflow), cap (refused by the ADR-0257 depth cap
+#   first: never overflowed), reaches-cap (500 ran), or unmeasured (refused
+#   at depth 2 by a later check or needing a fixture; the parser budget
+#   refuses deep forms before those checks run).
+#
+# The test espidf_budget_keeps_every_construct_within_half_its_measured_depth
+# bisects each construct under ESP_IDF_BUDGET_UNITS and requires the admitted
+# depth to be at most half of deepest_ok: the margin ADR-0982 keeps for wasm.
+paren	378	393	crash
+fn_call	362	378	crash
+fn_call_distinct	-	-	unmeasured
+case_searched	362	378	crash
+case_simple	362	378	crash
+map_literal	347	362	crash
+map_projection	393	408	crash
+list_literal	378	393	crash
+in_list	200	208	cap
+list_comprehension	393	408	crash
+list_comprehension_where	136	140	crash
+pattern_comprehension	52	54	crash
+pattern_comprehension_where	58	60	crash
+reduce	347	362	crash
+quantifier	362	378	crash
+not_chain	454	469	cap
+unary_minus	454	469	cap
+binary_paren	224	232	cap
+comparison_paren	224	232	cap
+is_null_paren	224	232	cap
+string_match	224	232	cap
+exists_subquery	80	84	crash
+count_subquery	70	72	crash
+collect_subquery	70	72	crash
+call_subquery	80	84	crash
+foreach_body	278	286	crash
+when_body	184	192	crash
+braced_query	484	500	cap
+label_not	500	-	reaches-cap
+label_paren	500	-	reaches-cap
+subpath_paren	500	-	reaches-cap
+list_type	484	500	cap
+subscript_index	-	-	unmeasured
+combine_source	-	-	unmeasured
+define_procedure_body	-	-	unmeasured
+exponent	232	240	cap
+pattern_predicate	-	-	unmeasured
+trim_call	378	393	crash
+normalize_call	378	393	crash
+namespaced_fn	-	-	unmeasured
+count_arg	-	-	unmeasured

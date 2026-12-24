@@ -12,7 +12,8 @@
 //! typed nesting error once the total would pass the budget. The weights
 //! below are the one table; the measurement that produced them is in the
 //! ADR and is re-run in CI on the shipped bundle against half of the smallest
-//! supported host stack.
+//! supported host stack. ESP-IDF builds carry their own budget in the same
+//! units, sized from measurements on the device ([`ESP_IDF_BUDGET_UNITS`]).
 
 // The weights are charged per construct, once: a subquery body is entered
 // through several counters at once, so only the counter that owns a
@@ -45,10 +46,24 @@ pub(crate) const PATTERN_ELEMENT_WEIGHT: u32 = 1;
 /// The wasm budget: half of the measured host stack, 480 KB of 0.5 KB units.
 pub(crate) const WASM_BUDGET_UNITS: u32 = 960;
 
+/// The ESP-IDF budget, in the same units and weights as the wasm budget but
+/// sized on the device rather than from bytes: an ESP32-S3 runs the engine on
+/// a 2 MiB query worker (`relate::QUERY_WORKER_STACK_BYTES`), and its Xtensa
+/// frames cost 2 to 9 times a wasm level, dearest for pattern comprehensions
+/// (about 40 KB a level, most of it in execution). The deepest level each
+/// construct ran at on the device is in `tests/espidf-stack-measurements.tsv`;
+/// 210 is the largest round budget that admits every construct to at most
+/// half of that depth, the margin the wasm budget keeps. That is about 40
+/// expression levels and 15 statement-body levels.
+pub(crate) const ESP_IDF_BUDGET_UNITS: u32 = 210;
+
 /// The budget [`crate::lexer::ParseOptions::default`] carries: the wasm
-/// budget on `wasm32`, none elsewhere (the ADR-0257 cap alone).
+/// budget on `wasm32`, the ESP-IDF budget on `target_os = "espidf"`, none
+/// elsewhere (the ADR-0257 cap alone).
 pub(crate) const DEFAULT_BUDGET_UNITS: Option<u32> = if cfg!(target_arch = "wasm32") {
     Some(WASM_BUDGET_UNITS)
+} else if cfg!(target_os = "espidf") {
+    Some(ESP_IDF_BUDGET_UNITS)
 } else {
     None
 };

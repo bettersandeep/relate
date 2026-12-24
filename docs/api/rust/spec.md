@@ -1490,6 +1490,18 @@ enforced in `relate_parser::parse`:
 
 The enclosing clause occupies levels of the nesting limit, so the deepest nesting that is accepted depends on the construct and on the clauses around it (at the default, between 497 and 501 levels of the construct itself, for example 499 nested parentheses in `RETURN`), and one level more is refused. The front-end lowering boundary enforces the same limit again.
 
+**On ESP-IDF builds the nesting cap is a host-stack budget.** The
+query worker there is 2 MiB, so the parser carries the wasm build's
+budget mechanism (ADR-0982: the same weights per level), with a budget
+of 210 units sized from measurements on an ESP32-S3. A pure nest is
+accepted to 38 levels for most expression constructs (parentheses,
+function calls, `CASE`, maps, lists, `NOT` and minus chains), 24
+pattern comprehensions, 14 or 15 statement-body levels (`CALL`, `WHEN`,
+`FOREACH`, braced query) and 10 `EXISTS`, `COUNT` or `COLLECT` levels;
+a mix is limited by the sum. The refusal is the same `Error::Syntax`,
+with the text `maximum nesting depth exceeded: this statement's nesting
+spends the host stack budget of this build`.
+
 A refused statement returns `Error::Syntax` whose message names the
 exceeded limit. `relate::error_info` classifies it as Neo4j code
 `Neo.ClientError.Statement.SyntaxError`, GQLSTATUS `42N06`, stage
@@ -1899,7 +1911,7 @@ Two failure modes are part of the contract, both typed as
   statement.
 
 The worker's budget is the public constant `QUERY_WORKER_STACK_BYTES`
-(64 MiB, ADR-0259): the number a host asserting
+(64 MiB, ADR-0259; 2 MiB on ESP-IDF targets, ADR-1038): the number a host asserting
 `Connection::assume_worker_stack_on_caller_thread` must stack its
 connection threads with (ADR-0504), exported so the engine's own Bolt
 surface *derives* its connection-thread stack from it — the equality the
@@ -1910,6 +1922,30 @@ typed-error containment (an inline panic is "query panicked on the
 caller's thread: …", an admission error is the worker path's), and
 statements that could outlive a keep-alive interval still take the worker
 path above.
+
+### Embedding on ESP-IDF (ADR-1038)
+
+The engine builds for the ESP-IDF targets (`xtensa-esp32s3-espidf` is the
+first) with `--no-default-features` (JSON checkpoints; Arrow does not build
+for Xtensa). A host application must:
+
+- **Call the engine from a thread with at least 192 KB of stack.** Opening a
+  store peaks near 121 KB; ESP-IDF's 64 KB main task overflows and corrupts a
+  neighbouring task, which shows up as a boot loop with a corrupted backtrace.
+- **Configure `esp_pthread_set_cfg` with PSRAM stack caps and
+  `inherit_cfg: true`.** The engine spawns its 2 MiB query worker from the
+  calling thread; without inheritance that stack comes from internal RAM and
+  the first query fails with `Not enough space`. The engine's other helper
+  threads set no stack size and rely on the same configuration.
+- **For a store on internal flash, route flash operations off threads whose
+  stack is in PSRAM** (Espressif's `esp_flash_dispatcher`): writing flash
+  disables the cache, which ESP-IDF allows only from a task whose stack is in
+  internal RAM.
+
+Known limits there: long flat `AND` or `+` chains are not charged by the
+nesting budget and overflow the stack at about 450 terms on the 2 MiB worker;
+resource exhaustion that is not stack (for example 1,000 sequential `WITH`
+clauses on 8 MB of PSRAM) can abort the device.
 
 ## EXPLAIN and PROFILE plan trees (ADR-0344/0345)
 

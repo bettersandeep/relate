@@ -47,8 +47,9 @@ pub struct ParseOptions {
     pub varlen_param_bounds: bool,
     /// The host-stack budget in [`crate::stack_budget`] units, or `None`
     /// for the ADR-0257 depth cap alone. The wasm build defaults to
-    /// [`crate::stack_budget::WASM_BUDGET_UNITS`] (ADR-0982); every other
-    /// target defaults to `None`.
+    /// [`crate::stack_budget::WASM_BUDGET_UNITS`] (ADR-0982), ESP-IDF builds
+    /// to [`crate::stack_budget::ESP_IDF_BUDGET_UNITS`]; every other target
+    /// defaults to `None`.
     pub stack_budget: Option<u32>,
 }
 

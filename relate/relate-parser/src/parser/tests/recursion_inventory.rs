@@ -14,10 +14,12 @@ use super::stack_budget::{assert_budget_refusal, budgeted};
 use super::*;
 use crate::lexer::ParseOptions;
 use crate::parser::MAX_NESTING_DEPTH;
+use crate::stack_budget::ESP_IDF_BUDGET_UNITS;
 use relate_test_support::run_with_big_stack;
 use std::collections::{BTreeMap, BTreeSet};
 
 const INVENTORY: &str = include_str!("../../../tests/recursion-inventory.tsv");
+const ESP_IDF_MEASUREMENTS: &str = include_str!("../../../tests/espidf-stack-measurements.tsv");
 
 /// The grammar's entry points: the functions the guards wrap. A body that
 /// calls one re-enters the grammar even when it names no guard itself.
@@ -238,12 +240,13 @@ fn every_recursive_rule_has_a_row() {
     }
 }
 
-/// The deepest `n` the budgeted parser accepts, by bisection; `None` when the
-/// parser's own depth cap is reached first (the construct is not budgeted).
-/// Only the budget's typed refusal ends the search: any other failure inside
-/// the nest (a syntax error, the native depth cap) fails the test loudly.
-fn cap(name: &str, construct: &Construct, deepest: usize) -> Option<usize> {
-    let accepts = |n: usize| match parse_with_options(&construct.statement(n), budgeted()) {
+/// The deepest `n` the parser accepts under `options`' budget, by bisection;
+/// `None` when the parser's own depth cap is reached first (the construct is
+/// not budgeted). Only the budget's typed refusal ends the search: any other
+/// failure inside the nest (a syntax error, the native depth cap) fails the
+/// test loudly.
+fn cap(name: &str, construct: &Construct, deepest: usize, options: ParseOptions) -> Option<usize> {
+    let accepts = |n: usize| match parse_with_options(&construct.statement(n), options) {
         Ok(_) => true,
         Err(e) => {
             assert_budget_refusal(&e, &format!("{name} at depth {n}"));
@@ -274,7 +277,7 @@ fn every_construct_parses_and_its_pinned_cap_holds() {
         for (name, construct) in &inv.constructs {
             parse_with_options(&construct.statement(3), ParseOptions::default())
                 .unwrap_or_else(|e| panic!("{name}: the template is not valid syntax: {e:?}"));
-            let measured = cap(name, construct, deepest)
+            let measured = cap(name, construct, deepest, budgeted())
                 .unwrap_or_else(|| panic!("{name}: no budget refusal below the depth cap"));
             assert_eq!(
                 measured, construct.cap,
@@ -284,5 +287,62 @@ fn every_construct_parses_and_its_pinned_cap_holds() {
                 .expect_err("one past the cap is refused");
             assert_budget_refusal(&refused, name);
         }
+    });
+}
+
+/// The ESP-IDF budget against the device: every inventory construct has a
+/// measurement row, and every construct that overflowed on the device is
+/// admitted to at most half the depth it ran at (the margin ADR-0982 keeps
+/// for wasm). A construct that never overflowed (the depth cap refused it
+/// first, or 500 ran) needs no bound; an unmeasured one is refused at depth 2
+/// by a later check or needs a fixture, and the parser budget refuses its
+/// deep forms before those checks run.
+#[test]
+fn espidf_budget_keeps_every_construct_within_half_its_measured_depth() {
+    run_with_big_stack(|| {
+        let inv = inventory();
+        let options = ParseOptions {
+            stack_budget: Some(ESP_IDF_BUDGET_UNITS),
+            ..ParseOptions::default()
+        };
+        let deepest = inv.limit - 1;
+        let mut measured = BTreeSet::new();
+        for line in ESP_IDF_MEASUREMENTS.lines().filter(|l| !l.starts_with('#')) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 4, "measurement row shape: {line}");
+            let name = cols[0];
+            let construct = inv
+                .constructs
+                .get(name)
+                .unwrap_or_else(|| panic!("a measurement row for no construct: {name}"));
+            assert!(measured.insert(name), "a second measurement row: {name}");
+            match cols[3] {
+                "crash" => {
+                    let ran: usize = cols[1].parse().expect("a numeric deepest_ok");
+                    let admitted = cap(name, construct, deepest, options).unwrap_or_else(|| {
+                        panic!(
+                            "{name}: the ESP-IDF budget never refused a construct that \
+                                 overflowed the device stack at depth {ran}"
+                        )
+                    });
+                    assert!(
+                        admitted * 2 <= ran,
+                        "{name}: the ESP-IDF budget admits {admitted} levels, more than half \
+                         of the {ran} the device ran"
+                    );
+                }
+                "cap" | "reaches-cap" | "unmeasured" => {}
+                other => panic!("{name}: unknown outcome {other:?}"),
+            }
+        }
+        let missing: Vec<_> = inv
+            .constructs
+            .keys()
+            .filter(|name| !measured.contains(*name))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "no ESP-IDF measurement for {missing:?}: measure it on the device"
+        );
     });
 }

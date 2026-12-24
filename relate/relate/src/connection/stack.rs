@@ -26,6 +26,12 @@ struct StackBounds {
 }
 
 impl StackBounds {
+    // Only the per-OS probes construct one; other targets (ESP-IDF, the
+    // BSDs) always report no bounds.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
     fn new(bottom: usize, top: usize) -> Option<Self> {
         (bottom < top).then_some(Self { bottom, top })
     }
