@@ -179,3 +179,71 @@ fn the_stability_floor_is_the_seal_break_even() {
     // fail here for both, not leave one silently stale.
     assert_eq!(RESTORE_SEAL_HOPS as u64, derived);
 }
+
+/// A single-type sealed node keeps its type id inline in `ChunkVec` with 0
+/// heap bytes (dropping the 40-byte `DeltaChunk` placeholder), promotes cleanly
+/// on new delta writes or additional types, and compacts back to 0 heap bytes
+/// when the delta drains again.
+#[test]
+fn sealed_single_type_node_retains_zero_delta_heap_bytes() {
+    let t1 = RelTypeId::from_raw(7);
+    let t2 = RelTypeId::from_raw(3);
+    assert_eq!(adjacency_bytes(std::iter::once(0)), 0);
+
+    // 1. Wholesale build (`from_runs`) never allocates a DeltaChunk for a
+    // single sealed type.
+    let arena = SealedArena::default();
+    let sealed = arena.region_or_default(1);
+    let hops: Vec<Hop> = (0..RESTORE_SEAL_HOPS as i64)
+        .map(|i| Hop { ts: Some(i), id: i })
+        .collect();
+    let built = TypedAdj::from_runs(std::iter::once((t1, hops.clone())), |tid, hs| {
+        sealed.put_chunk(tid, hs, Vec::new())
+    });
+    assert_eq!(built.chunks.sealed_single_type(), Some(t1));
+    assert_eq!(built.chunks.len(), 1);
+    assert_eq!(built.chunks.capacity(), 0);
+    assert_eq!(built.floor_bytes(), 0);
+    assert_eq!(built.flatten(Some(sealed)).len(), RESTORE_SEAL_HOPS);
+
+    // 2. Fold path compacts a single-type sealed chunk to inline (0 heap bytes).
+    let arena2 = SealedArena::default();
+    let sealed2 = arena2.region_or_default(2);
+    let mut adj = TypedAdj::default();
+    for i in 0..COMPACTION_DELTA_FLOOR as i64 {
+        adj.insert(t1, i, Some(i));
+    }
+    assert!(adj.floor_bytes() > 0);
+    assert!(fold(&mut adj, sealed2, 0));
+    assert_eq!(adj.chunks.sealed_single_type(), Some(t1));
+    assert_eq!(adj.chunks.capacity(), 0);
+    assert_eq!(adj.floor_bytes(), 0);
+
+    // 3. Delta insert promotes to heap; removing that delta hop compacts back.
+    adj.insert(t1, 999, Some(999));
+    assert_eq!(adj.chunks.sealed_single_type(), None);
+    assert_eq!(adj.floor_bytes(), adjacency_bytes(std::iter::once(1)));
+    adj.remove_keep_region(Some(sealed2), t1, 999);
+    assert_eq!(adj.chunks.sealed_single_type(), Some(t1));
+    assert_eq!(adj.chunks.capacity(), 0);
+    assert_eq!(adj.floor_bytes(), 0);
+
+    // 4. Adding a second type preserves first-seen order (`t1` before `t2`).
+    let mut multi = adj.clone();
+    assert_eq!(multi.chunks.sealed_single_type(), Some(t1));
+    multi.insert(t2, 1000, Some(1000));
+    assert_eq!(
+        multi.chunks.iter().map(|c| c.type_id).collect::<Vec<_>>(),
+        vec![t1, t2]
+    );
+    assert_eq!(multi.floor_bytes(), adjacency_bytes([0, 1].into_iter()));
+
+    // 5. Reclaiming all sealed hops on an inline single-type node empties it.
+    for i in 0..COMPACTION_DELTA_FLOOR as i64 {
+        sealed2.tombstone_deleted(t1, i, 10, Supersede::Deleted);
+    }
+    assert!(fold(&mut adj, sealed2, 10));
+    assert!(adj.is_empty());
+    assert_eq!(adj.chunks.capacity(), 0);
+    assert_eq!(adj.floor_bytes(), 0);
+}

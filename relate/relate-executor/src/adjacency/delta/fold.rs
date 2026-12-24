@@ -8,7 +8,7 @@ use relate_names::RelTypeId;
 use crate::UsedSet;
 
 use super::super::{reclaim, SealedRegion, Tombstone};
-use super::{cmp_ts_desc, DeltaChunk, TypedAdj};
+use super::{cmp_ts_desc, ChunkRef, ChunkVec, TypedAdj};
 
 /// What a fold pass does with one selected chunk — the decision the
 /// selection makes, handed to the fold so the two never re-derive it.
@@ -43,7 +43,11 @@ enum ChunkWork {
 /// a never-sealed chunk at the floor (knee or adaptive held stability), a delta
 /// past 25% of the sealed hops, a tombstone reclaimable at the GC horizon, or
 /// a never-sealed chunk inside the stability band whose length should be noted.
-fn classify_chunk(chunk: &DeltaChunk, sealed: Option<SealedRegion<'_>>, horizon: u64) -> ChunkWork {
+fn classify_chunk(
+    chunk: ChunkRef<'_>,
+    sealed: Option<SealedRegion<'_>>,
+    horizon: u64,
+) -> ChunkWork {
     let type_id = chunk.type_id;
     let sealed_len = TypedAdj::sealed_len(sealed, type_id);
     if sealed.is_some_and(|region| region.reclaimable(type_id, horizon)) {
@@ -117,8 +121,14 @@ impl TypedAdj {
     /// Note every banded never-sealed chunk's current length as its stability
     /// baseline — the value the next pass's classification compares against.
     pub(super) fn note_stable(&mut self, sealed: Option<SealedRegion<'_>>) {
-        for chunk in &mut self.chunks {
-            if matches!(classify_chunk(chunk, sealed, 0), ChunkWork::NoteBaseline) {
+        let Some(chunks) = self.chunks.as_heap_slice_mut() else {
+            return;
+        };
+        for chunk in chunks {
+            if matches!(
+                classify_chunk(ChunkRef::from_chunk(chunk), sealed, 0),
+                ChunkWork::NoteBaseline
+            ) {
                 chunk.set_baseline(chunk.hops.len());
             }
         }
@@ -169,10 +179,17 @@ impl TypedAdj {
     /// Fold the chunk at `ci` into its sealed stream. An empty delta with
     /// no reclaimable tombstone is a true no-op (no re-encode, ADR-0551).
     fn fold_chunk(&mut self, sealed: SealedRegion<'_>, ci: usize, horizon: u64) -> bool {
-        let type_id = self.chunks[ci].type_id;
-        let mut delta = self.chunks[ci].take_hops();
+        let (type_id, mut delta) = if let Some(type_id) = self.chunks.sealed_single_type() {
+            debug_assert_eq!(ci, 0);
+            (type_id, Vec::new())
+        } else {
+            let type_id = self.chunks.get(ci).expect("selected chunk exists").type_id;
+            let delta = self.chunks.with_vec_mut(|chunks| chunks[ci].take_hops());
+            (type_id, delta)
+        };
         let (mut hops, tombstones) = (sealed.decoded(type_id), sealed.tombstones(type_id));
         if hops.is_empty() && delta.is_empty() && tombstones.is_empty() {
+            self.chunks.compact_if_sealed_single();
             return false;
         }
         let (sealed_hops, sealed_tombstones) = (hops.len(), tombstones.len());
@@ -181,6 +198,10 @@ impl TypedAdj {
         let delta_ids: UsedSet = delta.iter().map(|h| h.id).collect();
         let kept = live_tombstones(kept, Some(&sealed_ids), &delta_ids);
         let reclaimed = hops.len() != sealed_hops || kept.len() != sealed_tombstones;
+        if delta.is_empty() && !reclaimed {
+            self.chunks.compact_if_sealed_single();
+            return false;
+        }
         // A tombstone whose sealed stamp is below its delete stamp cannot
         // fold with the id's live delta hop: it would hide the hop from
         // every reader at or after the sealed stamp, while a reader between
@@ -195,7 +216,9 @@ impl TypedAdj {
             // The reclaim still applies to the sealed stream; only the delta
             // hops wait for their own delete stamp and stay delta.
             let written = reclaimed && sealed.put_chunk(type_id, &hops, kept);
-            self.chunks[ci].set_hops(delta);
+            self.chunks
+                .with_vec_mut(|chunks| chunks[ci].set_hops(delta));
+            self.chunks.compact_if_sealed_single();
             return written;
         }
         hops.extend_from_slice(&delta);
@@ -203,16 +226,30 @@ impl TypedAdj {
         if !sealed.put_chunk(type_id, &hops, kept) {
             // Tier walls refused the append (ADR-0599): hand the original
             // delta hops back untouched so sealed hops are never duplicated.
-            self.chunks[ci].set_hops(delta);
+            if !delta.is_empty() {
+                self.chunks
+                    .with_vec_mut(|chunks| chunks[ci].set_hops(delta));
+            }
+            self.chunks.compact_if_sealed_single();
             return false;
         }
-        if hops.is_empty() {
-            // Fully reclaimed: the type's iteration slot goes with it.
-            self.chunks.remove(ci);
+        if self.chunks.sealed_single_type().is_some() {
+            if hops.is_empty() {
+                // Fully reclaimed: the type's iteration slot goes with it.
+                self.chunks = ChunkVec::new();
+            }
         } else {
-            // Consumed into the sealed stream: reset the stability baseline so
-            // any future growth must hold its new length across two passes.
-            self.chunks[ci].mark_sealed();
+            self.chunks.with_vec_mut(|chunks| {
+                if hops.is_empty() {
+                    // Fully reclaimed: the type's iteration slot goes with it.
+                    chunks.remove(ci);
+                } else {
+                    // Consumed into the sealed stream: reset the stability baseline so
+                    // any future growth must hold its new length across two passes.
+                    chunks[ci].mark_sealed();
+                }
+            });
+            self.chunks.compact_if_sealed_single();
         }
         true
     }
@@ -222,10 +259,11 @@ impl TypedAdj {
     /// floor the fold reclaims only tombstones that name no position any more,
     /// leaving the delta hops untouched in place.
     fn reclaim_orphans(&mut self, sealed: SealedRegion<'_>, ci: usize) -> bool {
-        let type_id = self.chunks[ci].type_id;
+        let chunk = self.chunks.get(ci).expect("selected chunk exists");
+        let type_id = chunk.type_id;
         let tombstones = sealed.tombstones(type_id);
         let sealed_tombstones = tombstones.len();
-        let delta_ids: UsedSet = self.chunks[ci].hops.iter().map(|h| h.id).collect();
+        let delta_ids: UsedSet = chunk.hops.iter().map(|h| h.id).collect();
         let kept = live_tombstones(tombstones, None, &delta_ids);
         if kept.len() == sealed_tombstones {
             return false;

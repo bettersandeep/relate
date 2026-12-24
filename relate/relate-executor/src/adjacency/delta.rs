@@ -148,6 +148,10 @@ impl DeltaChunk {
         self.absent
     }
 
+    fn stability(&self) -> ChunkStability {
+        self.stability
+    }
+
     /// Remove `rid`'s hop, keeping the chunk's order and presence
     /// boundary — the removal's one spelling, so `hops` and the boundary
     /// never move independently. Returns whether a hop was removed.
@@ -196,15 +200,6 @@ impl DeltaChunk {
         self.stability = ChunkStability::Unnoted;
     }
 
-    fn in_stability_band(&self) -> bool {
-        self.hops.len() >= STABILITY_SEAL_FLOOR && self.hops.len() < COMPACTION_DELTA_FLOOR
-    }
-
-    fn floor_admits_fold(&self) -> bool {
-        self.hops.len() >= COMPACTION_DELTA_FLOOR
-            || (self.in_stability_band() && self.stability.is_held_at(self.hops.len()))
-    }
-
     /// The chunk's hops with ts presence resolved, in chunk order.
     fn to_hops(&self) -> Vec<Hop> {
         (0..self.hops.len())
@@ -241,7 +236,10 @@ impl DeltaChunk {
     }
 }
 
+mod chunk_vec;
 mod fold;
+
+pub(crate) use self::chunk_vec::{ChunkRef, ChunkVec};
 
 /// Heap of one node's adjacency chunks and hop buffers — beside the two
 /// strides it prices. The chunk-vector header is the id slot (ADR-0532),
@@ -251,6 +249,9 @@ mod fold;
 /// hop stride is the raw 16-byte [`AdjHop`] at the hop reservation's
 /// [`crate::memory::hops_reserved_len`] quantum (ADR-0658), the same
 /// policy the chunk's fit applies.
+///
+/// A single completely empty sealed chunk is stored inline inside
+/// [`ChunkVec`] with 0 heap bytes, so a single 0-hop chunk prices to 0.
 pub(crate) fn adjacency_bytes(chunk_hops: impl Iterator<Item = usize>) -> u64 {
     let chunk_stride = size_of::<DeltaChunk>() as u64;
     let hop_stride = size_of::<AdjHop>() as u64;
@@ -259,6 +260,9 @@ pub(crate) fn adjacency_bytes(chunk_hops: impl Iterator<Item = usize>) -> u64 {
     for n in chunk_hops {
         chunks += 1;
         hop_bytes += crate::memory::vec_heap_hops(n, hop_stride);
+    }
+    if chunks == 1 && hop_bytes == 0 {
+        return 0;
     }
     crate::memory::vec_heap(chunks, chunk_stride) + hop_bytes
 }
@@ -271,13 +275,14 @@ pub(crate) fn adjacency_bytes(chunk_hops: impl Iterator<Item = usize>) -> u64 {
 /// `chunks` is the live delta: inserts and repositions touch only it, at the
 /// sorted-insert cost. A folded chunk's compressed immutable hop stream and
 /// versioned tombstones live in the `Graph`-level [`SealedRegion`] side
-/// table (ADR-0551 / ADR-0599), keyed by the same node and direction; the
-/// delta entry stays (an empty hop vector) so the type keeps its first-seen
-/// iteration slot. A read merges delta first, then the sealed stream, both
-/// in `cmp_ts_desc` order.
+/// table (ADR-0551 / ADR-0599), keyed by the same node and direction; a
+/// single-type sealed node keeps its type id inline in [`ChunkVec`] (0 heap
+/// bytes), while multi-type nodes keep empty delta entries so each type keeps
+/// its first-seen iteration slot. A read merges delta first, then the sealed
+/// stream, both in `cmp_ts_desc` order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TypedAdj {
-    pub chunks: Vec<DeltaChunk>,
+    pub chunks: ChunkVec,
 }
 
 impl TypedAdj {
@@ -296,18 +301,22 @@ impl TypedAdj {
 
     pub(crate) fn insert(&mut self, type_id: RelTypeId, rid: RelId, ts: Option<i64>) {
         let hop = Hop { ts, id: rid };
-        if let Some(c) = self.chunk_mut(type_id) {
-            c.insert_hop(hop);
-        } else {
-            self.push_chunk(type_id, vec![hop]);
-        }
+        self.chunks.with_vec_mut(|chunks| {
+            if let Some(c) = chunks.iter_mut().find(|c| c.type_id == type_id) {
+                c.insert_hop(hop);
+            } else {
+                let mut chunk = DeltaChunk::empty(type_id);
+                chunk.set_hops(vec![hop]);
+                chunks.push(chunk);
+                crate::memory::fit_reserved(chunks);
+            }
+        });
     }
 
     /// Append a whole chunk for `type_id`, fitting the chunk vector to its
     /// reserved capacity (the hop vector is [`DeltaChunk::set_hops`]'s).
-    /// The one place a chunk is installed as a unit: [`Self::insert`]'s
-    /// create arm and [`Self::from_runs`] both land here, so the chunk
-    /// shape — appended in first-seen order, hops reserved — has one owner.
+    /// Used by [`Self::from_runs`] so each bulk-installed chunk - appended in
+    /// first-seen order with hops reserved - has one owner.
     fn push_chunk(&mut self, type_id: RelTypeId, hops: Vec<Hop>) {
         let mut chunk = DeltaChunk::empty(type_id);
         chunk.set_hops(hops);
@@ -316,8 +325,20 @@ impl TypedAdj {
 
     /// Append `chunk`, fitting the chunk vector to its reserved capacity.
     fn install_chunk(&mut self, chunk: DeltaChunk) {
-        self.chunks.push(chunk);
-        crate::memory::fit_reserved(&mut self.chunks);
+        self.chunks.with_vec_mut(|chunks| {
+            chunks.push(chunk);
+            crate::memory::fit_reserved(chunks);
+        });
+    }
+
+    /// Record an empty sealed chunk slot for `type_id`. If this is the node's
+    /// first and only chunk, store it inline in [`ChunkVec`] with 0 heap bytes.
+    fn install_empty_chunk(&mut self, type_id: RelTypeId) {
+        if self.chunks.is_empty() {
+            self.chunks = ChunkVec::sealed_single(type_id);
+        } else {
+            self.install_chunk(DeltaChunk::empty(type_id));
+        }
     }
 
     /// Assemble a node's chunks wholesale from one run per type: each run
@@ -356,7 +377,7 @@ impl TypedAdj {
             );
             hops.sort_unstable_by(cmp_ts_desc);
             if hops.len() >= RESTORE_SEAL_HOPS && seal(type_id, &hops) {
-                typed.install_chunk(DeltaChunk::empty(type_id));
+                typed.install_empty_chunk(type_id);
             } else {
                 typed.push_chunk(type_id, hops);
             }
@@ -441,31 +462,48 @@ impl TypedAdj {
         rid: RelId,
         drop_region: bool,
     ) {
-        let Some(ci) = self.chunks.iter().position(|c| c.type_id == type_id) else {
-            return;
-        };
-        let removed = self.chunks[ci].remove_hop(rid);
-        // The sealed *stream* holds the slot, not the sealed region: a
-        // zero-hop chunk (a never-sealed type that only recorded a tombstone)
-        // covers no hop, so the type's slot goes as it did before the
-        // tombstone existed. The drop runs whether this remove took the
-        // last hop or the commit-time reclaim beat it to the hop
-        // (ADR-0850): a chunk left empty covers nothing, and a zero-hop
-        // region beside it holds only tombstones whose hops are gone.
-        // `drop_region` decides the region: the GC takes it, the reclaim
-        // keeps it for the fold's region-only visit arm.
-        if self.chunks[ci].hops.is_empty()
-            && Self::sealed_len(sealed, type_id) == 0
-            && (removed || drop_region)
-        {
-            self.chunks.remove(ci);
-            if drop_region {
+        if let Some(tid) = self.chunks.sealed_single_type() {
+            if tid != type_id {
+                return;
+            }
+            if Self::sealed_len(sealed, type_id) == 0 && drop_region {
+                self.chunks = ChunkVec::new();
                 if let Some(sealed) = sealed {
-                    // The drop arm appends no stream: the walls never refuse it.
                     sealed.put_chunk(type_id, &[], Vec::new());
                 }
             }
+            return;
         }
+        let Some(ci) = self.chunks.iter().position(|c| c.type_id == type_id) else {
+            return;
+        };
+        let drop_sealed_region = self.chunks.with_vec_mut(|chunks| {
+            let removed = chunks[ci].remove_hop(rid);
+            // The sealed *stream* holds the slot, not the sealed region: a
+            // zero-hop chunk (a never-sealed type that only recorded a tombstone)
+            // covers no hop, so the type's slot goes as it did before the
+            // tombstone existed. The drop runs whether this remove took the
+            // last hop or the commit-time reclaim beat it to the hop
+            // (ADR-0850): a chunk left empty covers nothing, and a zero-hop
+            // region beside it holds only tombstones whose hops are gone.
+            // `drop_region` decides the region: the GC takes it, the reclaim
+            // keeps it for the fold's region-only visit arm.
+            if chunks[ci].hops.is_empty()
+                && Self::sealed_len(sealed, type_id) == 0
+                && (removed || drop_region)
+            {
+                chunks.remove(ci);
+                return drop_region;
+            }
+            false
+        });
+        if drop_sealed_region {
+            if let Some(sealed) = sealed {
+                // The drop arm appends no stream: the walls never refuse it.
+                sealed.put_chunk(type_id, &[], Vec::new());
+            }
+        }
+        self.chunks.compact_if_sealed_single();
     }
 
     pub(crate) fn flatten(&self, sealed: Option<SealedRegion<'_>>) -> Vec<RelId> {
@@ -482,10 +520,10 @@ impl TypedAdj {
     #[cfg(test)]
     pub(crate) fn chunk_hops(&self, type_id: RelTypeId) -> Vec<Hop> {
         self.chunk_ref(type_id)
-            .map_or_else(Vec::new, DeltaChunk::to_hops)
+            .map_or_else(Vec::new, |c| c.to_hops())
     }
 
-    fn chunk_ref(&self, type_id: RelTypeId) -> Option<&DeltaChunk> {
+    fn chunk_ref(&self, type_id: RelTypeId) -> Option<ChunkRef<'_>> {
         self.chunks.iter().find(|c| c.type_id == type_id)
     }
 
@@ -596,16 +634,10 @@ impl TypedAdj {
             );
         }
     }
-
-    /// The mut twin of [`Self::chunk_ref`] — the one find-chunk spelling the
-    /// in-place hop policies (`insert`, `reposition`) route through.
-    fn chunk_mut(&mut self, type_id: RelTypeId) -> Option<&mut DeltaChunk> {
-        self.chunks.iter_mut().find(|c| c.type_id == type_id)
-    }
 }
 
 fn visit_chunk(
-    delta: Option<&DeltaChunk>,
+    delta: Option<ChunkRef<'_>>,
     sealed: Option<SealedRegion<'_>>,
     type_id: RelTypeId,
     ts: u64,

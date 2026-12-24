@@ -33,7 +33,7 @@ mod delta;
 mod pages;
 
 pub(crate) use self::delta::{
-    adjacency_bytes, cmp_ts_desc, resolve, AdjHop, DeltaChunk, Hop, TypedAdj,
+    adjacency_bytes, cmp_ts_desc, resolve, AdjHop, ChunkRef, Hop, TypedAdj,
 };
 
 use std::cmp::Ordering;
@@ -92,7 +92,7 @@ use std::ops::ControlFlow;
 /// Merge a delta chunk and a decoded sealed chunk in `cmp_ts_desc` order,
 /// resuming from `(delta_idx, sealed_idx)` and stopping early if `f` returns `ControlFlow::Break(())`.
 pub(crate) fn merge_chunk_from(
-    delta: Option<&DeltaChunk>,
+    delta: Option<ChunkRef<'_>>,
     sealed: &[Hop],
     delta_idx: &mut usize,
     sealed_idx: &mut usize,
@@ -102,7 +102,7 @@ pub(crate) fn merge_chunk_from(
     // empty hop slice: the sealed stream still reads, merged against
     // nothing.
     let (delta, delta_absent): (&[AdjHop], u32) =
-        delta.map_or((&[], 0), |c| (&c.hops, c.absent_len()));
+        delta.map_or((&[], 0), |c| (c.hops, c.absent_len()));
     while *delta_idx < delta.len() && *sealed_idx < sealed.len() {
         let d_hop = resolve(delta, delta_absent, *delta_idx);
         let s_hop = sealed[*sealed_idx];
@@ -131,7 +131,7 @@ pub(crate) fn merge_chunk_from(
 /// inside, so each hop resolves through [`resolve`] and the pair never
 /// travels split — and a decoded sealed chunk in `cmp_ts_desc` order. Both
 /// inputs are already sorted; on a tie the delta hop goes first.
-pub(crate) fn merge_chunk(delta: Option<&DeltaChunk>, sealed: &[Hop], mut f: impl FnMut(Hop)) {
+pub(crate) fn merge_chunk(delta: Option<ChunkRef<'_>>, sealed: &[Hop], mut f: impl FnMut(Hop)) {
     let mut delta_idx = 0;
     let mut sealed_idx = 0;
     let _ = merge_chunk_from(delta, sealed, &mut delta_idx, &mut sealed_idx, |hop| {
