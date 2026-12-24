@@ -156,6 +156,9 @@ pub(crate) struct Scope {
     /// Present iff safe mode is enabled (ADR-1009): tracks per-binding entity
     /// provenance through the exact same scope transitions as `env`.
     pub(crate) safe_mode: Option<safe_mode::ProvEnv>,
+    /// Whether an enclosing expression subquery has already passed the
+    /// full-tree write sweep ([`write::SubqueryWriteGate`]).
+    pub(crate) subquery_write_gate: write::SubqueryWriteGate,
 }
 
 impl Scope {
@@ -178,6 +181,7 @@ impl Scope {
             shadowable: HashSet::new(),
             value,
             safe_mode,
+            subquery_write_gate: write::SubqueryWriteGate::Pending,
         }
     }
 
@@ -194,6 +198,7 @@ impl Scope {
             shadowable,
             value,
             safe_mode: None,
+            subquery_write_gate: write::SubqueryWriteGate::Verified,
         }
     }
 
@@ -211,6 +216,7 @@ impl Scope {
     fn comprehension_body(env: Env, value: ValueFacts, path_shadow: Option<&SmallName>) -> Self {
         let imports = env.keys().cloned().collect();
         let mut scope = Self::stage(env, imports, value, None);
+        scope.subquery_write_gate = write::SubqueryWriteGate::Verified;
         if let Some(name) = path_shadow {
             scope.drop_name(name);
         }
@@ -339,7 +345,7 @@ impl Scope {
     }
 
     pub(crate) fn expr_ctx(&self) -> ExprCtx<'_> {
-        ExprCtx::new(&self.env, &self.value)
+        ExprCtx::new(&self.env, &self.value).with_subquery_write_gate(self.subquery_write_gate)
     }
 }
 

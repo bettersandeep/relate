@@ -9,7 +9,23 @@
 use std::ops::ControlFlow;
 
 use relate_core::{Error, ErrorKind, HasSpan, Result, Span};
-use relate_ir::{Clause, ClauseVisitor, Query};
+use relate_ir::{Clause, ClauseVisitor, Query, WalkDescent};
+
+/// Whether the enclosing validation walk has already run the full-tree
+/// subquery-expression write sweep (`query_contains_write`) over an outer
+/// `EXISTS`/`COUNT`/`COLLECT` body. Threading this state keeps nested
+/// expression subqueries linear instead of re-walking every descendant body
+/// per nesting level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubqueryWriteGate {
+    /// Outside any expression subquery: the next subquery expression must
+    /// run the full-tree write sweep over its body.
+    Pending,
+    /// Already inside a validated expression subquery whose entire subtree
+    /// passed the write sweep: nested subquery expressions only need the
+    /// O(1)-per-level `FINISH` check.
+    Verified,
+}
 
 /// The subquery-expression admission's two refusal message bodies —
 /// private to this battery: it is their only raiser (one home, one
@@ -91,6 +107,19 @@ impl<'a, F: FnMut(&str) -> bool> ClauseVisitor<'a, WriteSite> for FirstWriteVisi
     fn skips_nested_query(&self, clause: &'a Clause) -> bool {
         self.reading.skips_batched() && crate::clause_kind::clause_is_in_transactions(clause)
     }
+
+    fn descent(&self) -> WalkDescent {
+        match self.reading {
+            // 42I25 (`WriteBeforeCallInTransactions`) inspects statement
+            // clauses and nested clause bodies (`CALL`, `WHEN`/`ELSE`,
+            // `FOREACH`); expression subqueries cannot write at all
+            // (`reject_subquery_expression_body` rejects them), so descending
+            // into expressions only re-walks nested `EXISTS`/`COUNT`/`COLLECT`
+            // bodies quadratically.
+            WriteReading::Unbatched => WalkDescent::ClauseSlots,
+            WriteReading::AnyWrite => WalkDescent::WholeTree,
+        }
+    }
 }
 
 /// First writing clause in `c` (source order) under `reading` and
@@ -136,16 +165,25 @@ pub(crate) fn query_contains_write(
 /// the executor's `nested_body` (for hand-built IR that bypasses
 /// validation) both call this one battery, so the two layers refuse
 /// identically by construction, never by parallel maintenance.
-pub fn reject_subquery_expression_body(
-    query: &Query,
-    is_write_procedure: &mut impl FnMut(&str) -> bool,
-) -> Result<()> {
+/// The `FINISH` half of [`reject_subquery_expression_body`]: checks only
+/// `query`'s own part clauses (no expression descent), used for nested
+/// expression subqueries whose enclosing body already passed the full-tree
+/// write sweep.
+pub(crate) fn reject_subquery_expression_finish(query: &Query) -> Result<()> {
     if crate::query_any_clause(query, &mut |clause| matches!(clause, Clause::Finish)) {
         return Err(Error::syntax(format!(
             "{}: {FINISH_IN_SUBQUERY_EXPRESSION_MESSAGE}",
             ErrorKind::InvalidClauseComposition.as_str()
         )));
     }
+    Ok(())
+}
+
+pub fn reject_subquery_expression_body(
+    query: &Query,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+) -> Result<()> {
+    reject_subquery_expression_finish(query)?;
     if query_contains_write(query, is_write_procedure) {
         return Err(Error::syntax(format!(
             "{}: {WRITES_IN_SUBQUERY_EXPRESSION_MESSAGE}",

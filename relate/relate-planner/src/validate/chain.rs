@@ -147,13 +147,15 @@ impl StageSeed {
     /// scope's own imports.
     pub(crate) fn branch(outer: &Scope) -> Self {
         let imports = outer.value.consts().iter().cloned().collect();
+        let mut scope = Scope::stage(
+            outer.env.clone(),
+            imports,
+            outer.value.clone(),
+            outer.safe_mode.clone(),
+        );
+        scope.subquery_write_gate = outer.subquery_write_gate;
         Self {
-            scope: Scope::stage(
-                outer.env.clone(),
-                imports,
-                outer.value.clone(),
-                outer.safe_mode.clone(),
-            ),
+            scope,
             ..Self::statement()
         }
     }

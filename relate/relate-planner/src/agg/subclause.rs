@@ -8,6 +8,8 @@
 //! deep containment a subquery-bearing key needs is the IR's own
 //! [`Expr::contains_deep`](relate_ir::Expr::contains_deep).
 
+use std::cell::OnceCell;
+
 use relate_core::{Error, Result};
 use relate_ir::{is_agg_call, is_agg_expr, Expr, OrderItem, Projection};
 
@@ -35,9 +37,10 @@ pub(crate) struct SubclauseScope<'a> {
     /// The projection's output names, derived once.
     names: Vec<String>,
     /// Output names the same clause re-introduces as non-aggregating
-    /// constants (mentioning no variable), derived once so every ORDER BY /
-    /// WHERE check shares it.
-    reintroduced: Vec<String>,
+    /// constants (mentioning no variable), derived lazily on first
+    /// aggregating `ORDER BY` / `WHERE` leaf check so plain projections and
+    /// subclause-free clauses never walk nested subquery expressions.
+    reintroduced: OnceCell<Vec<String>>,
 }
 
 impl<'a> SubclauseScope<'a> {
@@ -57,7 +60,6 @@ impl<'a> SubclauseScope<'a> {
         };
         let group_keys = grouping_keys(items, group_by);
         let names = output_names(items);
-        let reintroduced = reintroduced_names(items, &names);
         Self {
             items,
             group_by,
@@ -66,8 +68,13 @@ impl<'a> SubclauseScope<'a> {
             mode,
             group_keys,
             names,
-            reintroduced,
+            reintroduced: OnceCell::new(),
         }
+    }
+
+    fn reintroduced(&self) -> &[String] {
+        self.reintroduced
+            .get_or_init(|| reintroduced_names(self.items, &self.names))
     }
 
     /// The one aggregating gate, decided once in the constructor.
@@ -374,8 +381,9 @@ pub(crate) fn check_subclause_agg_leaves(
     context: &str,
 ) -> Result<()> {
     let leaves = scope.collect_leaves(expr)?;
+    let reintroduced = scope.reintroduced();
     for leaf in &leaves {
-        if matches!(leaf, Expr::Variable(v) if v.with_str(|t| scope.reintroduced.iter().any(|r| r == t)))
+        if matches!(leaf, Expr::Variable(v) if v.with_str(|t| reintroduced.iter().any(|r| r == t)))
         {
             return Err(same_clause_ref(context));
         }
@@ -396,7 +404,7 @@ pub(crate) fn check_subclause_agg_leaves(
             )));
         }
     }
-    check_same_clause_refs(scope.items, expr, &scope.reintroduced, context)?;
+    check_same_clause_refs(scope.items, expr, reintroduced, context)?;
     Ok(())
 }
 

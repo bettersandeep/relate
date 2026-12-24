@@ -196,13 +196,8 @@ fn plan_work_fuzz_walk_calibration() {
 
 /// The counter sees nesting: bare nested existence subqueries (they mention
 /// no variable, so they allocate almost nothing per level) cost visits that
-/// grow with depth, and a walk that visited each level's body twice would
-/// make the growth exponential, which the allocation bound cannot see.
-///
-/// Today the growth is quadratic (each level re-collects the names of the
-/// whole body below it, REL8-3990): doubling the depth quadruples the
-/// visits, so the bound here is the quadratic one. When that is fixed the
-/// bound tightens to linear (`second <= 2 * first + 8`).
+/// grow linearly with depth (`second <= 2 * first + 8`, REL8-3990), so any
+/// quadratic or exponential re-walk goes red immediately.
 ///
 /// Called from `plan_work_fuzz`: the counters are process-global, so no
 /// second test may run beside it.
@@ -223,8 +218,8 @@ fn walk_counter_sees_nesting(conn: &mut relate::Connection) {
     assert!(v8 > 0, "the counter saw no visits");
     let (first, second) = (v16 - v8, v32 - v16);
     assert!(
-        second <= 5 * first,
-        "visits {v8}, {v16}, {v32}: growth beyond quadratic in nesting depth"
+        second <= 2 * first + 8,
+        "visits {v8}, {v16}, {v32}: growth beyond linear in nesting depth"
     );
 }
 

@@ -402,6 +402,9 @@ pub(super) fn observe_projection(ctx: &mut ShapeCtx<'_>, clause: &relate_ir::Cla
         return;
     }
     let subclause = slice.subclause_exprs();
+    if subclause.is_empty() {
+        return;
+    }
     observe_ambiguous_references(ctx, slice.items, &subclause);
 }
 
@@ -416,8 +419,11 @@ fn observe_complex_projection(ctx: &mut ShapeCtx<'_>, slice: &ProjectionSlice<'_
     if slice.items.is_empty() {
         return;
     }
+    let subclause = slice.subclause_exprs();
+    if subclause.is_empty() {
+        return;
+    }
     if slice.distinct || slice.items.iter().any(|item| is_agg_expr(&item.expr)) {
-        let subclause = slice.subclause_exprs();
         observe_complex_references(ctx, slice.items, &subclause);
     }
 }

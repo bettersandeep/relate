@@ -131,6 +131,19 @@ enum DownstreamStep {
 
 /// Rewrite every eligible length-only named path in `clauses`.
 pub(crate) fn rewrite_length_only_paths(clauses: &mut [Clause]) {
+    let has_named_path = clauses.iter().any(|clause| {
+        matches!(
+            clause,
+            Clause::Match {
+                search: None,
+                patterns,
+                ..
+            } if patterns.iter().any(|p| p.variable.is_some())
+        )
+    });
+    if !has_named_path {
+        return;
+    }
     let mut all_names = collect_all_names(clauses);
     let mut in_scope: HashSet<SmallName> = HashSet::new();
 
