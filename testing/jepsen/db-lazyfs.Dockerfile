@@ -26,7 +26,7 @@
 # product image is rebuilt.
 
 # --- lazyfs: clone at a PINNED commit and build (the recipe's ~90s build) ---
-FROM ubuntu:24.04 AS lazyfs
+FROM ubuntu:26.04 AS lazyfs
 # fuse3 + the C++17/CMake toolchain (make named explicitly — cmake's
 # Unix Makefiles generator needs it and nothing else in the list pulls
 # it); user_allow_other enabled exactly as the verified probe recipe
@@ -66,7 +66,7 @@ RUN --mount=type=secret,id=GITHUB_TOKEN,required=false \
 FROM relate-bolt:latest AS product
 
 # --- runtime: ubuntu userspace (shell, fuse3, coreutils) + both payloads ---
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 # fuse3 (fusermount3 + the mount helper), procps (pkill for the probe),
 # coreutils' timeout for the nemesis's guarded FIFO write.
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries \
