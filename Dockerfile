@@ -180,7 +180,7 @@ COPY target/docker-prebuilt/ /out/
 
 # --- certs: the CA bundle and the /data skeleton, decoupled from the chef
 #     build so the prebuilt path doesn't pull a Rust image for two files ---
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS certs
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS certs
 # The CA bundle is installed from the current repo index on every
 # build: the eMudhra CA break (2026-10) lands as a ca-certificates
 # package update, and `apk add --no-cache` pulls the current index --
