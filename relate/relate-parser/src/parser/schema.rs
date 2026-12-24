@@ -133,23 +133,12 @@ impl<'a> Parser<'a> {
     /// `ON (n.prop1, n.prop2, ...)` / paren-less single-property `ON
     /// n.prop`.
     pub(super) fn parse_on_property_list(&mut self) -> ParseResult<Vec<SmallName>> {
-        let paren = self.peek_type() == TokenType::LeftParen;
-        if paren {
-            self.next_token();
+        if self.peek_type() != TokenType::LeftParen {
+            return Ok(vec![self.parse_dotted_property_name("property name")?]);
         }
-        let mut properties = Vec::new();
-        loop {
-            self.next_token(); // variable name (skip)
-            self.expect(TokenType::Dot)?;
-            properties.push(self.parse_bare_property_key_name("property name")?);
-            if !paren || self.peek_type() != TokenType::Comma {
-                break;
-            }
-            self.next_token();
-        }
-        if paren {
-            self.expect(TokenType::RightParen)?;
-        }
+        self.next_token();
+        let properties = self.parse_dotted_property_list()?;
+        self.expect(TokenType::RightParen)?;
         Ok(properties)
     }
 
@@ -163,16 +152,7 @@ impl<'a> Parser<'a> {
         if self.peek_type() == TokenType::RightBracket {
             return Err(self.error("InvalidSyntax: ON EACH requires at least one property"));
         }
-        let mut properties = Vec::new();
-        loop {
-            self.next_token(); // variable name (skip)
-            self.expect(TokenType::Dot)?;
-            properties.push(self.parse_bare_property_key_name("property name")?);
-            if self.peek_type() != TokenType::Comma {
-                break;
-            }
-            self.next_token();
-        }
+        let properties = self.parse_dotted_property_list()?;
         self.expect(TokenType::RightBracket)?;
         let mut seen = std::collections::HashSet::new();
         for p in &properties {
@@ -574,11 +554,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenType::Colon)?;
         let label = self.parse_label_name()?;
         self.expect(TokenType::LeftParen)?;
-        let mut properties = vec![self.parse_bare_property_key_name("property name")?];
-        while self.peek_type() == TokenType::Comma {
-            self.next_token();
-            properties.push(self.parse_bare_property_key_name("property name")?);
-        }
+        let properties = self.parse_property_key_list()?;
         self.expect(TokenType::RightParen)?;
         Ok((label, properties))
     }

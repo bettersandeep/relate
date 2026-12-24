@@ -896,3 +896,38 @@ fn test_create_constraint_requires_one_label() {
         err.message
     );
 }
+
+// Every DDL form that reads a property name accepts a clause keyword there,
+// like the expression path (`RETURN n.BY`) and the constraint `REQUIRE` term:
+// the property-name list goes through the one symbolic-name reader.
+#[test]
+fn test_ddl_property_names_accept_every_keyword() {
+    let forms: &[fn(&str) -> String] = &[
+        |p| format!("CREATE INDEX FOR (n:L) ON (n.{p})"),
+        |p| format!("CREATE INDEX FOR (n:L) ON (n.a, n.{p})"),
+        |p| format!("CREATE INDEX FOR (n:L) ON n.{p}"),
+        |p| format!("CREATE INDEX FOR ()-[r:T]-() ON (r.{p})"),
+        |p| format!("CREATE RANGE INDEX FOR (n:L) ON (n.{p})"),
+        |p| format!("CREATE TEXT INDEX FOR (n:L) ON (n.{p})"),
+        |p| format!("CREATE POINT INDEX FOR (n:L) ON (n.{p})"),
+        |p| format!("CREATE VECTOR INDEX FOR (n:L) ON (n.{p}) OPTIONS {{}}"),
+        |p| format!("CREATE FULLTEXT INDEX FOR (n:L) ON EACH [n.a, n.{p}]"),
+        |p| format!("CREATE INDEX ON :L({p})"),
+        |p| format!("CREATE INDEX ON :L(a, {p})"),
+        |p| format!("DROP INDEX ON :L({p})"),
+        |p| format!("CREATE CONSTRAINT FOR (n:L) REQUIRE n.{p} IS UNIQUE"),
+        |p| format!("CREATE CONSTRAINT FOR (n:L) REQUIRE (n.a, n.{p}) IS NODE KEY"),
+        |p| format!("CREATE CONSTRAINT FOR ()-[r:T]-() REQUIRE r.{p} IS NOT NULL"),
+        |p| format!("MATCH (n:L) USING INDEX n:L({p}) WHERE n.{p} = 1 RETURN n"),
+    ];
+    let mut words: Vec<&str> = keyword_spellings().map(|(w, _)| w).collect();
+    words.push("zz");
+    for form in forms {
+        for word in &words {
+            let query = form(word);
+            if let Err(e) = parse(&query) {
+                panic!("{query}: {e}");
+            }
+        }
+    }
+}

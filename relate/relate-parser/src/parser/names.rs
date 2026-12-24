@@ -28,7 +28,21 @@ impl<'a> Parser<'a> {
     /// [`Parser::parse_identifier_list`] for a list of property keys (an
     /// index hint's property list): each name is also a valid token name.
     pub(super) fn parse_property_key_list(&mut self) -> ParseResult<Vec<SmallName>> {
-        self.parse_name_list(Self::parse_bare_property_key_name, "property name")
+        self.parse_name_list(Self::parse_property_key_name, "property name")
+    }
+
+    /// One `variable.property` term of an index's property list: the
+    /// variable is skipped, the property read as a symbolic name.
+    pub(super) fn parse_dotted_property_name(&mut self, what: &str) -> ParseResult<SmallName> {
+        self.next_token(); // variable name (skip)
+        self.expect(TokenType::Dot)?;
+        self.parse_property_key_name(what)
+    }
+
+    /// [`Parser::parse_property_key_list`] over `variable.property` terms
+    /// (`ON (n.a, n.b)`, `ON EACH [n.a, n.b]`).
+    pub(super) fn parse_dotted_property_list(&mut self) -> ParseResult<Vec<SmallName>> {
+        self.parse_name_list(Self::parse_dotted_property_name, "property name")
     }
 
     /// The one comma-separated name-list loop, over the element `read`er.
@@ -110,8 +124,9 @@ impl<'a> Parser<'a> {
         self.parse_token_name(what, TokenType::is_schema_name)
     }
 
-    /// [`Parser::parse_property_key_name`] for the DDL property lists that
-    /// read an identifier-like name ([`Parser::parse_bare_name`]).
+    /// [`Parser::parse_property_key_name`] restricted to an identifier-like
+    /// name ([`Parser::parse_bare_name`]): only `property_exists`'s bare
+    /// second argument reads this; DDL property lists take any keyword.
     pub(super) fn parse_bare_property_key_name(&mut self, what: &str) -> ParseResult<SmallName> {
         self.parse_token_name(what, TokenType::is_ident_like)
     }

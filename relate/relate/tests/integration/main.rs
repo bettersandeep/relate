@@ -94,6 +94,7 @@ mod db_checkpoint_procedure;
 mod dbms_procedures;
 mod ddl_blocked_create_classes;
 mod ddl_error_classes;
+mod ddl_keyword_property_names;
 mod ddl_lookup_index_namespace;
 mod ddl_plain_run_notifications;
 mod ddl_result_shape;
