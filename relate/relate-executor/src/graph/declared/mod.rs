@@ -127,6 +127,7 @@ impl PairBacking {
 /// One declared index's postings for a `(label, property)` pair. The
 /// graph wiring below is written once against this trait.
 pub(super) trait DrainState: Default {
+    fn dirty_is_empty(&self) -> bool;
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId>;
     /// Configure whether this pair omits reverse maps (ADR-1061).
     fn set_omit_reverse_maps(&mut self, _omit: bool) {}
@@ -406,9 +407,12 @@ impl Graph {
         self.materialize_pair(&self.indexes.point_pairs, label, property);
     }
 
-    /// Repost every dirty node of one pair. The write guard is held across
-    /// the whole drain, so a concurrent `declared_dirty` lands either before
-    /// the take (reposted here) or after it (kept for the next drain).
+    /// Repost every dirty node of one pair. A clean or missing pair returns
+    /// under a shared read guard (`pairs.get`) so concurrent read-only seeks
+    /// do not contend on the shard write lock. When dirty ids exist, the
+    /// write guard is held across the whole drain, so a concurrent
+    /// `declared_dirty` lands either before the take (reposted here) or
+    /// after it (kept for the next drain).
     /// Drains the pair's dirty postings and reports whether the pair
     /// exists — the one presence spelling, so a caller asking "is this
     /// pair declared, and current?" never restates the guard beside it.
@@ -418,12 +422,19 @@ impl Graph {
         lid: LabelId,
         kid: PropKeyId,
     ) -> bool {
+        match pairs.get(&(lid, kid)) {
+            None => return false,
+            Some(st) if st.dirty_is_empty() => return true,
+            Some(_) => {}
+        }
         let Some(mut st) = pairs.get_mut(&(lid, kid)) else {
             return false;
         };
-        let ids = std::mem::take(st.dirty_mut());
-        for id in ids {
-            self.post_pair_node(&mut *st, id, lid, kid);
+        if !st.dirty_is_empty() {
+            let ids = std::mem::take(st.dirty_mut());
+            for id in ids {
+                self.post_pair_node(&mut *st, id, lid, kid);
+            }
         }
         true
     }

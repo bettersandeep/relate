@@ -160,6 +160,9 @@ impl RangeIndex {
 }
 
 impl DrainState for RangeIndex {
+    fn dirty_is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }

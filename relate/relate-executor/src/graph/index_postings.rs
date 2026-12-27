@@ -106,8 +106,11 @@ impl Graph {
     }
 
     /// Build the pair from `candidates` on first use, drain the ids written
-    /// since it was last current, and hand it to `read` while its write
-    /// guard is held (ADR-0063, ADR-0185). The one committed-side pair
+    /// since it was last current, and hand it to `read` while its guard is
+    /// held (ADR-0063, ADR-0185). A built pair with an empty dirty set takes
+    /// a shared read guard (`pairs.get`) so concurrent read-only seeks do not
+    /// serialize on the shard lock; missing, unbuilt, or dirty pairs fall
+    /// back to the write guard (`pairs.entry`). The one committed-side pair
     /// engine for nodes and relationships: the entity seam is the three
     /// closures — `candidates` lists the pair's ids (the label index, or
     /// the whole `rels` map), `feed` posts one candidate's every version
@@ -140,6 +143,13 @@ impl Graph {
         distinct: impl FnOnce() -> Option<u64>,
         read: impl FnOnce(&BuiltPropPair) -> R,
     ) -> R {
+        if let Some(entry) = pairs.get(&pair) {
+            if let PropPairIndex::Built(built) = &*entry {
+                if built.dirty.is_empty() {
+                    return read(built);
+                }
+            }
+        }
         let mut entry = pairs.entry(pair).or_default();
         match &mut *entry {
             PropPairIndex::Built(built) => {
@@ -506,6 +516,9 @@ impl Graph {
 /// unpost (stale versions' buckets are pruned by `drop_unused_pairs`),
 /// it only drops the trust mark the reconcile restates.
 impl DrainState for BuiltPropPair {
+    fn dirty_is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }

@@ -153,6 +153,9 @@ fn leaf_of(id: NodeId, x: f64, y: f64) -> Option<PointLeaf> {
 }
 
 impl DrainState for PointIndex {
+    fn dirty_is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId> {
         &mut self.dirty
     }
