@@ -17,6 +17,7 @@ use relate_names::RelTypeId;
 use crate::memory::{fit_exact, fit_reserved, id_map_growth, reserved_len};
 
 use super::codec;
+use super::delta::{cmp_ts_desc, resolve, DeltaChunk};
 use super::span_table::{SpanTable, MAX_SPAN_TYPES};
 use super::Hop;
 
@@ -73,7 +74,7 @@ impl Entry {
     }
 
     /// Whether the entry holds a stream — the one spelling of the fact
-    /// `mark_dead`, the compaction walk and `stream_of` all key on.
+    /// `mark_dead`, the compaction walk, and the readers all key on.
     pub(super) fn has_stream(self) -> bool {
         self.hops > 0
     }
@@ -285,11 +286,200 @@ impl ArenaStore {
             return Vec::new();
         };
         let e = self.entries[i];
-        let mut hops = codec::decode_chunk(self.stream_of(i), e.hops as usize);
+        if e.hops == 0 {
+            return Vec::new();
+        }
+        let mut hops = codec::decode_chunk(&self.bytes[e.off as usize..], e.hops as usize);
         if let Some(tombstones) = self.tombstones.get(node, type_id) {
             hops.retain(|h| tombstones.get(&h.id).is_none_or(|t| t.xmax > ts));
         }
         hops
+    }
+
+    /// Stream visible `RelId`s of `e` without decoding timestamps or allocating.
+    #[inline]
+    fn for_each_entry_visible_hop_id(
+        &self,
+        node: NodeId,
+        e: Entry,
+        ts: u64,
+        mut f: impl FnMut(RelId),
+    ) {
+        if e.hops == 0 {
+            return;
+        }
+        let stream = &self.bytes[e.off as usize..];
+        match self.tombstones.get(node, e.type_id) {
+            None => codec::for_each_chunk_id(stream, e.hops as usize, f),
+            Some(tombstones) => codec::for_each_chunk_id(stream, e.hops as usize, |id| {
+                if tombstones.get(&id).is_none_or(|t| t.xmax > ts) {
+                    f(id);
+                }
+            }),
+        }
+    }
+
+    /// Stream visible `RelId`s of `(node, type_id)` without decoding timestamps
+    /// or allocating on the heap.
+    #[inline]
+    fn for_each_visible_hop_id(
+        &self,
+        node: NodeId,
+        type_id: RelTypeId,
+        ts: u64,
+        f: impl FnMut(RelId),
+    ) {
+        let Some(i) = self.entry_index(node, type_id) else {
+            return;
+        };
+        self.for_each_entry_visible_hop_id(node, self.entries[i], ts, f);
+    }
+
+    /// Stream visible [`Hop`]s of `e` without allocating on the heap.
+    #[inline]
+    fn for_each_entry_visible_hop(&self, node: NodeId, e: Entry, ts: u64, mut f: impl FnMut(Hop)) {
+        if e.hops == 0 {
+            return;
+        }
+        let iter = codec::ChunkHopIter::new(&self.bytes[e.off as usize..], e.hops as usize);
+        match self.tombstones.get(node, e.type_id) {
+            None => {
+                for hop in iter {
+                    f(hop);
+                }
+            }
+            Some(tombstones) => {
+                for hop in iter {
+                    if tombstones.get(&hop.id).is_none_or(|t| t.xmax > ts) {
+                        f(hop);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stream visible [`Hop`]s of `(node, type_id)` without allocating on the heap.
+    #[inline]
+    fn for_each_visible_hop(&self, node: NodeId, type_id: RelTypeId, ts: u64, f: impl FnMut(Hop)) {
+        let Some(i) = self.entry_index(node, type_id) else {
+            return;
+        };
+        self.for_each_entry_visible_hop(node, self.entries[i], ts, f);
+    }
+
+    /// Stream visible `RelId`s of every live sealed entry of `node` matching
+    /// `include`, without binary-searching per entry or allocating.
+    #[inline]
+    fn for_each_live_entry_visible_hop_ids(
+        &self,
+        node: NodeId,
+        ts: u64,
+        mut include: impl FnMut(RelTypeId) -> bool,
+        mut f: impl FnMut(RelId),
+    ) {
+        for &e in &self.entries[self.range_of(node)] {
+            if e.hops > 0 && include(e.type_id) {
+                self.for_each_entry_visible_hop_id(node, e, ts, &mut f);
+            }
+        }
+    }
+
+    /// Merge `delta` with `(node, type_id)`'s sealed stream in `cmp_ts_desc`
+    /// order without heap allocations.
+    #[inline]
+    fn merge_visible_hops(
+        &self,
+        node: NodeId,
+        type_id: RelTypeId,
+        ts: u64,
+        delta: Option<&DeltaChunk>,
+        mut f: impl FnMut(Hop),
+    ) {
+        let Some(chunk) = delta.filter(|c| !c.hops.is_empty()) else {
+            self.for_each_visible_hop(node, type_id, ts, f);
+            return;
+        };
+        let Some(i) = self.entry_index(node, type_id) else {
+            let absent = chunk.absent_len();
+            for idx in 0..chunk.hops.len() {
+                f(resolve(&chunk.hops, absent, idx));
+            }
+            return;
+        };
+        let e = self.entries[i];
+        if e.hops == 0 {
+            let absent = chunk.absent_len();
+            for idx in 0..chunk.hops.len() {
+                f(resolve(&chunk.hops, absent, idx));
+            }
+            return;
+        }
+        let tombstones = self.tombstones.get(node, type_id);
+        let mut iter = codec::ChunkHopIter::new(&self.bytes[e.off as usize..], e.hops as usize);
+        let mut next_sealed = || -> Option<Hop> {
+            match tombstones {
+                None => iter.next(),
+                Some(tmap) => {
+                    for hop in iter.by_ref() {
+                        if tmap.get(&hop.id).is_none_or(|t| t.xmax > ts) {
+                            return Some(hop);
+                        }
+                    }
+                    None
+                }
+            }
+        };
+        let absent = chunk.absent_len();
+        let mut delta_idx = 0usize;
+        let mut cur_sealed = next_sealed();
+        while delta_idx < chunk.hops.len() {
+            let d_hop = resolve(&chunk.hops, absent, delta_idx);
+            match cur_sealed {
+                Some(s_hop) if cmp_ts_desc(&s_hop, &d_hop) == std::cmp::Ordering::Less => {
+                    f(s_hop);
+                    cur_sealed = next_sealed();
+                }
+                _ => {
+                    delta_idx += 1;
+                    f(d_hop);
+                }
+            }
+        }
+        while let Some(s_hop) = cur_sealed {
+            f(s_hop);
+            cur_sealed = next_sealed();
+        }
+    }
+
+    /// Merge `delta` with `(node, type_id)`'s sealed stream and emit `RelId`s
+    /// in `cmp_ts_desc` order without heap allocations. When `delta` is empty,
+    /// skips decoding the `ts` section completely.
+    #[inline]
+    fn merge_visible_hop_ids(
+        &self,
+        node: NodeId,
+        type_id: RelTypeId,
+        ts: u64,
+        delta: Option<&DeltaChunk>,
+        mut f: impl FnMut(RelId),
+    ) {
+        let Some(chunk) = delta.filter(|c| !c.hops.is_empty()) else {
+            self.for_each_visible_hop_id(node, type_id, ts, f);
+            return;
+        };
+        let Some(i) = self.entry_index(node, type_id) else {
+            for hop in &chunk.hops {
+                f(hop.id);
+            }
+            return;
+        };
+        if self.entries[i].hops == 0 {
+            for hop in &chunk.hops {
+                f(hop.id);
+            }
+            return;
+        }
+        self.merge_visible_hops(node, type_id, ts, Some(chunk), |hop| f(hop.id));
     }
 
     /// Search `node`'s span for `type_id` — the one type-sorted lookup,
@@ -305,22 +495,14 @@ impl ArenaStore {
         }
     }
 
-    /// The bytes of entry `i`'s stream.
-    fn stream_of(&self, i: usize) -> &[u8] {
-        let e = self.entries[i];
-        let off = e.off as usize;
-        &self.bytes[off..off + codec::stream_len(&self.bytes[off..], e.hops as usize)]
-    }
-
     /// Mark entry `i`'s stream dead: its bytes are reclaimed at the next
-    /// compaction. The stream length comes from the one reader,
-    /// [`ArenaStore::stream_of`].
+    /// compaction.
     fn mark_dead(&mut self, i: usize) {
         let e = self.entries[i];
         if !e.has_stream() {
             return;
         }
-        let len = self.stream_of(i).len();
+        let len = codec::stream_len(&self.bytes[e.off as usize..], e.hops as usize);
         debug_assert!(
             arena_admits(e.off as u64, len as u64),
             "a dead stream stays under the arena wall"
@@ -534,7 +716,9 @@ impl ArenaStore {
                     continue;
                 }
                 let off = arena_offset(bytes.len());
-                bytes.extend_from_slice(self.stream_of(i));
+                let src_off = e.off as usize;
+                let src_len = codec::stream_len(&self.bytes[src_off..], e.hops as usize);
+                bytes.extend_from_slice(&self.bytes[src_off..src_off + src_len]);
                 // The write-back lands after the copy, and every later entry
                 // still holds the offset it was laid at.
                 self.entries[i].off = off;

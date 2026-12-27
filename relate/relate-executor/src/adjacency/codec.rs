@@ -241,6 +241,7 @@ fn walk_section<'a>(
 /// Decode one framed section of `count` values — the raw 8-byte head, then
 /// the packed blocks of the remaining `count - 1`, each value chained from
 /// the previous by `step(prev, packed)` — advancing `rest` past it.
+#[cfg(test)]
 fn decode_section(
     rest: &mut &[u8],
     count: usize,
@@ -269,15 +270,173 @@ fn decode_section(
     out
 }
 
+/// Stream every `RelId` of one inline-width chunk directly to `f` without
+/// decoding timestamps or allocating on the heap. Skips the `ts` section using
+/// [`section_len`] and decodes the `id` section in place.
+#[inline]
+pub(crate) fn for_each_chunk_id(bytes: &[u8], n: usize, mut f: impl FnMut(i64)) {
+    if n == 0 {
+        return;
+    }
+    let (_bitmap, present, mut rest) = split_head(bytes, n);
+    section_len(&mut rest, present, TS_BLOCK, &mut Inline);
+    let (raw, tail) = rest
+        .split_first_chunk::<8>()
+        .expect("codec: truncated section head");
+    rest = tail;
+    let mut prev = i64::from_le_bytes(*raw);
+    f(prev);
+    walk_section(
+        &mut rest,
+        n - 1,
+        ID_BLOCK,
+        &mut Inline,
+        |width, packed, take| {
+            if width == 0 {
+                for _ in 0..take {
+                    f(prev);
+                }
+                return;
+            }
+            let mut r = BitReader::new(packed);
+            for _ in 0..take {
+                prev = prev.wrapping_add(unzigzag(r.read(width)));
+                f(prev);
+            }
+        },
+    );
+}
+
+/// Stack-only streaming cursor over one inline-width framed section.
+struct InlineSectionIter<'a, const BLOCK: usize> {
+    rest: &'a [u8],
+    remaining: usize,
+    block_rem: usize,
+    width: u32,
+    reader: BitReader<'a>,
+    prev: i64,
+    has_head: bool,
+}
+
+impl<'a, const BLOCK: usize> InlineSectionIter<'a, BLOCK> {
+    #[inline]
+    fn new(bytes: &'a [u8], count: usize) -> Self {
+        if count == 0 {
+            return Self {
+                rest: &[],
+                remaining: 0,
+                block_rem: 0,
+                width: 0,
+                reader: BitReader::new(&[]),
+                prev: 0,
+                has_head: false,
+            };
+        }
+        let (raw, tail) = bytes
+            .split_first_chunk::<8>()
+            .expect("codec: truncated section head");
+        Self {
+            rest: tail,
+            remaining: count - 1,
+            block_rem: 0,
+            width: 0,
+            reader: BitReader::new(&[]),
+            prev: i64::from_le_bytes(*raw),
+            has_head: true,
+        }
+    }
+
+    #[inline]
+    fn next_with(&mut self, step: impl FnOnce(i64, u64) -> i64) -> Option<i64> {
+        if self.has_head {
+            self.has_head = false;
+            return Some(self.prev);
+        }
+        if self.block_rem == 0 {
+            if self.remaining == 0 {
+                return None;
+            }
+            let take = self.remaining.min(BLOCK);
+            let width = self.rest[0] as u32;
+            let packed_len = (take * width as usize).div_ceil(8);
+            self.reader = BitReader::new(&self.rest[1..1 + packed_len]);
+            self.rest = &self.rest[1 + packed_len..];
+            self.width = width;
+            self.block_rem = take;
+            self.remaining -= take;
+        }
+        self.block_rem -= 1;
+        self.prev = step(self.prev, self.reader.read(self.width));
+        Some(self.prev)
+    }
+}
+
+/// Zero-allocation streaming decoder for one inline-width sealed chunk.
+pub(crate) struct ChunkHopIter<'a> {
+    bitmap: &'a [u8],
+    idx: usize,
+    ts_iter: InlineSectionIter<'a, TS_BLOCK>,
+    id_iter: InlineSectionIter<'a, ID_BLOCK>,
+}
+
+impl<'a> ChunkHopIter<'a> {
+    #[inline]
+    pub(crate) fn new(bytes: &'a [u8], n: usize) -> Self {
+        if n == 0 {
+            return Self {
+                bitmap: &[],
+                idx: 0,
+                ts_iter: InlineSectionIter::new(&[], 0),
+                id_iter: InlineSectionIter::new(&[], 0),
+            };
+        }
+        let (bitmap, present, mut rest) = split_head(bytes, n);
+        let ts_bytes = rest;
+        section_len(&mut rest, present, TS_BLOCK, &mut Inline);
+        Self {
+            bitmap,
+            idx: 0,
+            ts_iter: InlineSectionIter::new(ts_bytes, present),
+            id_iter: InlineSectionIter::new(rest, n),
+        }
+    }
+}
+
+impl Iterator for ChunkHopIter<'_> {
+    type Item = Hop;
+
+    #[inline]
+    fn next(&mut self) -> Option<Hop> {
+        let id = self
+            .id_iter
+            .next_with(|prev, v| prev.wrapping_add(unzigzag(v)))?;
+        let i = self.idx;
+        self.idx = i + 1;
+        let ts = if (self.bitmap[i / 8] & (1 << (i % 8))) != 0 {
+            Some(
+                self.ts_iter
+                    .next_with(ts_from_gap)
+                    .expect("codec: ts stream short"),
+            )
+        } else {
+            None
+        };
+        Some(Hop { ts, id })
+    }
+}
+
 /// Decode one chunk encoded by [`encode_chunk`], whose hop count `n` rides
 /// the arena entry; the hop stream comes back in the original chunk order.
 pub(crate) fn decode_chunk(bytes: &[u8], n: usize) -> Vec<Hop> {
-    decode_stream(bytes, n, &mut Inline)
+    let mut out = Vec::with_capacity(n);
+    out.extend(ChunkHopIter::new(bytes, n));
+    out
 }
 
 /// Decode one stream of `n` hops, reading each packed section's width
 /// through `widths` (inline for the codec, the page header's table for the
 /// paged format). The one decoder both formats route through.
+#[cfg(test)]
 pub(crate) fn decode_stream(bytes: &[u8], n: usize, widths: &mut impl WidthReader) -> Vec<Hop> {
     let (bitmap, present, mut rest) = split_head(bytes, n);
 
@@ -304,9 +463,18 @@ mod tests {
     use super::*;
 
     fn roundtrip(hops: &[Hop]) {
-        let bytes = encode_chunk(hops);
-        assert_eq!(decode_chunk(&bytes, hops.len()), hops);
+        let mut bytes = encode_chunk(hops);
         assert_eq!(stream_len(&bytes, hops.len()), bytes.len());
+        assert_eq!(decode_chunk(&bytes, hops.len()), hops);
+        // Append trailing garbage to confirm streaming decoders never depend on
+        // the slice being pre-truncated by `stream_len`.
+        bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+        let streamed_hops: Vec<Hop> = ChunkHopIter::new(&bytes, hops.len()).collect();
+        assert_eq!(streamed_hops, hops);
+        let mut streamed_ids = Vec::with_capacity(hops.len());
+        for_each_chunk_id(&bytes, hops.len(), |id| streamed_ids.push(id));
+        let want_ids: Vec<i64> = hops.iter().map(|h| h.id).collect();
+        assert_eq!(streamed_ids, want_ids);
     }
 
     #[test]

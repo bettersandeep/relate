@@ -618,44 +618,40 @@ impl TypedAdj {
         });
     }
 
-    /// Visit `type_id`'s merged hop stream at `ts` under a caller-held
-    /// [`super::ArenaReadGuard`].
-    pub(crate) fn for_each_hop_of_with_arena(
+    /// Visit `type_id`'s merged `RelId` stream at `ts` under a caller-held
+    /// [`super::ArenaReadGuard`] without heap allocations. Skips decoding
+    /// timestamps when `type_id` has no live delta hops.
+    #[inline]
+    pub(crate) fn for_each_hop_id_of_with_arena(
         &self,
         arena: &super::ArenaReadGuard<'_>,
         node: relate_core::NodeId,
         type_id: RelTypeId,
         ts: u64,
-        mut f: impl FnMut(Hop),
+        f: impl FnMut(RelId),
     ) {
-        merge_chunk(
-            self.chunk_ref(type_id),
-            &arena.visible_hops(node, type_id, ts),
-            &mut f,
-        );
+        arena.merge_visible_hop_ids(node, type_id, ts, self.chunk_ref(type_id), f);
     }
 
-    /// Visit every chunk's merged hop stream at `ts` under a caller-held
-    /// [`super::ArenaReadGuard`] (live sealed-only types first, then delta
-    /// chunks in first-seen order, ADR-1046).
-    pub(crate) fn for_each_hop_with_arena(
+    /// Visit every chunk's merged `RelId` stream at `ts` under a caller-held
+    /// [`super::ArenaReadGuard`] without heap allocations. Skips decoding
+    /// timestamps for sealed-only types and chunks with no live delta hops.
+    #[inline]
+    pub(crate) fn for_each_hop_id_with_arena(
         &self,
         arena: &super::ArenaReadGuard<'_>,
         node: relate_core::NodeId,
         ts: u64,
-        mut f: impl FnMut(Hop),
+        mut f: impl FnMut(RelId),
     ) {
-        arena.for_each_live_entry(node, |tid, _| {
-            if self.chunk_ref(tid).is_none() {
-                merge_chunk(None, &arena.visible_hops(node, tid, ts), &mut f);
-            }
-        });
+        arena.for_each_live_entry_visible_hop_ids(
+            node,
+            ts,
+            |tid| self.chunk_ref(tid).is_none(),
+            &mut f,
+        );
         for chunk in &self.chunks {
-            merge_chunk(
-                Some(chunk),
-                &arena.visible_hops(node, chunk.type_id, ts),
-                &mut f,
-            );
+            arena.merge_visible_hop_ids(node, chunk.type_id, ts, Some(chunk), &mut f);
         }
     }
 

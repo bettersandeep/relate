@@ -9,6 +9,7 @@ pub(crate) fn bit_width(max: u64) -> u32 {
 }
 
 /// Low-`width` mask; `width == 64` masks nothing.
+#[inline]
 fn mask(width: u32) -> u64 {
     debug_assert!(width <= 64);
     if width == 64 {
@@ -25,6 +26,7 @@ pub(crate) fn zigzag(d: i64) -> u64 {
 }
 
 /// Inverse of [`zigzag`].
+#[inline]
 pub(crate) fn unzigzag(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
@@ -74,6 +76,7 @@ pub(crate) struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
@@ -83,6 +86,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn read(&mut self, width: u32) -> u64 {
         debug_assert!(width <= 64);
         if width == 0 {

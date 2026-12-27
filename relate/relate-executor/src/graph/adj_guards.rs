@@ -452,18 +452,18 @@ impl AdjReadGuards<'_> {
         mut emit: impl FnMut(RelId, NodeId),
     ) {
         let by_type = delta.get(&id).unwrap_or(&crate::adjacency::EMPTY_TYPED_ADJ);
-        let mut on_hop = |hop: crate::adjacency::Hop| {
-            if let Some((start, end)) = rels.rel_ends_at(hop.id, ts) {
+        let mut on_id = |rid: RelId| {
+            if let Some((start, end)) = rels.rel_ends_at(rid, ts) {
                 if let Some(peer) = crate::store::hop_other(id, start, end, dir) {
-                    emit(hop.id, peer);
+                    emit(rid, peer);
                 }
             }
         };
         match types.ids() {
-            None => by_type.for_each_hop_with_arena(sealed, id, ts, &mut on_hop),
+            None => by_type.for_each_hop_id_with_arena(sealed, id, ts, &mut on_id),
             Some(type_ids) => {
                 for tid in type_ids {
-                    by_type.for_each_hop_of_with_arena(sealed, id, tid, ts, &mut on_hop);
+                    by_type.for_each_hop_id_of_with_arena(sealed, id, tid, ts, &mut on_id);
                 }
             }
         }

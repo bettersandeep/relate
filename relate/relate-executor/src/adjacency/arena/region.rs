@@ -27,10 +27,33 @@ impl ArenaReadGuard<'_> {
         self.0.chunk_len(node, type_id)
     }
 
-    /// Decoded visible hops of `node`'s `type_id` sealed chunk at `ts`.
+    /// Stream visible `RelId`s of `node`'s live sealed entries matching
+    /// `include` without decoding timestamps or allocating.
     #[inline]
-    pub(crate) fn visible_hops(&self, node: NodeId, type_id: RelTypeId, ts: u64) -> Vec<Hop> {
-        self.0.visible_hops(node, type_id, ts)
+    pub(crate) fn for_each_live_entry_visible_hop_ids(
+        &self,
+        node: NodeId,
+        ts: u64,
+        include: impl FnMut(RelTypeId) -> bool,
+        f: impl FnMut(RelId),
+    ) {
+        self.0
+            .for_each_live_entry_visible_hop_ids(node, ts, include, f);
+    }
+
+    /// Merge `delta` with `(node, type_id)`'s sealed stream and emit `RelId`s
+    /// in `cmp_ts_desc` order without allocating. Skips decoding timestamps
+    /// when `delta` is empty.
+    #[inline]
+    pub(crate) fn merge_visible_hop_ids(
+        &self,
+        node: NodeId,
+        type_id: RelTypeId,
+        ts: u64,
+        delta: Option<&DeltaChunk>,
+        f: impl FnMut(RelId),
+    ) {
+        self.0.merge_visible_hop_ids(node, type_id, ts, delta, f);
     }
 
     /// Visit every live (non-empty stream) sealed entry of `node` in arena
@@ -161,7 +184,7 @@ impl SealedRegion<'_> {
         match s.entry_index(self.node, type_id) {
             Some(i) => {
                 let e = s.entries[i];
-                codec::decode_chunk(s.stream_of(i), e.hops as usize)
+                codec::decode_chunk(&s.bytes[e.off as usize..], e.hops as usize)
             }
             None => Vec::new(),
         }
