@@ -268,6 +268,10 @@ impl Graph {
     #[doc(hidden)]
     pub fn finish_restore(&self) {
         self.close_restoring();
+        // Refresh the index charge before `rebuild_adj`'s `recompute_used`
+        // so `used_bytes` already reflects restored `index_details` and an
+        // immediate `rebuild_indexes` does not pay a second full-graph walk.
+        self.refresh_index_charge();
         self.rebuild_adj();
         // The snapshot already holds every restored row: drop their marks and
         // pin the ID reuse floor above restored IDs so sidecar key maps cannot
@@ -275,9 +279,11 @@ impl Graph {
         self.note_checkpoint_id_floor();
         self.clear_dirty_ids();
         self.invalidate_schema_snapshot();
+        self.used_bytes_current.store(true, Ordering::Release);
     }
 
     fn begin_restoring(&self) -> Result<()> {
+        self.used_bytes_current.store(false, Ordering::Release);
         self.write_window.check_restoring()
     }
 

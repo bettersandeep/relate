@@ -19,11 +19,9 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
-use relate_core::NodeId;
 use relate_names::RelTypeId;
 use relate_planner::TwoHopShape;
 
-use super::rebuild::LabelCache;
 use super::{live_version, Graph};
 
 /// Hard upper bound on entries retained in [`TwoHopTable`]. Covers realistic
@@ -227,50 +225,22 @@ impl TwoHopTable {
         self.accumulate(TwoHopShape::InIn, labels, in_in)
     }
 
-    /// Build a complete [`TwoHopTable`] from the wholesale rebuild's exact
-    /// per-`(node, type_id)` out-degree and in-degree maps.
-    pub(super) fn from_rebuild<'a>(
-        out_parts: impl Iterator<Item = &'a HashMap<(NodeId, RelTypeId), u64>>,
-        in_degrees: &HashMap<(NodeId, RelTypeId), u64>,
-        labels: &LabelCache,
-    ) -> Self {
-        #[derive(Default)]
-        struct NodeDegrees {
-            incoming: Vec<(RelTypeId, u64)>,
-            outgoing: Vec<(RelTypeId, u64)>,
-        }
-        let mut per_node: HashMap<NodeId, NodeDegrees> = HashMap::new();
-        for part in out_parts {
-            for (&(node, type_id), &deg) in part {
-                if deg > 0 {
-                    per_node
-                        .entry(node)
-                        .or_default()
-                        .outgoing
-                        .push((type_id, deg));
+    /// Merge a worker's partial two-hop table into `self`. Truncation is
+    /// sticky in either operand and enforced if the merged key count exceeds
+    /// [`MAX_TWO_HOP_ENTRIES`].
+    pub(super) fn merge(&mut self, part: Self) {
+        match (&*self, part) {
+            (Self::Truncated, _) | (_, Self::Unbuilt) => {}
+            (_, Self::Truncated) => self.mark_truncated(),
+            (Self::Unbuilt, other) => *self = other,
+            (Self::Built(_), Self::Built(entries)) => {
+                for (key, count) in entries {
+                    if self.add_entry(key, count).is_break() {
+                        break;
+                    }
                 }
             }
         }
-        for (&(node, type_id), &deg) in in_degrees {
-            if deg > 0 {
-                per_node
-                    .entry(node)
-                    .or_default()
-                    .incoming
-                    .push((type_id, deg));
-            }
-        }
-        let mut table = Self::new_built();
-        for (node, degs) in &per_node {
-            let node_labels = labels.get(*node);
-            if table
-                .record_node(node_labels, &degs.incoming, &degs.outgoing)
-                .is_break()
-            {
-                break;
-            }
-        }
-        table
     }
 }
 

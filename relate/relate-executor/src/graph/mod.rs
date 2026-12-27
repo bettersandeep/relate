@@ -1,6 +1,6 @@
 use relate_core::atomic64::{AtomicI64, AtomicU64};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -233,6 +233,15 @@ impl Graph {
                     .map(|v| v.live.label_ids(&self.interner).to_vec())
             })
             .unwrap_or_default()
+    }
+
+    /// A node's current live interned label-set id (`LabelSetId(0)` when
+    /// absent or unlabeled) without allocating a `Vec<LabelId>`.
+    pub(in crate::graph) fn live_label_set_id(&self, node: NodeId) -> relate_names::LabelSetId {
+        self.nodes
+            .get(&node)
+            .and_then(|vers| vers.live().map(|v| v.live.labels))
+            .unwrap_or(relate_names::LabelSetId::from_raw(0))
     }
 }
 
@@ -514,6 +523,11 @@ pub struct Graph {
     deferred_gc: DeferredGc,
     /// Live graph + index logical bytes (ADR-0042).
     used_bytes: AtomicU64,
+    /// Set by `finish_restore` once `recompute_used` finishes with the
+    /// restored `index_charge`; cleared on any subsequent write, replay,
+    /// restore, or incremental charge so an immediate `rebuild_indexes`
+    /// skips a redundant second full-graph `recompute_used` walk.
+    used_bytes_current: AtomicBool,
 }
 
 impl Default for Graph {
@@ -557,6 +571,7 @@ impl Default for Graph {
             recycling: IdRecycling::default(),
             deferred_gc: DeferredGc::default(),
             used_bytes: AtomicU64::new(0),
+            used_bytes_current: AtomicBool::new(false),
         }
     }
 }

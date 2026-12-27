@@ -362,19 +362,32 @@ impl Graph {
             }
         });
         // ADR-0439: the committed constraint-key map rebuilds wholesale from
-        // the live graph on open, checkpoint restore, and abort — like
+        // the live graph on open, checkpoint restore, and abort - like
         // `label_counts`, and with replay-installed duplicates carried
-        // forward. Its charge is re-tallied by `recompute_used` below.
+        // forward. Track its delta so a clean `finish_restore` ->
+        // `rebuild_indexes` pair can adjust `used_bytes` in O(1) without a
+        // redundant second full-graph `recompute_used` walk.
+        let ck_before = self.constraint_keys_structure_bytes();
         self.rebuild_constraint_keys();
+        let ck_after = self.constraint_keys_structure_bytes();
         // Equality, prefix, trigram, and point postings follow catalog
         // indexes. `rebuild_declared_indexes` refills the pairs named by
         // TEXT / RANGE / POINT; anything else stays a scan.
         self.rebuild_declared_indexes();
         self.restore_declared_reads(carried_reads);
         // Checkpoint restore installs `index_details` without going through
-        // `apply_redo`, so the charge cache is still empty until here.
+        // `apply_redo`, so `refresh_index_charge` ensures the charge cache is
+        // up to date.
+        let charge_before = self.index_charge();
         self.refresh_index_charge();
-        self.recompute_used();
+        let charge_after = self.index_charge();
+        if self.used_bytes_current.swap(false, Ordering::AcqRel)
+            && charge_before.as_ref() == charge_after.as_ref()
+        {
+            self.charge(ck_after as i64 - ck_before as i64);
+        } else {
+            self.recompute_used();
+        }
     }
 
     pub(super) fn label_index_drop_unused_sets(

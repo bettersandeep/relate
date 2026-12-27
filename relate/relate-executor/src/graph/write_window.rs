@@ -306,6 +306,7 @@ impl Graph {
     /// Returns `Execution` if `write_ts` is the unsupported sentinel.
     pub fn begin_write_at(&self, write_ts: u64) -> Result<()> {
         self.write_window.begin_write(write_ts)?;
+        self.used_bytes_current.store(false, Ordering::Release);
         self.write_epoch.fetch_add(1, Ordering::Release);
         self.reset_stats();
         Ok(())
@@ -313,6 +314,7 @@ impl Graph {
 
     pub(super) fn begin_replay(&self, commit_ts: u64) -> Result<()> {
         self.write_window.begin_replay(commit_ts)?;
+        self.used_bytes_current.store(false, Ordering::Release);
         self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -383,11 +385,14 @@ impl Graph {
     }
 
     pub(super) fn abort_write_at(&self, ts: u64) {
+        self.used_bytes_current.store(false, Ordering::Release);
         self.nodes.retain(|_, vers| vers.abort(ts));
         self.rels.retain(|_, vers| vers.abort(ts));
         // An aborted write never reaches the attached store's feed.
         self.attached_store.clear();
-        self.rebuild_adj();
+        // `rebuild_indexes` below runs the single `recompute_used` pass once
+        // adjacency, property counts, and constraint keys are all rebuilt.
+        self.rebuild_adj_inner(false);
         // ADR-0864: the aborted window's ops moved the property counts too.
         self.rebuild_property_counts();
         self.rebuild_indexes();

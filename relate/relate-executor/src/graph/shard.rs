@@ -143,6 +143,40 @@ pub(super) fn run_shards<R: Send>(
     results
 }
 
+/// Run `f` over disjoint dense ranges of `span` (plus an `include_overflow`
+/// flag set on the last worker) on the shared load pool, returning results in
+/// worker order. Mirrors [`run_shards`] so node-range phases share the same
+/// pool and test instrumentation (`SHARD_THREADS`).
+pub(super) fn run_node_ranges<R: Send>(
+    span: usize,
+    f: impl Fn(std::ops::Range<usize>, bool) -> R + Sync,
+) -> Vec<R> {
+    let workers = rebuild_workers(span);
+    let chunk = span.div_ceil(workers);
+    let f = &f;
+    let tasks: Vec<_> = (0..workers)
+        .map(|worker| {
+            let start = (worker * chunk).min(span);
+            let end = ((worker + 1) * chunk).min(span);
+            let include_overflow = worker + 1 == workers;
+            move || {
+                let result = f(start..end, include_overflow);
+                #[cfg(test)]
+                let result = (result, std::thread::current().id());
+                result
+            }
+        })
+        .collect();
+    let results = run_load_tasks(tasks);
+    #[cfg(test)]
+    let results = {
+        let (results, threads): (Vec<R>, Vec<_>) = results.into_iter().unzip();
+        SHARD_THREADS.with(|ran| ran.borrow_mut().push(threads));
+        results
+    };
+    results
+}
+
 #[cfg(test)]
 thread_local! {
     /// The worker count a test pins. The only way a unit test reaches the

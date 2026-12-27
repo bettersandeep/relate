@@ -250,7 +250,7 @@ impl Graph {
             // far node has its cache entry (the invariant the expect
             // states).
             for inc in &far_incidents {
-                let far = far_labels.get(inc.far);
+                let far = far_labels.get(&self.interner, inc.far);
                 let (start_set, end_set) = inc.ordered(mutated_labels, far);
                 charge += Self::charge_pair_cross(pairs, start_set, inc.type_id, end_set, delta);
             }

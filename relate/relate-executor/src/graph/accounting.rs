@@ -354,7 +354,7 @@ impl Graph {
     }
 
     pub(super) fn charge(&self, delta: i64) {
-        // One policy in three stated cases: nothing to apply (routine —
+        // One policy in three stated cases: nothing to apply (routine -
         // `charge(0)` is the no-constrained-tuple-moved call), a plain
         // growth, and a release that is the saturation itself
         // (`saturating_add_signed` floors at zero and takes the delta's
@@ -362,6 +362,7 @@ impl Graph {
         if delta == 0 {
             return;
         }
+        self.used_bytes_current.store(false, Ordering::Release);
         if delta > 0 {
             self.used_bytes.fetch_add(delta as u64, Ordering::Relaxed);
             return;

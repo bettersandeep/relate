@@ -670,7 +670,9 @@ impl Graph {
         // The rel side rides `rebuild_adj`'s materialized `RelRow`s —
         // the same rows `adj_build` installs (both paired rebuild sites
         // pass them on); charges discarded — see the doc's rebuild note.
-        let parts = shard::run_shards(shards, |shard| Self::count_rel_part(rows, labels, shard));
+        let parts = shard::run_shards(shards, |shard| {
+            Self::count_rel_part(&self.interner, rows, labels, shard)
+        });
         // Only the rel side rides the shards, so only its two maps merge —
         // the node walk above owns the label counts and the node total.
         for part in parts {
@@ -684,15 +686,20 @@ impl Graph {
     /// summing. The shard reuses [`Graph::fold_rel_stats`] rather than
     /// re-spelling it, which is why its result is that fold's own two-map
     /// [`RelCounts`] and not a bundle.
-    fn count_rel_part(rows: &[RelRow], labels: &LabelCache, shard: &[usize]) -> RelCounts {
+    fn count_rel_part(
+        interner: &crate::store::Interner,
+        rows: &[RelRow],
+        labels: &LabelCache,
+        shard: &[usize],
+    ) -> RelCounts {
         let mut counts = RelCounts::default();
         for &index in shard {
             let row = &rows[index];
             let _ = Self::fold_rel_stats(
                 &mut counts,
-                labels.get(row.start),
+                labels.get(interner, row.start),
                 row.type_id,
-                labels.get(row.end),
+                labels.get(interner, row.end),
                 row.start == row.end,
                 CountDelta::Add,
             );

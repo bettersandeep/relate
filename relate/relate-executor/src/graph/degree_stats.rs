@@ -16,10 +16,11 @@ use relate_names::RelTypeId;
 use relate_planner::{DegreeDir, DegreeMoments, DirectionalDegreeStats};
 
 use super::count_state::{CountDelta, LabelMutation};
-use super::rebuild::{LabelCache, RelRow};
-use super::shard::{self, ShardPartition};
+use super::id_vec::IdReadGuard;
+use super::shard;
 use super::two_hop_stats::TwoHopTable;
 use super::Graph;
+use crate::adjacency::{ArenaReadGuard, TypedAdj};
 
 /// Per-direction degree statistics for one `(label, rel_type)` pair:
 /// log2-bucketed degree histogram, maximum observed degree, and exact 2nd
@@ -169,12 +170,6 @@ impl std::ops::Deref for DegreeHistograms {
         &self.0
     }
 }
-
-type RebuildPart = (
-    DegreeHistograms,
-    HashMap<(NodeId, RelTypeId), u64>,
-    HashMap<(NodeId, RelTypeId), u64>,
-);
 
 impl Graph {
     /// The histogram's bucket count (LABS-311: one constant, consulted at
@@ -549,63 +544,103 @@ impl Graph {
 
     /// The degree-stats half of the wholesale rebuild: recomputes both
     /// outgoing and incoming histograms, max degrees, exact 2nd moments, and
-    /// the bounded exact two-hop (Markov-2) table from the materialized live
-    /// [`RelRow`]s in a single sharded pass.
-    pub(super) fn rebuild_degree_stats(
-        &self,
-        rows: &[RelRow],
-        labels: &LabelCache,
-        shards: &mut ShardPartition,
-    ) {
-        let parts = shard::run_shards(shards, |shard| {
-            Self::degree_histogram_part(rows, labels, shard)
+    /// the bounded exact two-hop (Markov-2) table in a single parallel pass
+    /// over dense `self.nodes` ranges reading directly from the just-built
+    /// adjacency (`out_adj`/`in_adj` + `sealed_out`/`sealed_in`). Each worker
+    /// returns only the small vocabulary-bounded `DegreeHistograms` and
+    /// `TwoHopTable`, eliminating all per-node and per-edge temporary maps.
+    pub(super) fn rebuild_degree_stats(&self) {
+        let span = self.nodes.span();
+        let parts = shard::run_node_ranges(span, |range, include_overflow| {
+            self.degree_and_two_hop_range(range, include_overflow)
         });
         let mut histograms = DegreeHistograms::default();
-        let mut in_degrees: HashMap<(NodeId, RelTypeId), u64> = HashMap::new();
-        let mut out_parts = Vec::with_capacity(parts.len());
-        for (part_hists, part_out, part_in) in parts {
+        let mut two_hop = TwoHopTable::new_built();
+        for (part_hists, part_two_hop) in parts {
             histograms.merge(part_hists);
-            for (key, deg) in part_in {
-                *in_degrees.entry(key).or_insert(0) += deg;
-            }
-            out_parts.push(part_out);
+            two_hop.merge(part_two_hop);
         }
-        // Fold complete per-node in-degrees into the histograms now that
-        // partial shard counts for each end node have been summed.
-        for (&(end, type_id), &degree) in &in_degrees {
-            let node_labels = labels.get(end);
-            for &label in node_labels {
-                let slot = histograms.slot((label, type_id), || {});
-                slot.r#in.record_node(degree);
-            }
-        }
-        let two_hop = TwoHopTable::from_rebuild(out_parts.iter(), &in_degrees, labels);
         *self.degree_histograms.lock().unwrap() = histograms;
         *self.two_hop_stats.lock().unwrap() = two_hop;
     }
 
-    /// One shard's share of the rebuild: complete per-(start, type) out-degrees
-    /// (folded immediately into out-side histograms) plus partial per-(end,
-    /// type) in-degrees (merged across shards by [`Graph::rebuild_degree_stats`]).
-    fn degree_histogram_part(rows: &[RelRow], labels: &LabelCache, shard: &[usize]) -> RebuildPart {
-        let mut out_degrees: HashMap<(NodeId, RelTypeId), u64> = HashMap::new();
-        let mut in_degrees: HashMap<(NodeId, RelTypeId), u64> = HashMap::new();
-        for &index in shard {
-            let row = &rows[index];
-            *out_degrees.entry((row.start, row.type_id)).or_insert(0) += 1;
-            *in_degrees.entry((row.end, row.type_id)).or_insert(0) += 1;
-        }
+    /// One worker's share of the node-range rebuild: walks its assigned dense
+    /// slice (plus overflow on the final worker) with one batched read guard
+    /// per adjacency store, reusing two small per-worker degree buffers.
+    fn degree_and_two_hop_range(
+        &self,
+        range: std::ops::Range<usize>,
+        include_overflow: bool,
+    ) -> (DegreeHistograms, TwoHopTable) {
+        let out_delta = self.out_adj.read_guard();
+        let out_sealed = self.sealed_out.read_guard();
+        let in_delta = self.in_adj.read_guard();
+        let in_sealed = self.sealed_in.read_guard();
         let mut histograms = DegreeHistograms::default();
-        for (&(start, type_id), &degree) in &out_degrees {
-            let node_labels = labels.get(start);
-            for &label in node_labels {
-                // Uncharged on purpose: the caller's tail runs
-                // `recompute_used`, which retallies the entry charges
-                // wholesale — charging here would double-count.
-                let slot = histograms.slot((label, type_id), || {});
-                slot.out.record_node(degree);
+        let mut two_hop = TwoHopTable::new_built();
+        let mut out_degs: Vec<(RelTypeId, u64)> = Vec::new();
+        let mut in_degs: Vec<(RelTypeId, u64)> = Vec::new();
+
+        let mut visit = |node: NodeId, vers: &super::Chain<super::LiveNode>| {
+            let Some(ver) = super::live_version(vers) else {
+                return;
+            };
+            Self::fill_side_degrees(&out_delta, &out_sealed, node, &mut out_degs);
+            Self::fill_side_degrees(&in_delta, &in_sealed, node, &mut in_degs);
+            if out_degs.is_empty() && in_degs.is_empty() {
+                return;
+            }
+            let node_labels = self.interner.label_set_ids(ver.live.labels);
+            if !node_labels.is_empty() {
+                for &(type_id, degree) in &out_degs {
+                    for &label in node_labels {
+                        // Uncharged on purpose: the caller's tail runs
+                        // `recompute_used`, which retallies entry charges wholesale.
+                        let slot = histograms.slot((label, type_id), || {});
+                        slot.out.record_node(degree);
+                    }
+                }
+                for &(type_id, degree) in &in_degs {
+                    for &label in node_labels {
+                        let slot = histograms.slot((label, type_id), || {});
+                        slot.r#in.record_node(degree);
+                    }
+                }
+            }
+            let _ = two_hop.record_node(node_labels, &in_degs, &out_degs);
+        };
+
+        self.nodes.for_each_dense(range, &mut visit);
+        if include_overflow {
+            self.nodes.for_each_overflow(&mut visit);
+        }
+        (histograms, two_hop)
+    }
+
+    /// Populate `out` with `(type_id, degree)` pairs for `node` across both
+    /// delta and sealed adjacency tiers under pre-acquired read guards.
+    fn fill_side_degrees(
+        delta: &IdReadGuard<'_, TypedAdj>,
+        sealed: &ArenaReadGuard<'_>,
+        node: NodeId,
+        out: &mut Vec<(RelTypeId, u64)>,
+    ) {
+        out.clear();
+        if let Some(adj) = delta.get(&node) {
+            for chunk in &adj.chunks {
+                let deg = chunk.hops.len() as u64;
+                if deg > 0 {
+                    out.push((chunk.type_id, deg));
+                }
             }
         }
-        (histograms, out_degrees, in_degrees)
+        sealed.for_each_live_entry(node, |type_id, hops| {
+            let deg = hops as u64;
+            if let Some(existing) = out.iter_mut().find(|(t, _)| *t == type_id) {
+                existing.1 += deg;
+            } else {
+                out.push((type_id, deg));
+            }
+        });
     }
 }
