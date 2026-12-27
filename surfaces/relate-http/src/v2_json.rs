@@ -106,6 +106,7 @@ fn tagged(tag: &str, value: Json) -> Json {
 /// than fabricating a bare numeric id that `elementId()` disagrees with.
 /// The reply refuses such a row before its writer starts
 /// ([`carries_entity`]); this error is the encoder's own defence.
+#[cfg(test)]
 pub(crate) fn v2_value_json(value: &CypherValue, form: Form) -> relate::Result<Json> {
     v2_value_json_at(value, form, 0)
 }
@@ -503,10 +504,9 @@ impl Serialize for RowView<'_> {
     }
 }
 
-/// One cell as a v2-encoded value: serializes scalars directly via
-/// [`serde::Serialize`] without converting to [`CypherValue`] or allocating
-/// an intermediate [`serde_json::Value`] DOM, falling back to [`v2_value_json`]
-/// for non-scalars.
+/// One cell as a v2-encoded value: serializes all [`relate::Value`] variants
+/// directly via [`serde::Serialize`] without converting to [`CypherValue`] or
+/// allocating an intermediate [`serde_json::Value`] DOM.
 pub(crate) struct CellView<'a> {
     pub(crate) value: &'a relate::Value,
     pub(crate) form: Form,
@@ -514,29 +514,43 @@ pub(crate) struct CellView<'a> {
 
 impl Serialize for CellView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CellViewAt {
+            value: self.value,
+            form: self.form,
+            depth: 0,
+        }
+        .serialize(serializer)
+    }
+}
+
+struct CellViewAt<'a> {
+    value: &'a relate::Value,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for CellViewAt<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use relate::Value as V;
+
         match self.value {
-            relate::Value::Null => {
-                if self.form.typed() {
-                    serialize_tagged(serializer, "Null", &())
-                } else {
-                    serializer.serialize_unit()
-                }
-            }
-            relate::Value::Bool(b) => {
+            V::Null => serialize_null(serializer, self.form),
+            V::Bool(b) => {
                 if self.form.typed() {
                     serialize_tagged(serializer, "Boolean", b)
                 } else {
                     serializer.serialize_bool(*b)
                 }
             }
-            relate::Value::Int(i) => {
+            V::Int(i) => {
                 if self.form.typed() {
-                    serialize_tagged(serializer, "Integer", &i.to_string())
+                    let mut buf = [0u8; 20];
+                    serialize_tagged(serializer, "Integer", format_i64_stack(*i, &mut buf))
                 } else {
                     serializer.serialize_i64(*i)
                 }
             }
-            relate::Value::Float(f) => {
+            V::Float(f) => {
                 if self.form.typed() {
                     serialize_tagged(serializer, "Float", &float_text(*f))
                 } else if let Some(non_finite) = relate_model::value::non_finite_float_text_of(*f) {
@@ -545,19 +559,600 @@ impl Serialize for CellView<'_> {
                     serializer.serialize_f64(*f)
                 }
             }
-            relate::Value::String(s) => {
+            V::String(s) => {
                 if self.form.typed() {
                     serialize_tagged(serializer, "String", s.as_ref())
                 } else {
                     serializer.serialize_str(s)
                 }
             }
-            other => {
-                let encoded = v2_value_json(&relate::value_to_cypher(other), self.form)
-                    .map_err(serde::ser::Error::custom)?;
-                encoded.serialize(serializer)
+            V::Uuid(u) => {
+                let mut buf = [0u8; 36];
+                let text = format_uuid_stack(*u, &mut buf);
+                if self.form.typed() {
+                    serialize_tagged(serializer, "UUID", text)
+                } else {
+                    serializer.serialize_str(text)
+                }
+            }
+            V::Bytes(b) => {
+                let text = relate_model::bytes_to_base64(b);
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Base64", &text)
+                } else {
+                    serializer.serialize_str(&text)
+                }
+            }
+            V::Point(p) => {
+                let text = relate_model::point::ewkt(p);
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Point", &text)
+                } else {
+                    serializer.serialize_str(&text)
+                }
+            }
+            V::Temporal(_) => {
+                let cypher = relate::value_to_cypher(self.value);
+                serialize_temporal_cypher(serializer, &cypher, self.form, self.depth)
+            }
+            V::List(items) => {
+                let Some(next) = relate::next_depth(self.depth) else {
+                    return serialize_null(serializer, self.form);
+                };
+                let view = ListView {
+                    items,
+                    form: self.form,
+                    depth: next,
+                };
+                if self.form.typed() {
+                    serialize_tagged(serializer, "List", &view)
+                } else {
+                    view.serialize(serializer)
+                }
+            }
+            V::Map(map) => {
+                let Some(next) = relate::next_depth(self.depth) else {
+                    return serialize_null(serializer, self.form);
+                };
+                let view = ValueMapView {
+                    map,
+                    form: self.form,
+                    depth: next,
+                };
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Map", &view)
+                } else {
+                    view.serialize(serializer)
+                }
+            }
+            V::Node(node) => {
+                let Some(next) = relate::next_depth(self.depth) else {
+                    return serialize_null(serializer, self.form);
+                };
+                let view = NodeView {
+                    node,
+                    form: self.form,
+                    depth: next,
+                };
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Node", &view)
+                } else {
+                    view.serialize(serializer)
+                }
+            }
+            V::Relationship(rel) => {
+                let Some(next) = relate::next_depth(self.depth) else {
+                    return serialize_null(serializer, self.form);
+                };
+                let view = RelView {
+                    rel,
+                    form: self.form,
+                    depth: next,
+                };
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Relationship", &view)
+                } else {
+                    view.serialize(serializer)
+                }
+            }
+            V::Path(path) => {
+                let Some(next) = relate::next_depth(self.depth) else {
+                    return serialize_null(serializer, self.form);
+                };
+                let view = PathView {
+                    path,
+                    form: self.form,
+                    child_depth: next,
+                };
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Path", &view)
+                } else {
+                    view.serialize(serializer)
+                }
+            }
+            V::Vector { coord, coords } => {
+                if relate::next_depth(self.depth).is_none() {
+                    return serializer.serialize_unit();
+                }
+                if self.form.typed() {
+                    serialize_tagged(serializer, "Vector", &TypedVectorView { coord, coords })
+                } else {
+                    PlainVectorView { coords }.serialize(serializer)
+                }
             }
         }
+    }
+}
+
+fn serialize_null<S: Serializer>(serializer: S, form: Form) -> Result<S::Ok, S::Error> {
+    if form.typed() {
+        serialize_tagged(serializer, "Null", &())
+    } else {
+        serializer.serialize_unit()
+    }
+}
+
+fn serialize_temporal_cypher<S: Serializer>(
+    serializer: S,
+    cypher: &CypherValue,
+    form: Form,
+    depth: u32,
+) -> Result<S::Ok, S::Error> {
+    let tag = match cypher {
+        CypherValue::Str(s) => {
+            return if form.typed() {
+                serialize_tagged(serializer, "String", s.as_str())
+            } else {
+                serializer.serialize_str(s)
+            };
+        }
+        CypherValue::Date(_) => "Date",
+        CypherValue::LocalDateTime(_) => "LocalDateTime",
+        CypherValue::DateTime(_, zone) => {
+            if zone.is_some() {
+                "ZonedDateTime"
+            } else {
+                "OffsetDateTime"
+            }
+        }
+        CypherValue::Time(_, offset) => {
+            if offset.is_some() {
+                "Time"
+            } else {
+                "LocalTime"
+            }
+        }
+        CypherValue::Duration(_) => "Duration",
+        other => {
+            let encoded =
+                v2_value_json_at(other, form, depth).map_err(serde::ser::Error::custom)?;
+            return encoded.serialize(serializer);
+        }
+    };
+    let text = cypher.to_string();
+    if form.typed() {
+        serialize_tagged(serializer, tag, &text)
+    } else {
+        serializer.serialize_str(&text)
+    }
+}
+
+/// Format an `i64` in base 10 into a 20-byte stack buffer with zero heap
+/// allocations (`i64::MIN` is 20 bytes: `"-9223372036854775808"`).
+fn format_i64_stack(value: i64, buf: &mut [u8; 20]) -> &str {
+    let negative = value < 0;
+    let mut mag = value.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ASCII digits are valid UTF-8")
+}
+
+/// Format a 128-bit UUID as canonical lowercase hyphenated 8-4-4-4-12 text
+/// into a 36-byte stack buffer with zero heap allocations.
+fn format_uuid_stack(u: u128, buf: &mut [u8; 36]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pos = 0;
+    for nibble_idx in (0..32).rev() {
+        if pos == 8 || pos == 13 || pos == 18 || pos == 23 {
+            buf[pos] = b'-';
+            pos += 1;
+        }
+        let nibble = ((u >> (nibble_idx * 4)) & 0xf) as usize;
+        buf[pos] = HEX[nibble];
+        pos += 1;
+    }
+    std::str::from_utf8(buf).expect("UUID hex and hyphens are valid UTF-8")
+}
+
+/// Format an ADR-0554 element id (`4:<segment>:n<id>` / `5:<segment>:r<id>`)
+/// into a stack buffer when it fits, avoiding a per-entity `String` allocation.
+fn format_element_id_stack<'a>(
+    id: i64,
+    namespace: Option<Namespace>,
+    kind: ElementKind,
+    buf: &'a mut [u8; 64],
+) -> relate::Result<Option<&'a str>> {
+    let Some(namespace) = namespace else {
+        return Err(Error::internal("plan arguments carry no entities"));
+    };
+    let Some(segment) = namespace.element_id_segment() else {
+        return Err(missing_element_id_error());
+    };
+    let mut num_buf = [0u8; 20];
+    let num = format_i64_stack(id, &mut num_buf).as_bytes();
+    let seg = segment.as_bytes();
+    let total = 2 + seg.len() + 2 + num.len();
+    if total > buf.len() {
+        return Ok(None);
+    }
+    let (kind_digit, entity_prefix) = match kind {
+        ElementKind::Node => (b'4', b'n'),
+        ElementKind::Rel => (b'5', b'r'),
+    };
+    buf[0] = kind_digit;
+    buf[1] = b':';
+    buf[2..2 + seg.len()].copy_from_slice(seg);
+    buf[2 + seg.len()] = b':';
+    buf[3 + seg.len()] = entity_prefix;
+    buf[4 + seg.len()..total].copy_from_slice(num);
+    Ok(Some(
+        std::str::from_utf8(&buf[..total]).expect("element id is valid UTF-8"),
+    ))
+}
+
+struct ListView<'a> {
+    items: &'a [relate::Value],
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for ListView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+        for item in self.items {
+            seq.serialize_element(&CellViewAt {
+                value: item,
+                form: self.form,
+                depth: self.depth,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct ValueMapView<'a> {
+    map: &'a relate::ValueMap,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for ValueMapView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.map.len()))?;
+        for (k, v) in self.map.iter() {
+            map.serialize_entry(
+                k,
+                &CellViewAt {
+                    value: v,
+                    form: self.form,
+                    depth: self.depth,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+struct PropertyMapView<'a> {
+    props: &'a relate::PropertyMap,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for PropertyMapView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.props.len()))?;
+        for (k, v) in self.props.iter() {
+            map.serialize_entry(
+                k,
+                &CellViewAt {
+                    value: v,
+                    form: self.form,
+                    depth: self.depth,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+struct NodeView<'a> {
+    node: &'a relate::Node,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for NodeView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut id_buf = [0u8; 64];
+        let stack_id = format_element_id_stack(
+            self.node.id,
+            self.form.namespace,
+            ElementKind::Node,
+            &mut id_buf,
+        )
+        .map_err(serde::ser::Error::custom)?;
+        let owned_id;
+        let el_id = match stack_id {
+            Some(s) => s,
+            None => {
+                owned_id = element_id(self.node.id, self.form.namespace, ElementKind::Node)
+                    .map_err(serde::ser::Error::custom)?;
+                &owned_id
+            }
+        };
+        let (id_key, labels_key, properties_key) = if self.form.typed() {
+            ("_element_id", "_labels", "_properties")
+        } else {
+            ("elementId", "labels", "properties")
+        };
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry(id_key, el_id)?;
+        map.serialize_entry(labels_key, self.node.labels())?;
+        map.serialize_entry(
+            properties_key,
+            &PropertyMapView {
+                props: self.node.properties(),
+                form: self.form,
+                depth: self.depth,
+            },
+        )?;
+        map.end()
+    }
+}
+
+struct RelView<'a> {
+    rel: &'a relate::Relationship,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for RelView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut rel_buf = [0u8; 64];
+        let mut start_buf = [0u8; 64];
+        let mut end_buf = [0u8; 64];
+        let stack_rel = format_element_id_stack(
+            self.rel.id,
+            self.form.namespace,
+            ElementKind::Rel,
+            &mut rel_buf,
+        )
+        .map_err(serde::ser::Error::custom)?;
+        let stack_start = format_element_id_stack(
+            self.rel.start,
+            self.form.namespace,
+            ElementKind::Node,
+            &mut start_buf,
+        )
+        .map_err(serde::ser::Error::custom)?;
+        let stack_end = format_element_id_stack(
+            self.rel.end,
+            self.form.namespace,
+            ElementKind::Node,
+            &mut end_buf,
+        )
+        .map_err(serde::ser::Error::custom)?;
+
+        let owned_rel;
+        let rel_id = match stack_rel {
+            Some(s) => s,
+            None => {
+                owned_rel = element_id(self.rel.id, self.form.namespace, ElementKind::Rel)
+                    .map_err(serde::ser::Error::custom)?;
+                &owned_rel
+            }
+        };
+        let owned_start;
+        let start_id = match stack_start {
+            Some(s) => s,
+            None => {
+                owned_start = element_id(self.rel.start, self.form.namespace, ElementKind::Node)
+                    .map_err(serde::ser::Error::custom)?;
+                &owned_start
+            }
+        };
+        let owned_end;
+        let end_id = match stack_end {
+            Some(s) => s,
+            None => {
+                owned_end = element_id(self.rel.end, self.form.namespace, ElementKind::Node)
+                    .map_err(serde::ser::Error::custom)?;
+                &owned_end
+            }
+        };
+
+        let (id_key, start_key, end_key, type_key, properties_key) = if self.form.typed() {
+            (
+                "_element_id",
+                "_start_node_element_id",
+                "_end_node_element_id",
+                "_type",
+                "_properties",
+            )
+        } else {
+            (
+                "elementId",
+                "startNodeElementId",
+                "endNodeElementId",
+                "type",
+                "properties",
+            )
+        };
+        let mut map = serializer.serialize_map(Some(5))?;
+        map.serialize_entry(id_key, rel_id)?;
+        map.serialize_entry(start_key, start_id)?;
+        map.serialize_entry(end_key, end_id)?;
+        map.serialize_entry(type_key, self.rel.rel_type())?;
+        map.serialize_entry(
+            properties_key,
+            &PropertyMapView {
+                props: self.rel.properties(),
+                form: self.form,
+                depth: self.depth,
+            },
+        )?;
+        map.end()
+    }
+}
+
+struct PathNodeView<'a> {
+    node: &'a relate::Node,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for PathNodeView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let view = NodeView {
+            node: self.node,
+            form: self.form,
+            depth: self.depth,
+        };
+        if self.form.typed() {
+            serialize_tagged(serializer, "Node", &view)
+        } else {
+            view.serialize(serializer)
+        }
+    }
+}
+
+struct PathRelView<'a> {
+    rel: &'a relate::Relationship,
+    form: Form,
+    depth: u32,
+}
+
+impl Serialize for PathRelView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let view = RelView {
+            rel: self.rel,
+            form: self.form,
+            depth: self.depth,
+        };
+        if self.form.typed() {
+            serialize_tagged(serializer, "Relationship", &view)
+        } else {
+            view.serialize(serializer)
+        }
+    }
+}
+
+struct PathView<'a> {
+    path: &'a relate::Path,
+    form: Form,
+    child_depth: u32,
+}
+
+impl Serialize for PathView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq =
+            serializer.serialize_seq(Some(self.path.nodes.len() + self.path.rels.len()))?;
+        for (i, node) in self.path.nodes.iter().enumerate() {
+            seq.serialize_element(&PathNodeView {
+                node,
+                form: self.form,
+                depth: self.child_depth,
+            })?;
+            if let Some(rel) = self.path.rels.get(i) {
+                seq.serialize_element(&PathRelView {
+                    rel,
+                    form: self.form,
+                    depth: self.child_depth,
+                })?;
+            }
+        }
+        seq.end()
+    }
+}
+
+struct TypedVectorView<'a> {
+    coord: &'a relate_model::VectorCoordKind,
+    coords: &'a relate_model::VectorCoords,
+}
+
+impl Serialize for TypedVectorView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("coordinatesType", vector_coord_name(self.coord))?;
+        map.serialize_entry(
+            "coordinates",
+            &TypedVectorCoordsView {
+                coords: self.coords,
+            },
+        )?;
+        map.end()
+    }
+}
+
+struct TypedVectorCoordsView<'a> {
+    coords: &'a relate_model::VectorCoords,
+}
+
+impl Serialize for TypedVectorCoordsView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.coords.len()))?;
+        for coord in self.coords.iter() {
+            match coord {
+                Coord::I(n) => {
+                    let mut buf = [0u8; 20];
+                    seq.serialize_element(format_i64_stack(n, &mut buf))?;
+                }
+                Coord::F(f) => {
+                    seq.serialize_element(&float_text(f))?;
+                }
+            }
+        }
+        seq.end()
+    }
+}
+
+struct PlainVectorView<'a> {
+    coords: &'a relate_model::VectorCoords,
+}
+
+impl Serialize for PlainVectorView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.coords.len()))?;
+        for coord in self.coords.iter() {
+            match coord {
+                Coord::I(n) => seq.serialize_element(&n)?,
+                Coord::F(f) => {
+                    if let Some(non_finite) = relate_model::value::non_finite_float_text_of(f) {
+                        seq.serialize_element(non_finite)?;
+                    } else {
+                        seq.serialize_element(&f)?;
+                    }
+                }
+            }
+        }
+        seq.end()
     }
 }
 
@@ -581,7 +1176,51 @@ mod tests {
 
     #[test]
     fn cell_view_matches_v2_value_json_differentially() {
-        let test_values = vec![
+        let mut props = relate::PropertyMap::new();
+        props.insert("name".into(), relate::Value::String(Arc::from("Alice")));
+        props.insert("age".into(), relate::Value::Int(30));
+        props.insert("score".into(), relate::Value::Float(99.5));
+        props.insert("active".into(), relate::Value::Bool(true));
+        props.insert("empty".into(), relate::Value::Null);
+        let props = Arc::new(props);
+
+        let node1 = relate::Node::new(
+            1,
+            Arc::new(vec!["Person".into(), "Employee".into()]),
+            Arc::clone(&props),
+        );
+        let node2 = relate::Node::new(
+            2,
+            Arc::new(Vec::new()),
+            Arc::new(relate::PropertyMap::new()),
+        );
+        let rel1 = relate::Relationship::new(10, 1, 2, "KNOWS".into(), Arc::clone(&props));
+        let path = relate::Path {
+            nodes: vec![node1.clone(), node2.clone()],
+            rels: vec![rel1.clone()],
+        };
+
+        let mut small_map = relate::ValueMap::new();
+        small_map.insert("a".into(), relate::Value::Int(1));
+        small_map.insert("b".into(), relate::Value::Node(Arc::new(node1.clone())));
+
+        let mut large_map = relate::ValueMap::new();
+        for i in 0..20 {
+            large_map.insert(format!("k{i:02}"), relate::Value::Int(i));
+        }
+
+        let db = relate::Database::open(":memory:").unwrap();
+        let mut conn = db.connect().unwrap();
+        let temporal_query = conn
+            .query(
+                "RETURN date('2025-05-01'), localtime('12:30:45.123'), time('12:30:45+02:00'), \
+                 localdatetime('2025-05-01T12:30:45'), datetime('2025-05-01T12:30:45+02:00'), \
+                 datetime('2025-05-01T12:30:45[Europe/Stockholm]'), duration('P1Y2M3DT4H5M6S'), \
+                 point({x: 1.5, y: 2.5}), point({latitude: 59.33, longitude: 18.07, height: 10.0})",
+            )
+            .unwrap();
+
+        let mut test_values = vec![
             relate::Value::Null,
             relate::Value::Bool(true),
             relate::Value::Bool(false),
@@ -603,9 +1242,38 @@ mod tests {
             relate::Value::String(Arc::from("hello world")),
             relate::Value::String(Arc::from("quote: \" and newline: \n and tab: \t")),
             relate::Value::String(Arc::from("unicode: 🦀 and emoji: \u{1F600}")),
-            // Non-scalar fallback check:
-            relate::Value::List(Arc::new(vec![relate::Value::Int(1), relate::Value::Int(2)])),
+            relate::Value::Uuid(0),
+            relate::Value::Uuid(u128::MAX),
+            relate::Value::Uuid(0x0195_3a4b_cdef_7012_89ab_cdef_0123_4567),
+            relate::Value::Bytes(Arc::from(&[][..])),
+            relate::Value::Bytes(Arc::from(&b"hello\x00\xffworld"[..])),
+            relate::Value::List(Arc::new(Vec::new())),
+            relate::Value::List(Arc::new(vec![
+                relate::Value::Int(1),
+                relate::Value::Node(Arc::new(node1.clone())),
+                relate::Value::Relationship(Arc::new(rel1.clone())),
+            ])),
+            relate::Value::Map(Arc::new(relate::ValueMap::new())),
+            relate::Value::Map(Arc::new(small_map)),
+            relate::Value::Map(Arc::new(large_map)),
+            relate::Value::Node(Arc::new(node1)),
+            relate::Value::Node(Arc::new(node2)),
+            relate::Value::Relationship(Arc::new(rel1)),
+            relate::Value::Path(Arc::new(path)),
+            relate::Value::Vector {
+                coord: relate_model::VectorCoordKind::Float64,
+                coords: relate_model::VectorCoords::from_f64(vec![1.0, -2.5, 0.0]),
+            },
+            relate::Value::Vector {
+                coord: relate_model::VectorCoordKind::Int64,
+                coords: relate_model::VectorCoords::from_int(vec![i64::MIN, 0, 42, i64::MAX]),
+            },
+            relate::Value::Vector {
+                coord: relate_model::VectorCoordKind::Float32,
+                coords: relate_model::VectorCoords::from_f32(Vec::new()),
+            },
         ];
+        test_values.extend(temporal_query.rows[0].iter().cloned());
 
         for media_type in [ResponseMediaType::Json, ResponseMediaType::Neo4jQuery] {
             let form = Form {

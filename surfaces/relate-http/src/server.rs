@@ -223,7 +223,7 @@ fn write_reply(
         ),
         ReplyEncodingPolicy::Negotiated(accept_encoding) => {
             content_encoding::push_vary(&mut extra_headers);
-            (accept_encoding, stream::count_json(&body)?)
+            (accept_encoding, stream::count_reply_body(&body)?)
         }
     };
     match framed {

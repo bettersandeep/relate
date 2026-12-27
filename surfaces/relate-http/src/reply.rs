@@ -168,12 +168,13 @@ pub(crate) fn collected(
 }
 
 /// A finished statement's collected reply whose `data.values` rows were
-/// already serialized into valid raw JSON during the streaming threshold check.
+/// already serialized into valid raw JSON array bytes during the streaming
+/// threshold check.
 pub(crate) fn collected_raw(
     result: QueryResult,
     include_counters: bool,
     media_type: ResponseMediaType,
-    raw_values: Box<serde_json::value::RawValue>,
+    raw_values: Vec<u8>,
 ) -> Reply {
     let mut members = match success_tail(&result, include_counters, media_type) {
         Ok(members) => members,

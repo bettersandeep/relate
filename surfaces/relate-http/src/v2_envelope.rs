@@ -15,6 +15,8 @@
 //! replaced in place, a missing key is appended. This module is the wire shape
 //! only — `crate::stream` owns the framing that carries it.
 
+use std::io::Write;
+
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value as Json;
@@ -39,6 +41,15 @@ impl From<Json> for Member {
     }
 }
 
+impl Member {
+    fn write_json(&self, out: &mut impl Write) -> serde_json::Result<()> {
+        match self {
+            Member::Json(value) => serde_json::to_writer(out, value),
+            Member::Data(data) => data.write_json(out),
+        }
+    }
+}
+
 impl Serialize for Member {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -51,9 +62,9 @@ impl Serialize for Member {
 /// The success envelope's `data` object (ADR-0386 §3): `fields`, then
 /// `values`. The rows are either the engine's materialized values, encoded per
 /// value inside [`Serialize`], so the transient JSON a row needs lives for
-/// that row alone (ADR-0675), or pre-encoded raw JSON values already serialized
-/// during the streaming threshold check. Member order is fixed here — `fields` first —
-/// not by a map's insertion order.
+/// that row alone (ADR-0675), or pre-encoded raw JSON array bytes already
+/// serialized during the streaming threshold check. Member order is fixed here
+/// - `fields` first - not by a map's insertion order.
 pub(crate) struct DataBlock {
     fields: Vec<String>,
     rows: DataRows,
@@ -68,7 +79,8 @@ pub(crate) enum DataRows {
         /// element-id segment has already been refused before the writer starts.
         form: Form,
     },
-    PreEncoded(Box<serde_json::value::RawValue>),
+    /// Valid UTF-8 JSON array bytes (`[...]`) written by [`streamed::rows`].
+    PreEncoded(Vec<u8>),
 }
 
 impl DataBlock {
@@ -79,14 +91,28 @@ impl DataBlock {
         }
     }
 
-    pub(crate) fn pre_encoded(
-        fields: Vec<String>,
-        raw_values: Box<serde_json::value::RawValue>,
-    ) -> Self {
+    pub(crate) fn pre_encoded(fields: Vec<String>, raw_values: Vec<u8>) -> Self {
         Self {
             fields,
             rows: DataRows::PreEncoded(raw_values),
         }
+    }
+
+    fn write_json(&self, out: &mut impl Write) -> serde_json::Result<()> {
+        out.write_all(br#"{"fields":"#)
+            .map_err(serde_json::Error::io)?;
+        serde_json::to_writer(&mut *out, &self.fields)?;
+        out.write_all(br#","values":"#)
+            .map_err(serde_json::Error::io)?;
+        match &self.rows {
+            DataRows::Lazy { rows, form } => {
+                serde_json::to_writer(&mut *out, &RowsView { rows, form: *form })?;
+            }
+            DataRows::PreEncoded(bytes) => {
+                out.write_all(bytes).map_err(serde_json::Error::io)?;
+            }
+        }
+        out.write_all(b"}").map_err(serde_json::Error::io)
     }
 }
 
@@ -98,8 +124,10 @@ impl Serialize for DataBlock {
             DataRows::Lazy { rows, form } => {
                 data.serialize_entry("values", &RowsView { rows, form: *form })?;
             }
-            DataRows::PreEncoded(raw) => {
-                data.serialize_entry("values", raw)?;
+            DataRows::PreEncoded(bytes) => {
+                let raw: Box<serde_json::value::RawValue> =
+                    serde_json::from_slice(bytes).map_err(serde::ser::Error::custom)?;
+                data.serialize_entry("values", &raw)?;
             }
         }
         data.end()
@@ -162,18 +190,13 @@ pub(crate) mod streamed {
         out.write_all(b"}").map_err(serde_json::Error::io)
     }
 
-    /// Wrap comma-separated row JSON bytes written by [`rows`] into a JSON
-    /// array [`serde_json::value::RawValue`] for [`super::DataBlock::pre_encoded`].
-    pub(crate) fn raw_values(
-        mut buffered: Vec<u8>,
-    ) -> relate::Result<Box<serde_json::value::RawValue>> {
-        buffered.reserve(2);
-        buffered.insert(0, b'[');
+    /// Close a `[`-prefixed row buffer written by [`rows`] into a complete JSON
+    /// array byte buffer (`[...]`) for [`super::DataBlock::pre_encoded`] without
+    /// moving bytes or re-parsing JSON.
+    pub(crate) fn finish_values(mut buffered: Vec<u8>) -> Vec<u8> {
+        debug_assert_eq!(buffered.first().copied(), Some(b'['));
         buffered.push(b']');
-        let json = String::from_utf8(buffered)
-            .map_err(|error| relate::Error::internal(format!("invalid UTF-8 in reply: {error}")))?;
-        serde_json::value::RawValue::from_string(json)
-            .map_err(|error| relate::Error::internal(format!("invalid JSON in reply: {error}")))
+        buffered
     }
 }
 
@@ -211,6 +234,20 @@ impl ReplyBody {
             Some((_, existing)) => *existing = value,
             None => self.0.push((key.to_string(), value)),
         }
+    }
+    /// Write the reply body as compact JSON directly to `out`, copying
+    /// [`DataRows::PreEncoded`] bytes straight through without re-parsing them.
+    pub(crate) fn write_json(&self, out: &mut impl Write) -> serde_json::Result<()> {
+        out.write_all(b"{").map_err(serde_json::Error::io)?;
+        for (i, (key, value)) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b",").map_err(serde_json::Error::io)?;
+            }
+            serde_json::to_writer(&mut *out, key)?;
+            out.write_all(b":").map_err(serde_json::Error::io)?;
+            value.write_json(out)?;
+        }
+        out.write_all(b"}").map_err(serde_json::Error::io)
     }
 }
 
@@ -352,13 +389,17 @@ pub(crate) mod tests {
         )]);
         let lazy_json = serde_json::to_string(&lazy).unwrap();
 
-        let raw = serde_json::value::RawValue::from_string(r#"[[42,"x"]]"#.into()).unwrap();
+        let raw = br#"[[42,"x"]]"#.to_vec();
         let pre = ReplyBody::new([(
             "data",
             Member::Data(DataBlock::pre_encoded(vec!["n".into(), "s".into()], raw)),
         )]);
         let pre_json = serde_json::to_string(&pre).unwrap();
+        let mut direct_bytes = Vec::new();
+        pre.write_json(&mut direct_bytes).unwrap();
+        let direct_json = String::from_utf8(direct_bytes).unwrap();
 
         assert_eq!(lazy_json, pre_json);
+        assert_eq!(lazy_json, direct_json);
     }
 }

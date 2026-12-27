@@ -363,6 +363,11 @@ pub fn read_admitted_request(
     gate_head(head, auth, origins, cors, is_public).into_admitted(reader, limits, &mut arm)
 }
 
+/// Initial request-head read buffer size: covers typical HTTP/1.1 request heads
+/// without eagerly allocating and zeroing `MAX_HEADER_BYTES` (64 KiB) on every
+/// request. Grows on demand up to `MAX_HEADER_BYTES`.
+const INITIAL_HEADER_BUF_BYTES: usize = 4 * 1024;
+
 /// Phase 1 of the request read: the request line and headers, parsed by
 /// `httparse` out of a `MAX_HEADER_BYTES`-bounded buffer (ADR-0234).
 /// Returns `Ok(None)` on a clean EOF before any bytes (a client that
@@ -375,11 +380,15 @@ fn read_request_head<F: FnMut(Duration) -> io::Result<()>>(
     reader: &mut BufReader<impl Read>,
     budget: &mut ReadBudget<'_, F>,
 ) -> Result<Option<RequestHead>, AdmissionError> {
-    let mut buf = vec![0u8; MAX_HEADER_BYTES];
+    let mut buf = vec![0u8; INITIAL_HEADER_BUF_BYTES.min(MAX_HEADER_BYTES)];
     let mut filled = 0usize;
     loop {
         if filled == buf.len() {
-            return Err(AdmissionError::TooLarge(Oversize::Head));
+            if buf.len() == MAX_HEADER_BYTES {
+                return Err(AdmissionError::TooLarge(Oversize::Head));
+            }
+            let next_len = (buf.len() * 2).min(MAX_HEADER_BYTES);
+            buf.resize(next_len, 0);
         }
         budget.arm_remaining()?;
         let n = budget.read_count(reader.read(&mut buf[filled..]))?;

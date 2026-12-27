@@ -214,10 +214,12 @@ impl<'a, W: Write> Gate<'a, W> {
         media_type: ResponseMediaType,
         head: Head<'a>,
     ) -> Self {
+        let mut initial_rows = Vec::with_capacity(512);
+        initial_rows.push(b'[');
         Self {
             state: Some(State::Live(Live::Buffering {
                 writer,
-                rows: Rows::new(Vec::new()),
+                rows: Rows::new(initial_rows),
             })),
             columns: Vec::new(),
             namespace,
@@ -257,7 +259,7 @@ impl<'a, W: Write> Gate<'a, W> {
         match live {
             Live::Buffering { writer, mut rows } => {
                 let written = rows.encode(&batch, form);
-                if written.is_ok() && rows.dest.len() >= STREAM_THRESHOLD_BYTES {
+                if written.is_ok() && rows.dest.len() - 1 >= STREAM_THRESHOLD_BYTES {
                     return self.switch(writer, rows);
                 }
                 Live::Buffering { writer, rows }.settle(written)
@@ -287,7 +289,7 @@ impl<'a, W: Write> Gate<'a, W> {
         let mut body = ChunkedBody::new(writer, encoding);
         let written = envelope::open(&mut body, &self.columns)
             .map_err(Failure::from)
-            .and_then(|()| body.write_all(&buffered.dest).map_err(Failure::Io));
+            .and_then(|()| body.write_all(&buffered.dest[1..]).map_err(Failure::Io));
         Live::Streaming(Rows {
             dest: body,
             wrote_row: buffered.wrote_row,
@@ -315,12 +317,9 @@ impl<'a, W: Write> Gate<'a, W> {
                 Ok(buffered_reply(run_error(&error), head.extra_headers))
             }
             State::Live(Live::Buffering { rows, .. }) => {
-                let reply = match outcome.and_then(|result| {
-                    envelope::raw_values(rows.dest).map(|raw_values| {
-                        collected_raw(result, include_counters, media_type, raw_values)
-                    })
-                }) {
-                    Ok(reply) => reply,
+                let raw_values = envelope::finish_values(rows.dest);
+                let reply = match outcome {
+                    Ok(result) => collected_raw(result, include_counters, media_type, raw_values),
                     Err(error) => run_error(&error),
                 };
                 Ok(buffered_reply(reply, head.extra_headers))

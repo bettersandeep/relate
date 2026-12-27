@@ -54,6 +54,11 @@ pub(crate) enum CountedJson {
     Stream,
 }
 
+/// Initial buffer capacity for [`CountingWriter`]: large enough to hold
+/// typical small replies in one allocation without eagerly reserving 64 KiB
+/// on every request.
+const INITIAL_COUNTING_CAPACITY: usize = 4 * 1024;
+
 /// Decide the framing from the uncompressed serialized size, before any head
 /// byte is written (ADR-0386 §2/§5): serialize `body` into a writer bounded
 /// at the largest one-shot size, return those bytes when it fits — they are
@@ -77,6 +82,17 @@ pub(crate) fn count_json<T: Serialize>(body: &T) -> io::Result<CountedJson> {
     }
 }
 
+/// [`count_json`] specialized for [`ReplyBody`]: writes pre-encoded row bytes
+/// directly without re-parsing them through `serde_json::value::RawValue`.
+pub(crate) fn count_reply_body(body: &ReplyBody) -> io::Result<CountedJson> {
+    let mut counted = CountingWriter::new(STREAM_THRESHOLD_BYTES - 1);
+    match (body.write_json(&mut counted), counted.into_counted()) {
+        (Ok(()), counted) => Ok(counted),
+        (Err(error), CountedJson::Stream) if error.is_io() => Ok(CountedJson::Stream),
+        (Err(error), _) => Err(io::Error::other(error)),
+    }
+}
+
 /// Write `body` as RFC 9112 §7.1 chunk frames (ADR-0386 §2/§4). The
 /// serialized bytes pass through a fixed-size [`FRAME_BUFFER_BYTES`] buffer
 /// and any producer write larger than that buffer is sliced by
@@ -94,7 +110,7 @@ pub(crate) fn write_chunked(
     encoding: BodyEncoding,
 ) -> io::Result<()> {
     let mut frames = ChunkedBody::new(&mut *sink, encoding);
-    serde_json::to_writer(&mut frames, body).map_err(io::Error::other)?;
+    body.write_json(&mut frames).map_err(io::Error::other)?;
     frames.finish()
 }
 
@@ -226,12 +242,12 @@ pub(crate) enum CountingWriter {
 }
 
 impl CountingWriter {
-    /// A counting pass bounded at `limit` bytes — the known largest one-shot
-    /// size, reserved up front so the serializer's writes never re-grow the
-    /// buffer.
+    /// A counting pass bounded at `limit` bytes, starting at
+    /// [`INITIAL_COUNTING_CAPACITY`] (capped by `limit`) and growing on demand
+    /// up to `limit` so small replies avoid eagerly allocating 64 KiB.
     pub(crate) fn new(limit: usize) -> Self {
         Self::Within {
-            bytes: Vec::with_capacity(limit),
+            bytes: Vec::with_capacity(limit.min(INITIAL_COUNTING_CAPACITY)),
             limit,
         }
     }
