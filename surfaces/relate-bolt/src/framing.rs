@@ -234,6 +234,9 @@ impl Scan {
         }
         *self = scan;
         pending.drain(..consumed);
+        if pending.is_empty() && pending.capacity() > READ_BYTES {
+            pending.shrink_to(READ_BYTES);
+        }
         match cap_error {
             Some(e) => Err(e),
             None => Ok(framed),

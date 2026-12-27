@@ -318,6 +318,114 @@ fn the_codec_runs_the_cap_on_a_small_stack() {
 /// --ignored stack_cost_probe; done`) and the smallest size that exits 0 is
 /// the per-level frame cost of that platform's debug build times `MAX_DEPTH`.
 #[test]
+fn direct_encode_record_matches_pack_ast_bytes() {
+    let mut props = std::collections::BTreeMap::new();
+    props.insert("name".to_string(), Value::String("alice".into()));
+    props.insert("age".to_string(), Value::Int(42));
+    props.insert("score".to_string(), Value::Float(9.5));
+    props.insert("active".to_string(), Value::Bool(true));
+    props.insert("none".to_string(), Value::Null);
+    let node = relate::Node::new(
+        7,
+        vec!["Person".to_string(), "Admin".to_string()].into(),
+        relate_core::PropertyMap::share(props.clone()),
+    );
+    let rel = relate::Relationship::new(
+        11,
+        7,
+        8,
+        "KNOWS".to_string(),
+        relate_core::PropertyMap::share(props.clone()),
+    );
+    let path = test_path(vec![test_node(1), test_node(2)], vec![test_rel(10, 1, 2)]);
+    let row = vec![
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Int(-17),
+        Value::Int(123456),
+        Value::Float(3.25),
+        Value::String("hello".into()),
+        Value::Bytes(vec![1, 2, 3].into()),
+        Value::Uuid(0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF),
+        Value::List(vec![Value::Int(1), Value::String("x".into())].into()),
+        Value::map(props),
+        Value::Node(node.into()),
+        Value::Relationship(rel.into()),
+        path,
+        Value::Point(Box::new(relate_core::PointValue {
+            srid: 4326,
+            x: 1.5,
+            y: 2.5,
+            z: Some(3.5),
+        })),
+        Value::Temporal(Box::new(relate::Temporal::Duration {
+            months: 1,
+            days: 2,
+            nanos: 3_000_000_004,
+        })),
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Int8,
+            coords: relate_model::VectorCoords::Int(vec![-1, 0, 127].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Int16,
+            coords: relate_model::VectorCoords::Int(vec![-256, 1024].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Int32,
+            coords: relate_model::VectorCoords::Int(vec![-100_000, 100_000].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Int64,
+            coords: relate_model::VectorCoords::Int(vec![i64::MIN, i64::MAX].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Float32,
+            coords: relate_model::VectorCoords::F32(vec![1.5, -2.25].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Float64,
+            coords: relate_model::VectorCoords::F64(vec![1.5, -2.25].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Float32,
+            coords: relate_model::VectorCoords::Int(vec![1, -2].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Float64,
+            coords: relate_model::VectorCoords::Int(vec![3, -4].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::Float16,
+            coords: relate_model::VectorCoords::F16(vec![0x3C00, 0xC000].into()),
+        },
+        Value::Vector {
+            coord: relate_model::VectorCoordKind::BFloat16,
+            coords: relate_model::VectorCoords::Bf16(vec![0x3F80, 0xC000].into()),
+        },
+    ];
+    for codec in [
+        ValueCodec::plain_44(),
+        ValueCodec::at_5_4(relate::Namespace::Neo4j),
+        ValueCodec::new(Dialect::V6_0, relate::Namespace::Neo4j),
+    ] {
+        let fields = row
+            .iter()
+            .map(|v| Pack::from_mdb(v, codec).unwrap())
+            .collect();
+        let expected = encode(&Pack::Struct {
+            tag: 0x71,
+            fields: vec![Pack::List(fields)],
+        })
+        .unwrap();
+        let mut actual = Vec::new();
+        codec.encode_record(&row, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 #[ignore = "measurement probe: needs RELATE_STACK_PROBE_KIB, run by hand"]
 fn stack_cost_probe() {
     let kib: usize = std::env::var("RELATE_STACK_PROBE_KIB")

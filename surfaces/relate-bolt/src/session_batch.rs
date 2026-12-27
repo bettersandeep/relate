@@ -4,12 +4,24 @@ use std::io::Write;
 
 use relate::Connection;
 
-use crate::packstream::{decode_message, DecodeLimit};
+use crate::packstream::{decode_message, DecodeError, DecodeLimit, Pack};
 use crate::protocol::ConnConfig;
 use crate::requests::{request, Message, Refused};
 use crate::version::BoltVersion;
 
 use super::{dispatch, Flow, Session, SessionState, StepOutcome};
+
+type DecodedPayload = Result<Result<(Message, Vec<Pack>), Refused>, DecodeError>;
+
+fn decode_payload(payload: &[u8], limit: DecodeLimit, version: BoltVersion) -> DecodedPayload {
+    match decode_message(payload, limit) {
+        Ok(pack) => Ok(request(pack, version).map_err(Refused::Undecodable)),
+        Err(error) => match Refused::from_decode(error, payload, version) {
+            Ok(refused) => Ok(Err(refused)),
+            Err(fatal) => Err(fatal),
+        },
+    }
+}
 
 /// Explicit write-batch mode for one framed batch (ADR-0642).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +55,25 @@ impl Session {
         batch: Vec<Vec<u8>>,
         config: &ConnConfig,
     ) -> Result<Flow, Box<dyn std::error::Error + Send + Sync>> {
-        let scan = BatchScan::new(&batch, self.decode_limit(), self.meta.dialect.version());
-        let mut pipeline = BatchPipeline::from_reachable_runs(scan.reachable_runs());
+        let scan_limit = self.decode_limit();
+        let (last_reset, mut pipeline, cached) = if batch.len() <= 1 {
+            (None, BatchPipeline::Single, Vec::new())
+        } else {
+            let scan = BatchScan::new(&batch, scan_limit, self.meta.dialect.version());
+            (
+                scan.last_reset(),
+                BatchPipeline::from_reachable_runs(scan.reachable_runs()),
+                scan.cached,
+            )
+        };
         let outcome = dispatch_messages(
             &mut self.meta,
             self.state,
             stream,
             &batch,
-            scan.last_reset(),
+            last_reset,
+            scan_limit,
+            cached,
             &mut pipeline,
             config,
         );
@@ -89,29 +112,36 @@ fn commit_if_armed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_messages<W: Write>(
     meta: &mut super::SessionMeta,
     mut state: SessionState,
     stream: &mut W,
     batch: &[Vec<u8>],
     last_reset: Option<usize>,
+    scan_limit: DecodeLimit,
+    cached: Vec<DecodedPayload>,
     pipeline: &mut BatchPipeline,
     config: &ConnConfig,
 ) -> StepOutcome {
     let version = meta.dialect.version();
+    let mut cached = cached.into_iter();
     for (index, payload) in batch.iter().enumerate() {
         let queued_ahead_of_reset = last_reset.is_some_and(|reset| index < reset);
-        let decoded = match decode_message(payload, state.phase().decode_limit()) {
-            Ok(pack) => request(pack, version).map_err(Refused::Undecodable),
-            Err(error) => match Refused::from_decode(error, payload, version) {
-                Ok(refused) => Err(refused),
-                Err(fatal) => {
-                    return StepOutcome::Fatal {
-                        state,
-                        error: fatal.into(),
-                    };
-                }
-            },
+        let current_limit = state.phase().decode_limit();
+        let cached_item = cached.next();
+        let decoded = match cached_item {
+            Some(item) if current_limit == scan_limit => item,
+            _ => decode_payload(payload, current_limit, version),
+        };
+        let decoded = match decoded {
+            Ok(result) => result,
+            Err(fatal) => {
+                return StepOutcome::Fatal {
+                    state,
+                    error: fatal.into(),
+                };
+            }
         };
         match dispatch(
             meta,
@@ -136,25 +166,27 @@ fn dispatch_messages<W: Write>(
 pub(super) struct BatchScan {
     last_reset: Option<usize>,
     reachable_runs: usize,
+    cached: Vec<DecodedPayload>,
 }
 
 impl BatchScan {
     pub(super) fn new(batch: &[Vec<u8>], limit: DecodeLimit, version: BoltVersion) -> Self {
         let mut last_reset = None;
         let mut reachable_runs = 0;
+        let mut cached = Vec::with_capacity(batch.len());
         for (index, payload) in batch.iter().enumerate() {
-            let message = match decode_message(payload, limit) {
-                Ok(pack) => match request(pack, version) {
-                    Ok((message, _fields)) => message,
-                    Err(_) => break,
-                },
-                Err(error) => match Refused::from_decode(error, payload, version) {
-                    Ok(Refused::OverBudget(over)) => match over.message {
-                        Some(message) => message,
-                        None => continue,
-                    },
-                    Ok(Refused::Undecodable(_)) | Err(_) => break,
-                },
+            let decoded = decode_payload(payload, limit, version);
+            let message = match &decoded {
+                Ok(Ok((message, _))) => Some(*message),
+                Ok(Err(Refused::OverBudget(over))) => over.message,
+                Ok(Err(Refused::Undecodable(_))) | Err(_) => {
+                    cached.push(decoded);
+                    break;
+                }
+            };
+            cached.push(decoded);
+            let Some(message) = message else {
+                continue;
             };
             match message {
                 Message::Goodbye => break,
@@ -169,6 +201,7 @@ impl BatchScan {
         Self {
             last_reset,
             reachable_runs,
+            cached,
         }
     }
 

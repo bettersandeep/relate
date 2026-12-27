@@ -119,7 +119,7 @@ fn enc(p: &Pack, o: &mut Vec<u8>, depth: usize) -> Result<(), String> {
 /// each written with its big-endian length; a length beyond `u32` fails
 /// through [`wire_len`]. Bytes uses this directly; String, List, and Map
 /// use [`enc_len_tiny`], which adds the tiny tier on top.
-fn enc_len(o: &mut Vec<u8>, n: usize, m8: u8, m16: u8, m32: u8) -> Result<(), String> {
+pub(crate) fn enc_len(o: &mut Vec<u8>, n: usize, m8: u8, m16: u8, m32: u8) -> Result<(), String> {
     if n <= 255 {
         o.push(m8);
         o.push(n as u8);
@@ -136,7 +136,7 @@ fn enc_len(o: &mut Vec<u8>, n: usize, m8: u8, m16: u8, m32: u8) -> Result<(), St
 /// Write a String/List/Map header: `tiny` is the tiny marker
 /// (`0x80`/`0x90`/`0xA0`), used when `n <= 15`; larger lengths fall through
 /// to the shared 8/16/32-bit tier chain in [`enc_len`].
-fn enc_len_tiny(
+pub(crate) fn enc_len_tiny(
     o: &mut Vec<u8>,
     n: usize,
     tiny: u8,
@@ -155,7 +155,7 @@ fn wire_len(n: usize) -> Result<u32, String> {
     u32::try_from(n).map_err(|_| "packstream length exceeds u32".into())
 }
 
-fn enc_int(i: i64, o: &mut Vec<u8>) {
+pub(crate) fn enc_int(i: i64, o: &mut Vec<u8>) {
     if (-16..128).contains(&i) {
         o.push(i as u8);
     } else if (i8::MIN as i64..=i8::MAX as i64).contains(&i) {
@@ -171,6 +171,24 @@ fn enc_int(i: i64, o: &mut Vec<u8>) {
         o.push(0xCB);
         o.extend_from_slice(&i.to_be_bytes());
     }
+}
+
+pub(crate) fn enc_float(f: f64, o: &mut Vec<u8>) {
+    o.push(0xC1);
+    o.extend_from_slice(&f.to_be_bytes());
+}
+
+pub(crate) fn enc_str(s: &str, o: &mut Vec<u8>) -> Result<(), String> {
+    let b = s.as_bytes();
+    enc_len_tiny(o, b.len(), 0x80, 0xD0, 0xD1, 0xD2)?;
+    o.extend_from_slice(b);
+    Ok(())
+}
+
+pub(crate) fn enc_bytes(b: &[u8], o: &mut Vec<u8>) -> Result<(), String> {
+    enc_len(o, b.len(), 0xCC, 0xCD, 0xCE)?;
+    o.extend_from_slice(b);
+    Ok(())
 }
 
 /// Why a message failed to decode. The value budget is its own variant: a
@@ -596,16 +614,21 @@ fn dec_map(
     Ok(Pack::Map(m))
 }
 
-pub fn chunk_message(payload: &[u8]) -> Vec<u8> {
-    let mut o = Vec::new();
+pub(crate) fn chunk_message_into(payload: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
     while i < payload.len() {
         let n = (payload.len() - i).min(65535);
-        o.extend_from_slice(&(n as u16).to_be_bytes());
-        o.extend_from_slice(&payload[i..i + n]);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+        out.extend_from_slice(&payload[i..i + n]);
         i += n;
     }
-    o.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+}
+
+pub fn chunk_message(payload: &[u8]) -> Vec<u8> {
+    let chunks = payload.len().div_ceil(65535);
+    let mut o = Vec::with_capacity(payload.len() + chunks * 2 + 2);
+    chunk_message_into(payload, &mut o);
     o
 }
 

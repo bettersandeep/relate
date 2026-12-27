@@ -9,8 +9,14 @@
 //! through.
 
 use crate::dialect::Dialect;
-use crate::packstream::{child_depth, Pack, FRAMING_LEVELS, NESTING_LIMIT_EXCEEDED_TEXT};
-use crate::value_structs::{point_pack, temporal_pack, unsupported_type_pack, vector_pack};
+use crate::packstream::{
+    child_depth, enc_bytes, enc_float, enc_int, enc_len_tiny, enc_str, Pack, FRAMING_LEVELS,
+    NESTING_LIMIT_EXCEEDED_TEXT,
+};
+use crate::value_structs::{
+    encode_point, encode_temporal, encode_unsupported_type, encode_vector, point_pack,
+    temporal_pack, unsupported_type_pack, vector_pack,
+};
 
 /// The typed failure of the engine-value → Pack conversion: the
 /// packstream container-depth limit, or a path-invariant break (an
@@ -283,6 +289,196 @@ impl ValueCodec {
         })
     }
 
+    /// Encode a complete Bolt RECORD message (`0xB1, 0x71, List(row)`) directly
+    /// into `out` without allocating an intermediate `Pack` AST.
+    pub(crate) fn encode_record(
+        self,
+        row: &[relate::Value],
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        out.push(0xB1);
+        out.push(0x71);
+        enc_len_tiny(out, row.len(), 0x90, 0xD4, 0xD5, 0xD6)
+            .map_err(MdbPackError::NotRepresentable)?;
+        for v in row {
+            self.encode_value(v, FRAMING_LEVELS, out)?;
+        }
+        Ok(())
+    }
+
+    /// Encode one engine `Value` directly into PackStream bytes in `out`,
+    /// byte-for-byte identical to `encode(&Pack::from_mdb(v, self)?)`.
+    pub(crate) fn encode_value(
+        &self,
+        v: &relate::Value,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        use relate::Value;
+        match v {
+            Value::Null => out.push(0xC0),
+            Value::Bool(true) => out.push(0xC3),
+            Value::Bool(false) => out.push(0xC2),
+            Value::Int(i) => enc_int(*i, out),
+            Value::Float(f) => enc_float(*f, out),
+            Value::String(s) => enc_str(s, out).map_err(MdbPackError::NotRepresentable)?,
+            Value::Bytes(b) => enc_bytes(b, out).map_err(MdbPackError::NotRepresentable)?,
+            Value::Uuid(u) => {
+                if self.dialect.carries_unsupported_type() {
+                    child_depth_mdb(depth)?;
+                    encode_unsupported_type("UUID", (6, 1), out)
+                        .map_err(MdbPackError::NotRepresentable)?;
+                } else {
+                    let s = relate_core::uuid_hyphenated(*u);
+                    enc_str(&s, out).map_err(MdbPackError::NotRepresentable)?;
+                }
+            }
+            Value::List(xs) => {
+                let next = child_depth_mdb(depth)?;
+                enc_len_tiny(out, xs.len(), 0x90, 0xD4, 0xD5, 0xD6)
+                    .map_err(MdbPackError::NotRepresentable)?;
+                for x in xs.iter() {
+                    self.encode_value(x, next, out)?;
+                }
+            }
+            Value::Map(m) => self.encode_map(m.len(), m.iter(), depth, out)?,
+            Value::Node(n) => self.encode_node(n, depth, out)?,
+            Value::Relationship(r) => self.encode_rel(r, depth, out)?,
+            Value::Path(p) => self.encode_path(p, depth, out)?,
+            Value::Temporal(t) => {
+                child_depth_mdb(depth)?;
+                encode_temporal(t, self.dialect, out).map_err(MdbPackError::NotRepresentable)?;
+            }
+            Value::Point(p) => {
+                child_depth_mdb(depth)?;
+                encode_point(p, out);
+            }
+            Value::Vector { coord, coords } => {
+                if self.dialect.carries_vector() {
+                    child_depth_mdb(depth)?;
+                    encode_vector(*coord, coords, out).map_err(MdbPackError::NotRepresentable)?;
+                } else {
+                    let s = v.to_cypher_literal();
+                    enc_str(&s, out).map_err(MdbPackError::NotRepresentable)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_map<'a>(
+        &self,
+        len: usize,
+        m: impl IntoIterator<Item = (&'a String, &'a relate::Value)>,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        let next = child_depth_mdb(depth)?;
+        enc_len_tiny(out, len, 0xA0, 0xD8, 0xD9, 0xDA).map_err(MdbPackError::NotRepresentable)?;
+        for (k, v) in m {
+            enc_str(k, out).map_err(MdbPackError::NotRepresentable)?;
+            self.encode_value(v, next, out)?;
+        }
+        Ok(())
+    }
+
+    fn encode_node(
+        &self,
+        n: &relate::Node,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        let next = child_depth_mdb(depth)?;
+        let nfields = if self.dialect.element_ids() { 4u8 } else { 3u8 };
+        out.push(0xB0 | nfields);
+        out.push(0x4E);
+        enc_int(n.id, out);
+        let labels = n.labels();
+        enc_len_tiny(out, labels.len(), 0x90, 0xD4, 0xD5, 0xD6)
+            .map_err(MdbPackError::NotRepresentable)?;
+        for label in labels.iter() {
+            enc_str(label, out).map_err(MdbPackError::NotRepresentable)?;
+        }
+        let props = n.properties();
+        self.encode_map(props.len(), props.iter(), next, out)?;
+        if self.dialect.element_ids() {
+            let eid = self.node_element_id(n.id)?;
+            enc_str(&eid, out).map_err(MdbPackError::NotRepresentable)?;
+        }
+        Ok(())
+    }
+
+    fn encode_unbound_rel(
+        &self,
+        r: &relate::Relationship,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        let next = child_depth_mdb(depth)?;
+        let nfields = if self.dialect.element_ids() { 4u8 } else { 3u8 };
+        out.push(0xB0 | nfields);
+        out.push(0x72);
+        enc_int(r.id, out);
+        enc_str(r.rel_type(), out).map_err(MdbPackError::NotRepresentable)?;
+        let props = r.properties();
+        self.encode_map(props.len(), props.iter(), next, out)?;
+        if self.dialect.element_ids() {
+            let eid = self.rel_element_id(r.id)?;
+            enc_str(&eid, out).map_err(MdbPackError::NotRepresentable)?;
+        }
+        Ok(())
+    }
+
+    fn encode_rel(
+        &self,
+        r: &relate::Relationship,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        let next = child_depth_mdb(depth)?;
+        let nfields = if self.dialect.element_ids() { 8u8 } else { 5u8 };
+        out.push(0xB0 | nfields);
+        out.push(0x52);
+        enc_int(r.id, out);
+        enc_int(r.start, out);
+        enc_int(r.end, out);
+        enc_str(r.rel_type(), out).map_err(MdbPackError::NotRepresentable)?;
+        let props = r.properties();
+        self.encode_map(props.len(), props.iter(), next, out)?;
+        if self.dialect.element_ids() {
+            let eid = self.rel_element_id(r.id)?;
+            let start_eid = self.node_element_id(r.start)?;
+            let end_eid = self.node_element_id(r.end)?;
+            enc_str(&eid, out).map_err(MdbPackError::NotRepresentable)?;
+            enc_str(&start_eid, out).map_err(MdbPackError::NotRepresentable)?;
+            enc_str(&end_eid, out).map_err(MdbPackError::NotRepresentable)?;
+        }
+        Ok(())
+    }
+
+    fn encode_path(
+        &self,
+        p: &relate::Path,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MdbPackError> {
+        let next = child_depth_mdb(depth)?;
+        let field = child_depth_mdb(next)?;
+        out.push(0xB3);
+        out.push(0x50);
+        enc_len_tiny(out, p.nodes.len(), 0x90, 0xD4, 0xD5, 0xD6)
+            .map_err(MdbPackError::NotRepresentable)?;
+        for n in &p.nodes {
+            self.encode_node(n, field, out)?;
+        }
+        enc_len_tiny(out, p.rels.len(), 0x90, 0xD4, 0xD5, 0xD6)
+            .map_err(MdbPackError::NotRepresentable)?;
+        for r in &p.rels {
+            self.encode_unbound_rel(r, field, out)?;
+        }
+        encode_path_sequence(p, out)
+    }
+
     /// The plain Bolt 4.4 codec — no patch, the 4.4 structures — the unit
     /// tests' spelling. The namespace axis is unread at 4.4 (element ids
     /// are a 5.x field, ADR-0484 decision 6), so the user-data namespace
@@ -339,6 +535,36 @@ fn path_sequence(p: &relate::Path) -> Result<Vec<Pack>, MdbPackError> {
         sequence.push(Pack::Int(index));
     }
     Ok(sequence)
+}
+
+fn encode_path_sequence(p: &relate::Path, out: &mut Vec<u8>) -> Result<(), MdbPackError> {
+    if p.rels.len() != p.nodes.len().saturating_sub(1) {
+        return Err(MdbPackError::PathInvariant(format!(
+            "{} nodes for {} relationships (need nodes == rels + 1)",
+            p.nodes.len(),
+            p.rels.len()
+        )));
+    }
+    enc_len_tiny(out, p.rels.len() * 2, 0x90, 0xD4, 0xD5, 0xD6)
+        .map_err(MdbPackError::NotRepresentable)?;
+    for (i, r) in p.rels.iter().enumerate() {
+        let index = (i + 1) as i64;
+        let from = &p.nodes[i];
+        let to = &p.nodes[i + 1];
+        let signed = if r.start == from.id && r.end == to.id {
+            index
+        } else if r.start == to.id && r.end == from.id {
+            -index
+        } else {
+            return Err(MdbPackError::PathInvariant(format!(
+                "rel {} ({} -> {}) does not connect nodes {} and {}",
+                r.id, r.start, r.end, from.id, to.id
+            )));
+        };
+        enc_int(signed, out);
+        enc_int(index, out);
+    }
+    Ok(())
 }
 
 // The engine-value family's view of [`child_depth`]: the raw helper stays

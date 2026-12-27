@@ -504,3 +504,24 @@ fn a_message_after_an_undecodable_one_is_never_reached() {
         "the RUN after the undecodable message is never answered",
     );
 }
+
+#[test]
+fn idle_pending_buffer_shrinks_after_large_message() {
+    let large_payload = vec![0x42u8; 8 * 1024 * 1024];
+    let large_wire = chunk_message(&large_payload);
+    let small_wire = chunk_message(&[0xB0, 0x0F]);
+    let mut framer = Framer::new();
+    let mut stream = reads(vec![large_wire, small_wire]);
+    let batch1 = framer.next_batch(&mut stream, None).unwrap().unwrap();
+    assert_eq!(batch1.len(), 1);
+    assert_eq!(batch1[0].len(), large_payload.len());
+    assert!(
+        framer.pending.capacity() <= READ_BYTES,
+        "idle pending capacity {} should shrink to <= {}",
+        framer.pending.capacity(),
+        READ_BYTES
+    );
+    let batch2 = framer.next_batch(&mut stream, None).unwrap().unwrap();
+    assert_eq!(batch2, vec![vec![0xB0, 0x0F]]);
+    assert!(framer.pending.capacity() <= READ_BYTES);
+}

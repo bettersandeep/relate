@@ -8,10 +8,13 @@ use std::time::Duration;
 use relate::Value;
 
 use crate::fields::{ConsumeRequest, NotificationConfig};
-use crate::packstream::{chunk_message, encode, encode_error, Pack};
+use crate::packstream::{chunk_message_into, encode_error};
 use crate::stream::Demand;
 use crate::summary;
 use crate::value_codec::{MdbPackError, ValueCodec};
+
+/// Flush threshold for buffered RECORD writes during one `write_page` call.
+const PAGE_WIRE_FLUSH_BYTES: usize = 64 * 1024;
 
 /// PULL streams the rows it takes; DISCARD drops them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,32 +76,6 @@ pub(super) enum Page {
     DepthExceeded,
 }
 
-fn write_record<W: Write>(
-    stream: &mut W,
-    row: &[Value],
-    codec: ValueCodec,
-) -> Result<(), RecordError> {
-    let fields = match row
-        .iter()
-        .map(|v| Pack::from_mdb(v, codec))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(fields) => fields,
-        Err(MdbPackError::DepthExceeded) => return Err(RecordError::DepthExceeded),
-        Err(e) => return Err(RecordError::Fatal(encode_error(e.to_string()))),
-    };
-    let record = Pack::Struct {
-        tag: 0x71,
-        fields: vec![Pack::List(fields)],
-    };
-    let framed = chunk_message(
-        &encode(&record)
-            .map_err(encode_error)
-            .map_err(RecordError::Fatal)?,
-    );
-    stream.write_all(&framed).map_err(RecordError::Fatal)
-}
-
 pub(super) enum RecordError {
     DepthExceeded,
     Fatal(std::io::Error),
@@ -109,8 +86,32 @@ pub(super) fn write_page<W: Write>(
     rows: &[Vec<Value>],
     codec: ValueCodec,
 ) -> Result<(), RecordError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut record_buf = Vec::with_capacity(256);
+    let initial_wire_cap = PAGE_WIRE_FLUSH_BYTES.min(rows.len().saturating_mul(64).max(256));
+    let mut wire_buf = Vec::with_capacity(initial_wire_cap);
     for row in rows {
-        write_record(stream, row, codec)?;
+        record_buf.clear();
+        match codec.encode_record(row, &mut record_buf) {
+            Ok(()) => {}
+            Err(MdbPackError::DepthExceeded) => {
+                if !wire_buf.is_empty() {
+                    stream.write_all(&wire_buf).map_err(RecordError::Fatal)?;
+                }
+                return Err(RecordError::DepthExceeded);
+            }
+            Err(e) => return Err(RecordError::Fatal(encode_error(e.to_string()))),
+        }
+        chunk_message_into(&record_buf, &mut wire_buf);
+        if wire_buf.len() >= PAGE_WIRE_FLUSH_BYTES {
+            stream.write_all(&wire_buf).map_err(RecordError::Fatal)?;
+            wire_buf.clear();
+        }
+    }
+    if !wire_buf.is_empty() {
+        stream.write_all(&wire_buf).map_err(RecordError::Fatal)?;
     }
     Ok(())
 }

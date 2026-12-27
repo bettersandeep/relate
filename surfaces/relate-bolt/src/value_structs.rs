@@ -12,7 +12,7 @@ use relate_core::PointValue;
 use relate_model::{VectorCoordKind, VectorCoords};
 
 use crate::dialect::Dialect;
-use crate::packstream::Pack;
+use crate::packstream::{enc_float, enc_int, enc_len, enc_str, Pack};
 
 /// Date `[days]`.
 pub(crate) const DATE: u8 = 0x44;
@@ -318,6 +318,229 @@ fn fit(tag: u8, value: i128) -> Result<i64, String> {
 
 fn out_of_range(tag: u8) -> String {
     format!("temporal result does not fit Bolt structure 0x{tag:02X}: a component exceeds i64")
+}
+
+/// Direct PackStream byte encoding for a temporal result (zero `Pack` AST
+/// allocation), byte-for-byte identical to `encode(&temporal_pack(t, dialect)?)`.
+pub(crate) fn encode_temporal(
+    t: &Temporal,
+    dialect: Dialect,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    match t {
+        Temporal::Date(d) => encode_date(d.year().into(), d.month(), d.day(), out),
+        Temporal::CivilDate { year, month, day } => encode_date(*year, *month, *day, out),
+        Temporal::Time { time, offset } => {
+            out.push(0xB2);
+            out.push(TIME);
+            enc_int(nanos_of_day(*time), out);
+            enc_int((*offset).into(), out);
+            Ok(())
+        }
+        Temporal::LocalTime(time) => {
+            out.push(0xB1);
+            out.push(LOCAL_TIME);
+            enc_int(nanos_of_day(*time), out);
+            Ok(())
+        }
+        Temporal::LocalDateTime(local) => {
+            let (seconds, nanos) = epoch_parts(*local);
+            out.push(0xB2);
+            out.push(LOCAL_DATE_TIME);
+            enc_int(seconds, out);
+            enc_int(nanos, out);
+            Ok(())
+        }
+        Temporal::CivilDateTime {
+            year,
+            month,
+            day,
+            time,
+        } => {
+            let seconds = fit(
+                LOCAL_DATE_TIME,
+                civil_epoch_seconds(*year, *month, *day, *time),
+            )?;
+            out.push(0xB2);
+            out.push(LOCAL_DATE_TIME);
+            enc_int(seconds, out);
+            enc_int(time.nanosecond().into(), out);
+            Ok(())
+        }
+        Temporal::DateTime { .. } | Temporal::CivilZoned(_) => {
+            let parts = t
+                .zoned_parts()
+                .expect("the arm's variants are exactly the ones zoned_parts answers for");
+            encode_zoned(parts, dialect, out)
+        }
+        Temporal::Duration {
+            months,
+            days,
+            nanos,
+        } => {
+            let per_second = i128::from(NANOS_PER_SECOND);
+            let secs = fit(DURATION, nanos.div_euclid(per_second))?;
+            let sub = fit(DURATION, nanos.rem_euclid(per_second))?;
+            out.push(0xB4);
+            out.push(DURATION);
+            enc_int(*months, out);
+            enc_int(*days, out);
+            enc_int(secs, out);
+            enc_int(sub, out);
+            Ok(())
+        }
+    }
+}
+
+/// Direct PackStream byte encoding for a point result (zero `Pack` AST
+/// allocation), byte-for-byte identical to `encode(&point_pack(p))`.
+pub(crate) fn encode_point(p: &PointValue, out: &mut Vec<u8>) {
+    match p.z {
+        None => {
+            out.push(0xB3);
+            out.push(POINT_2D);
+            enc_int(p.srid.into(), out);
+            enc_float(p.x, out);
+            enc_float(p.y, out);
+        }
+        Some(z) => {
+            out.push(0xB4);
+            out.push(POINT_3D);
+            enc_int(p.srid.into(), out);
+            enc_float(p.x, out);
+            enc_float(p.y, out);
+            enc_float(z, out);
+        }
+    }
+}
+
+/// Direct PackStream byte encoding for a 6.0 `0x56` Vector structure (zero
+/// `Pack` AST allocation), byte-for-byte identical to
+/// `encode(&vector_pack(coord, coords))`.
+pub(crate) fn encode_vector(
+    coord: VectorCoordKind,
+    coords: &VectorCoords,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (marker, byte_len) = match coords {
+        VectorCoords::Int(xs) => match coord {
+            VectorCoordKind::Int8 => (VECTOR_INT8, xs.len()),
+            VectorCoordKind::Int16 => (VECTOR_INT16, xs.len().saturating_mul(2)),
+            VectorCoordKind::Int32 => (VECTOR_INT32, xs.len().saturating_mul(4)),
+            VectorCoordKind::Int64 => (VECTOR_INT64, xs.len().saturating_mul(8)),
+            VectorCoordKind::Float16 | VectorCoordKind::BFloat16 | VectorCoordKind::Float32 => {
+                (VECTOR_FLOAT32, xs.len().saturating_mul(4))
+            }
+            VectorCoordKind::Float64 => (VECTOR_FLOAT64, xs.len().saturating_mul(8)),
+        },
+        VectorCoords::F32(xs) => (VECTOR_FLOAT32, xs.len().saturating_mul(4)),
+        VectorCoords::F64(xs) => (VECTOR_FLOAT64, xs.len().saturating_mul(8)),
+        VectorCoords::F16(_) | VectorCoords::Bf16(_) => {
+            (VECTOR_FLOAT32, coords.len().saturating_mul(4))
+        }
+    };
+    out.push(0xB2);
+    out.push(VECTOR);
+    out.push(0xCC);
+    out.push(0x01);
+    out.push(marker);
+    enc_len(out, byte_len, 0xCC, 0xCD, 0xCE)?;
+    out.reserve(byte_len);
+    match coords {
+        VectorCoords::Int(xs) => match coord {
+            VectorCoordKind::Int8 => push_int_be(out, xs, 1),
+            VectorCoordKind::Int16 => push_int_be(out, xs, 2),
+            VectorCoordKind::Int32 => push_int_be(out, xs, 4),
+            VectorCoordKind::Int64 => push_int_be(out, xs, 8),
+            VectorCoordKind::Float16 | VectorCoordKind::BFloat16 | VectorCoordKind::Float32 => {
+                for v in xs.iter() {
+                    out.extend_from_slice(&(*v as f32).to_be_bytes());
+                }
+            }
+            VectorCoordKind::Float64 => {
+                for v in xs.iter() {
+                    out.extend_from_slice(&(*v as f64).to_be_bytes());
+                }
+            }
+        },
+        VectorCoords::F32(xs) => {
+            for f in xs.iter() {
+                out.extend_from_slice(&f.to_be_bytes());
+            }
+        }
+        VectorCoords::F64(xs) => {
+            for f in xs.iter() {
+                out.extend_from_slice(&f.to_be_bytes());
+            }
+        }
+        VectorCoords::F16(_) | VectorCoords::Bf16(_) => {
+            for i in 0..coords.len() {
+                out.extend_from_slice(&(coords.coord_f64(i) as f32).to_be_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Direct PackStream byte encoding for a 6.0 `0x3F` UnsupportedType structure
+/// (zero `Pack` AST allocation), byte-for-byte identical to
+/// `encode(&unsupported_type_pack(name, minimum))`.
+pub(crate) fn encode_unsupported_type(
+    name: &str,
+    minimum: (i64, i64),
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    out.push(0xB4);
+    out.push(UNSUPPORTED_TYPE);
+    enc_str(name, out)?;
+    enc_int(minimum.0, out);
+    enc_int(minimum.1, out);
+    out.push(0xA0);
+    Ok(())
+}
+
+fn encode_zoned(parts: ZonedParts<'_>, dialect: Dialect, out: &mut Vec<u8>) -> Result<(), String> {
+    let ZonedParts {
+        instant: instant_nanos,
+        offset,
+        region,
+    } = parts;
+    let utc_structures = dialect.utc_datetime_structures();
+    let tag = match (region, utc_structures) {
+        (None, false) => DATE_TIME,
+        (Some(_), false) => DATE_TIME_ZONE_ID,
+        (None, true) => DATE_TIME_UTC,
+        (Some(_), true) => DATE_TIME_ZONE_ID_UTC,
+    };
+    let per_second = i128::from(NANOS_PER_SECOND);
+    let (instant_seconds, nanos) = (
+        instant_nanos.div_euclid(per_second),
+        instant_nanos.rem_euclid(per_second),
+    );
+    let seconds = if utc_structures {
+        instant_seconds
+    } else {
+        instant_seconds + i128::from(offset)
+    };
+    let fitted_seconds = fit(tag, seconds)?;
+    let fitted_nanos = fit(tag, nanos)?;
+    out.push(0xB3);
+    out.push(tag);
+    enc_int(fitted_seconds, out);
+    enc_int(fitted_nanos, out);
+    match region {
+        Some(region) => enc_str(region, out)?,
+        None => enc_int(offset.into(), out),
+    }
+    Ok(())
+}
+
+fn encode_date(year: i64, month: u32, day: u32, out: &mut Vec<u8>) -> Result<(), String> {
+    let days = fit(DATE, civil_epoch_days(year, month, day))?;
+    out.push(0xB1);
+    out.push(DATE);
+    enc_int(days, out);
+    Ok(())
 }
 
 #[cfg(test)]
