@@ -215,6 +215,22 @@ fn norm_temporal(t: &Temporal) -> NormTemporal {
     }
 }
 
+/// Boxed payload for [`Norm::Point`] so `Norm` stays 24 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NormPoint {
+    srid: i32,
+    coords: Box<[NormNum]>,
+}
+
+/// Boxed payload for [`Norm::Vector`] so `Norm` stays 24 bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NormVector {
+    coord: VectorCoordKind,
+    /// Every element is a number -- the scalar `NormNum`, mirroring
+    /// `NormPoint.coords` (no wrapper layer that cannot vary).
+    values: Box<[NormNum]>,
+}
+
 /// The normalized equivalence tree. Distinct enum variants carry an implicit
 /// type tag, so cross-type collisions (a string vs a list, a bool vs an int)
 /// are impossible.
@@ -228,25 +244,19 @@ enum Norm {
     /// A byte array keys byte-wise (ADR-0327): its own variant, so bytes
     /// never collide with a list of the same integers.
     Bytes(Arc<[u8]>),
-    List(Vec<Norm>),
+    List(Box<[Norm]>),
     /// Map entries sorted by key so insertion order does not affect the key;
     /// values keyed recursively, so `{a:1} ≡ {a:1.0}`.
-    Map(Vec<(String, Norm)>),
+    Map(Box<[(String, Norm)]>),
     Node(i64),
     Rel(i64),
-    Path(Vec<Norm>, Vec<Norm>),
-    Temporal(NormTemporal),
-    Point {
-        srid: i32,
-        coords: Vec<NormNum>,
-    },
-    Uuid(u128),
-    Vector {
-        coord: VectorCoordKind,
-        /// Every element is a number — the scalar `NormNum`, mirroring
-        /// `Norm::Point.coords` (no wrapper layer that cannot vary).
-        values: Vec<NormNum>,
-    },
+    Path(Box<(Box<[Norm]>, Box<[Norm]>)>),
+    Temporal(Box<NormTemporal>),
+    Point(Box<NormPoint>),
+    /// Stored as big-endian bytes (align 1, 16 B) instead of `u128` (align 16),
+    /// preserving exact `u128` ordering without inflating `Norm` alignment.
+    Uuid([u8; 16]),
+    Vector(Box<NormVector>),
 }
 
 fn norm(v: &Value) -> Norm {
@@ -257,46 +267,50 @@ fn norm(v: &Value) -> Norm {
         Value::Float(f) => Norm::Num(norm_f64(*f)),
         Value::String(s) => Norm::Str(Arc::clone(s)),
         Value::Bytes(b) => Norm::Bytes(Arc::clone(b)),
-        Value::Uuid(u) => Norm::Uuid(*u),
+        Value::Uuid(u) => Norm::Uuid(u.to_be_bytes()),
         Value::List(items) => Norm::List(items.iter().map(norm).collect()),
         Value::Map(m) => {
             let mut entries: Vec<(String, Norm)> =
                 m.iter().map(|(k, val)| (k.clone(), norm(val))).collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
-            Norm::Map(entries)
+            Norm::Map(entries.into_boxed_slice())
         }
         Value::Node(n) => Norm::Node(n.id),
         Value::Relationship(r) => Norm::Rel(r.id),
-        Value::Path(p) => Norm::Path(
+        Value::Path(p) => Norm::Path(Box::new((
             p.nodes.iter().map(|n| Norm::Node(n.id)).collect(),
             p.rels.iter().map(|r| Norm::Rel(r.id)).collect(),
-        ),
-        Value::Temporal(t) => Norm::Temporal(norm_temporal(t)),
+        ))),
+        Value::Temporal(t) => Norm::Temporal(Box::new(norm_temporal(t))),
         Value::Point(p) => {
-            let mut coords = vec![norm_f64(p.x), norm_f64(p.y)];
+            let mut coords = Vec::with_capacity(if p.z.is_some() { 3 } else { 2 });
+            coords.push(norm_f64(p.x));
+            coords.push(norm_f64(p.y));
             if let Some(z) = p.z {
                 coords.push(norm_f64(z));
             }
-            Norm::Point {
+            Norm::Point(Box::new(NormPoint {
                 srid: p.srid,
-                coords,
-            }
+                coords: coords.into_boxed_slice(),
+            }))
         }
-        Value::Vector { coord, coords } => Norm::Vector {
+        Value::Vector { coord, coords } => Norm::Vector(Box::new(NormVector {
             // The coordinate kind tag keeps an INT8 vector distinct from a
             // FLOAT32 vector even when their element values coincide
             // numerically (matching `Value::eq_non_null`'s vector arm, which
             // compares `coord`). Elements are normalized numerically, so
-            // `vector([1], ...)` ≡ `vector([1.0], ...)` — the same
+            // `vector([1], ...)` ≡ `vector([1.0], ...)` -- the same
             // elementwise-exact rule `eq_non_null` applies. The packed read
             // (ADR-0706) maps each coordinate to the number Norm the
             // per-`Value` walk produced.
             coord: *coord,
-            values: coords.map_coords(|c| match c {
-                Coord::I(n) => NormNum::Int(n),
-                Coord::F(f) => norm_f64(f),
-            }),
-        },
+            values: coords
+                .map_coords(|c| match c {
+                    Coord::I(n) => NormNum::Int(n),
+                    Coord::F(f) => norm_f64(f),
+                })
+                .into_boxed_slice(),
+        })),
     }
 }
 
@@ -315,6 +329,9 @@ fn norm(v: &Value) -> Norm {
 /// group keys states, never a printed form of the key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct GroupKey(Norm);
+
+const _: () = assert!(std::mem::size_of::<GroupKey>() <= 24);
+const _: () = assert!(std::mem::align_of::<GroupKey>() <= 8);
 
 impl GroupKey {
     /// Build the equivalence key for a value. A NaN anywhere inside `value`
@@ -429,11 +446,11 @@ impl GroupKey {
             | Norm::Bytes(_)
             | Norm::List(_)
             | Norm::Map(_)
-            | Norm::Path(_, _)
+            | Norm::Path(_)
             | Norm::Temporal(_)
-            | Norm::Point { .. }
+            | Norm::Point(_)
             | Norm::Uuid(_)
-            | Norm::Vector { .. } => KeyClass::General,
+            | Norm::Vector(_) => KeyClass::General,
         }
     }
 }
@@ -568,20 +585,13 @@ pub(crate) fn identity_narrower_than_eq(value: &Value) -> bool {
 
 /// Rough heap size of a normalized key tree: an 8-byte enum tag plus payload.
 const TAG: u64 = 8;
-const HDR: u64 = 16; // String/Vec header.
-/// A temporal key's encoded figure, whatever its kind.
-const TEMPORAL_BYTES: u64 = TAG + 24;
-/// One `NormNum`'s encoded figure (the `Norm::Num` arm's TAG + 16) — the
-/// shared figure for every `Vec<NormNum>` (`Norm::Point.coords`,
-/// `Norm::Vector.values`) and the scalar arm itself.
+const HDR: u64 = 16; // String/Vec/Box-slice header.
+/// A temporal key's encoded figure, whatever its kind: tag plus boxed `NormTemporal`.
+const TEMPORAL_BYTES: u64 = TAG + std::mem::size_of::<NormTemporal>() as u64;
+/// One `NormNum`'s encoded figure (the `Norm::Num` arm's TAG + 16) -- the
+/// shared figure for every `Box<[NormNum]>` (`NormPoint.coords`,
+/// `NormVector.values`) and the scalar arm itself.
 const NORM_NUM_BYTES: u64 = TAG + 16;
-
-/// One `Vec<NormNum>` payload's encoded figure — the shared shape for
-/// `Norm::Point.coords` and `Norm::Vector.values` (tag width apart), so a
-/// third arm cannot pick a different spelling.
-fn norm_num_vec_bytes(len: u64, tag: u64) -> u64 {
-    TAG + HDR + tag + NORM_NUM_BYTES * len
-}
 
 fn norm_bytes(n: &Norm) -> u64 {
     match n {
@@ -598,11 +608,20 @@ fn norm_bytes(n: &Norm) -> u64 {
                     .sum::<u64>()
         }
         Norm::Node(_) | Norm::Rel(_) => TAG + 8,
-        Norm::Path(ns, rs) => TAG + 2 * HDR + (ns.len() + rs.len()) as u64 * (TAG + 8),
+        Norm::Path(path) => {
+            TAG + std::mem::size_of::<(Box<[Norm]>, Box<[Norm]>)>() as u64
+                + (path.0.len() + path.1.len()) as u64 * (TAG + 8)
+        }
         Norm::Temporal(_) => TEMPORAL_BYTES,
         Norm::Uuid(_) => TAG + 16,
-        Norm::Point { coords, .. } => norm_num_vec_bytes(coords.len() as u64, 4),
-        Norm::Vector { values, .. } => norm_num_vec_bytes(values.len() as u64, 1),
+        Norm::Point(point) => {
+            TAG + std::mem::size_of::<NormPoint>() as u64
+                + NORM_NUM_BYTES * point.coords.len() as u64
+        }
+        Norm::Vector(vector) => {
+            TAG + std::mem::size_of::<NormVector>() as u64
+                + NORM_NUM_BYTES * vector.values.len() as u64
+        }
     }
 }
 

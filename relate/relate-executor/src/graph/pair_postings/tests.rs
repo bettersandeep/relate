@@ -268,3 +268,114 @@ fn published_distinct_reserves_in_the_table_that_took_most_keys() {
 fn posting_a_negative_node_id_panics() {
     Slot::one(-1);
 }
+
+/// Measurement, not a gate: `cargo test --release -p relate-executor
+/// string_pair_postings_per_node_footprint -- --ignored --nocapture`.
+/// Posts one unique string per node into `PairPostings::others`, measuring
+/// RSS delta, build time, and 1M lookup latency.
+#[test]
+#[ignore = "measurement"]
+fn string_pair_postings_per_node_footprint() {
+    const N: i64 = 1_000_000;
+    println!(
+        "size_of GroupKey={} align={} (GroupKey, Slot)={} Box<[GroupKey]>={}",
+        std::mem::size_of::<GroupKey>(),
+        std::mem::align_of::<GroupKey>(),
+        std::mem::size_of::<(GroupKey, Slot)>(),
+        std::mem::size_of::<Box<[GroupKey]>>(),
+    );
+    let before =
+        relate_test_support::sampling::process_rss_bytes().expect("the platform reports RSS");
+    let build_start = std::time::Instant::now();
+    let mut p = PairPostings::default();
+    for id in 0..N {
+        let k = key(Value::String(format!("u{id:08}").into()));
+        p.post(&k, id);
+        if id + 1 == PRESIZE_PREFIX as i64 {
+            p.presize(PRESIZE_PREFIX, N as usize, Some(N as u64));
+        }
+    }
+    let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+    let after =
+        relate_test_support::sampling::process_rss_bytes().expect("the platform reports RSS");
+    assert_eq!(p.len(), N as usize);
+    let delta = after.saturating_sub(before);
+    println!(
+        "PairPostings::others (1M unique strings): RSS delta {:.2} MiB ({} B/node), build {:.1} ms",
+        delta as f64 / (1024.0 * 1024.0),
+        delta / N as u64,
+        build_ms,
+    );
+
+    // Pre-build 100k probe keys after measuring RSS so lookup timing excludes format!.
+    const PROBES: usize = 100_000;
+    let probe_keys: Vec<GroupKey> = (0..PROBES)
+        .map(|i| key(Value::String(format!("u{:08}", i * 10).into())))
+        .collect();
+    let lookup_start = std::time::Instant::now();
+    let mut hits: usize = 0;
+    for _ in 0..10 {
+        for k in &probe_keys {
+            hits += std::hint::black_box(p.ids(k)).len();
+        }
+    }
+    let lookup_elapsed = lookup_start.elapsed();
+    assert_eq!(hits, 1_000_000);
+    println!(
+        "PairPostings::others (1M lookups): {:.1} ms ({:.1} ns/lookup)",
+        lookup_elapsed.as_secs_f64() * 1000.0,
+        lookup_elapsed.as_nanos() as f64 / 1_000_000.0,
+    );
+}
+
+/// Measurement, not a gate: `cargo test --release -p relate-executor
+/// unique_constraint_tuple_per_node_footprint -- --ignored --nocapture`.
+/// Models 1M single-property UNIQUE constraint entries (`Box<[GroupKey]>`).
+#[test]
+#[ignore = "measurement"]
+fn unique_constraint_tuple_per_node_footprint() {
+    const N: i64 = 1_000_000;
+    let before =
+        relate_test_support::sampling::process_rss_bytes().expect("the platform reports RSS");
+    let build_start = std::time::Instant::now();
+    let mut map: std::collections::HashMap<Box<[GroupKey]>, i64> =
+        std::collections::HashMap::with_capacity(N as usize);
+    for id in 0..N {
+        let tuple: Box<[GroupKey]> = Box::new([key(Value::String(format!("u{id:08}").into()))]);
+        map.insert(tuple, id);
+    }
+    let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+    let after =
+        relate_test_support::sampling::process_rss_bytes().expect("the platform reports RSS");
+    assert_eq!(map.len(), N as usize);
+    let delta = after.saturating_sub(before);
+    println!(
+        "UNIQUE constraint tuples (1M unique strings): RSS delta {:.2} MiB ({} B/node), build {:.1} ms",
+        delta as f64 / (1024.0 * 1024.0),
+        delta / N as u64,
+        build_ms,
+    );
+
+    const PROBES: usize = 100_000;
+    let probe_keys: Vec<Box<[GroupKey]>> = (0..PROBES)
+        .map(|i| {
+            Box::new([key(Value::String(format!("u{:08}", i * 10).into()))]) as Box<[GroupKey]>
+        })
+        .collect();
+    let lookup_start = std::time::Instant::now();
+    let mut hits: usize = 0;
+    for _ in 0..10 {
+        for k in &probe_keys {
+            if std::hint::black_box(map.get(k)).is_some() {
+                hits += 1;
+            }
+        }
+    }
+    let lookup_elapsed = lookup_start.elapsed();
+    assert_eq!(hits, 1_000_000);
+    println!(
+        "UNIQUE constraint tuples (1M lookups): {:.1} ms ({:.1} ns/lookup)",
+        lookup_elapsed.as_secs_f64() * 1000.0,
+        lookup_elapsed.as_nanos() as f64 / 1_000_000.0,
+    );
+}

@@ -234,10 +234,10 @@ fn property_index_key_shares_the_grouping_tree() {
     // The concrete bucket: UTC nanos of day plus the offset.
     assert_eq!(
         GroupKey::for_property_index(&time(12, 0, 0)),
-        Some(GroupKey(Norm::Temporal(NormTemporal::Time {
+        Some(GroupKey(Norm::Temporal(Box::new(NormTemporal::Time {
             utc_nanos: 12 * 3_600 * 1_000_000_000,
             offset: 0,
-        })))
+        }))))
     );
     assert_ne!(
         GroupKey::for_property_index(&time(12, 0, 0)),
@@ -481,4 +481,51 @@ fn property_index_bytes_prices_a_packed_read_as_the_key_does() {
             GroupKey::for_property_index(&values[i]).map(|k| k.logical_bytes()),
         );
     }
+}
+
+#[test]
+fn group_key_size_and_alignment_are_compact() {
+    assert_eq!(std::mem::size_of::<GroupKey>(), 24);
+    assert_eq!(std::mem::align_of::<GroupKey>(), 8);
+}
+
+#[test]
+fn uuid_big_endian_encoding_preserves_u128_order() {
+    let values = [
+        0u128,
+        1,
+        255,
+        256,
+        u128::from(u64::MAX),
+        u128::from(u64::MAX) + 1,
+        u128::MAX,
+    ];
+    let keys: Vec<GroupKey> = values.iter().map(|&u| key(Value::Uuid(u))).collect();
+    for pair in keys.windows(2) {
+        assert!(pair[0] < pair[1], "{:?} must be < {:?}", pair[0], pair[1]);
+    }
+}
+
+#[test]
+fn boxed_variants_charge_their_heap_allocations() {
+    let temporal = key(Value::temporal(Temporal::Date(
+        NaiveDate::from_ymd_opt(2024, 5, 6).expect("a date"),
+    )));
+    assert!(temporal.logical_bytes() >= std::mem::size_of::<NormTemporal>() as u64);
+
+    let point = key(Value::point(PointValue {
+        srid: 7203,
+        x: 1.0,
+        y: 2.0,
+        z: None,
+    }));
+    assert!(point.logical_bytes() >= std::mem::size_of::<NormPoint>() as u64 + 2 * NORM_NUM_BYTES);
+
+    let vector = key(Value::vector(
+        VectorCoordKind::Float64,
+        VectorCoords::from_f64(vec![1.0, 2.0, 3.0]),
+    ));
+    assert!(
+        vector.logical_bytes() >= std::mem::size_of::<NormVector>() as u64 + 3 * NORM_NUM_BYTES
+    );
 }
