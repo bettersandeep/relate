@@ -609,22 +609,25 @@ impl<T> IdVec<T> {
         }
     }
 
-    /// Install a batch of slots under one write lock, all or nothing.
-    pub(super) fn install_batch(
+    /// Install a batch of slots under one write lock, all or nothing, passing
+    /// each row's id to `admit` and mapping each payload with `map_value`
+    /// during installation so callers do not allocate a second vector.
+    pub(super) fn install_batch<U>(
         &self,
-        rows: Vec<(i64, T)>,
-        mut admit: impl FnMut(Option<&T>) -> Result<()>,
+        rows: Vec<(i64, U)>,
+        mut admit: impl FnMut(i64, Option<&T>) -> Result<()>,
+        mut map_value: impl FnMut(U) -> T,
     ) -> Result<()> {
         let mut store = self.slots.write().expect("id store lock");
         for (id, _) in &rows {
             let idx = index(*id).expect("id fits an index");
             let previous = occupied(&store, *id, idx);
-            admit(previous.and_then(|loc| store.read_at(&loc)))?;
+            admit(*id, previous.and_then(|loc| store.read_at(&loc)))?;
         }
         for (id, value) in rows {
             let idx = index(id).expect("id fits an index");
             let loc = place(&mut store, id, idx).loc();
-            store.write_at(&loc, Some(value));
+            store.write_at(&loc, Some(map_value(value)));
         }
         Ok(())
     }

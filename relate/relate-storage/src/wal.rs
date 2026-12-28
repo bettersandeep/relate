@@ -438,8 +438,15 @@ impl Wal {
         from_lsn: u64,
         mut apply: impl FnMut(WalRecord) -> Result<()>,
     ) -> Result<()> {
-        let source = self.state.source()?;
-        scan_dir(&*source.vfs, &source.prefix, from_lsn, &mut apply)
+        let (source, active_seg_id) = self.state.live_inventory()?;
+        scan_after_inventory(
+            &*source.vfs,
+            &source.prefix,
+            active_seg_id,
+            &source.closed,
+            from_lsn,
+            &mut apply,
+        )
     }
 
     /// Records with `lsn > from_lsn`, at most `limit`.

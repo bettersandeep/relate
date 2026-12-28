@@ -22,40 +22,57 @@ const RESTORED_XMIN: u64 = 1;
 /// admitted whole before the first write: a slice with a committed write in
 /// it refuses without restoring a single row.
 ///
-/// `replaced` sees each earlier row a slot held, before it is replaced
-/// (ADR-0864's counts take its values out again) — once per id, however many
-/// rows of that id the slice holds.
+/// `note_surviving` sees each row that survives the slice (the later row when
+/// a slice holds an id twice). `replaced` sees each earlier row a slot held,
+/// before it is replaced (ADR-0864's counts take its values out again) - once
+/// per id, however many rows of that id the slice holds.
 fn restore_slice<Live>(
     map: &IdVec<Chain<Live>>,
     rows: Vec<(i64, Live)>,
+    mut note_surviving: impl FnMut(&Live),
     mut replaced: impl FnMut(&Live),
 ) -> Result<()> {
-    // `install_batch` admits one row at a time in slice order, each against
-    // the slot as it stood before the batch: the id of the row being
-    // admitted is the next one in this list.
-    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-    let mut admitting = ids.iter();
+    let strictly_ascending = rows.windows(2).all(|w| w[0].0 < w[1].0);
+    if strictly_ascending {
+        for (_, live) in &rows {
+            note_surviving(live);
+        }
+        return map.install_batch(
+            rows,
+            |_id, previous| match previous {
+                None => Ok(()),
+                Some(Chain::Inline { live, .. }) => {
+                    replaced(live);
+                    Ok(())
+                }
+                Some(Chain::Spilled(_)) => Err(relate_core::Error::storage(
+                    "checkpoint restore into a graph with committed writes",
+                )),
+            },
+            |live| Chain::inline(RESTORED_XMIN, live),
+        );
+    }
+
+    for live in surviving_rows(&rows) {
+        note_surviving(live);
+    }
     let mut reported = HashSet::new();
-    let rows = rows
-        .into_iter()
-        .map(|(id, live)| (id, Chain::inline(RESTORED_XMIN, live)))
-        .collect();
-    map.install_batch(rows, |previous| match previous {
-        None => {
-            admitting.next();
-            Ok(())
-        }
-        Some(Chain::Inline { live, .. }) => {
-            let id = admitting.next().expect("one id per admitted row");
-            if reported.insert(*id) {
-                replaced(live);
+    map.install_batch(
+        rows,
+        |id, previous| match previous {
+            None => Ok(()),
+            Some(Chain::Inline { live, .. }) => {
+                if reported.insert(id) {
+                    replaced(live);
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        Some(Chain::Spilled(_)) => Err(relate_core::Error::storage(
-            "checkpoint restore into a graph with committed writes",
-        )),
-    })
+            Some(Chain::Spilled(_)) => Err(relate_core::Error::storage(
+                "checkpoint restore into a graph with committed writes",
+            )),
+        },
+        |live| Chain::inline(RESTORED_XMIN, live),
+    )
 }
 
 /// The rows of a slice that survive it: an id held twice in one slice keeps
@@ -201,9 +218,13 @@ impl Graph {
         // ADR-0864: the slice's rows are counted as they install, less the
         // earlier rows they replace; the counts merge once the slice is in.
         let mut part = KindCounts::default();
-        surviving_rows(&rows).for_each(|live| part.note_node(live));
         let mut replaced = KindCounts::default();
-        restore_slice(&self.nodes, rows, |old| replaced.note_node(old))?;
+        restore_slice(
+            &self.nodes,
+            rows,
+            |live| part.note_node(live),
+            |old| replaced.note_node(old),
+        )?;
         self.counts_loaded(EntityKind::Node, &part, &replaced);
         Ok(())
     }
@@ -247,9 +268,13 @@ impl Graph {
             })
             .collect::<Vec<_>>();
         let mut part = KindCounts::default();
-        surviving_rows(&rows).for_each(|live| part.note_rel(live));
         let mut replaced = KindCounts::default();
-        restore_slice(&self.rels, rows, |old| replaced.note_rel(old))?;
+        restore_slice(
+            &self.rels,
+            rows,
+            |live| part.note_rel(live),
+            |old| replaced.note_rel(old),
+        )?;
         self.counts_loaded(EntityKind::Relationship, &part, &replaced);
         Ok(())
     }

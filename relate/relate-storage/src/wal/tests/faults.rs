@@ -411,7 +411,9 @@ fn wal_repair_streams_many_chunks_and_preserves_original_on_io_failure() {
         writes > 8,
         "expected many bounded copy writes, got {writes}"
     );
-    assert_eq!(vfs.repair_reads.load(Ordering::Relaxed), writes - 1);
+    // Both `scan_seg` (buffered 64 KiB reads) and `replace_torn_tail`
+    // (64 KiB streaming copy) read `writes - 1` full 64 KiB chunks.
+    assert_eq!(vfs.repair_reads.load(Ordering::Relaxed), 2 * (writes - 1));
     assert_eq!(vfs.max_repair_write.load(Ordering::Relaxed), 64 * 1024);
     assert_eq!(
         vfs.inner.metadata(path).unwrap().len,
@@ -428,20 +430,33 @@ fn wal_repair_streams_many_chunks_and_preserves_original_on_io_failure() {
 
 #[test]
 fn wal_magic_header_and_payload_read_errors_are_not_eof_or_torn_tail() {
-    for read in 1..=3 {
-        let vfs = ReadFaultVfs::new(read, false);
-        write_magic(&vfs.inner, "00000001.log", MAGIC, true).unwrap();
-        write_frame(
-            &vfs.inner,
-            "00000001.log",
-            br#"{"lsn":1,"commit_ts":1,"ops":[]}"#,
-        );
-        assert!(
-            format!("{}", Wal::open(Arc::new(vfs), "", 0).err().unwrap())
-                .contains("injected WAL read failure"),
-            "read {read}"
-        );
+    // Read 1 fails the initial magic/buffered read on a single-frame segment.
+    let vfs = ReadFaultVfs::new(1, false);
+    write_magic(&vfs.inner, "00000001.log", MAGIC, true).unwrap();
+    write_frame(
+        &vfs.inner,
+        "00000001.log",
+        br#"{"lsn":1,"commit_ts":1,"ops":[]}"#,
+    );
+    assert!(
+        format!("{}", Wal::open(Arc::new(vfs), "", 0).err().unwrap())
+            .contains("injected WAL read failure"),
+        "read 1"
+    );
+
+    // Read 2 fails the second 64 KiB buffered refill mid-segment, which must
+    // propagate as a read error rather than looking like EOF or a torn tail.
+    let vfs = ReadFaultVfs::new(2, false);
+    write_magic(&vfs.inner, "00000001.log", MAGIC, true).unwrap();
+    for i in 1..=2_500u64 {
+        let frame = format!(r#"{{"lsn":{i},"commit_ts":{i},"ops":[]}}"#);
+        write_frame(&vfs.inner, "00000001.log", frame.as_bytes());
     }
+    assert!(
+        format!("{}", Wal::open(Arc::new(vfs), "", 0).err().unwrap())
+            .contains("injected WAL read failure"),
+        "read 2 (buffered refill)"
+    );
     // A hinted read must not rescan from zero on a genuine read failure.
     let vfs = Arc::new(ReadFaultVfs::new(usize::MAX, false));
     let payload = br#"{"lsn":1,"commit_ts":1,"ops":[]}"#;
@@ -457,15 +472,20 @@ fn wal_magic_header_and_payload_read_errors_are_not_eof_or_torn_tail() {
         br#"{"lsn":2,"commit_ts":2,"ops":[]}"#,
     );
     wal.lsn = 2;
-    wal.set_page_hint(Some(super::WalCursor {
-        lsn: 1,
-        seg_id: 1,
-        offset: MAGIC.len() as u64 + 8 + payload.len() as u64,
-        commit_ts: 1,
-    }));
-    vfs.fail_on.store(1, Ordering::Relaxed); // hinted scan's header read
-    let err = wal.records_after(1, 1).err().unwrap();
-    assert!(format!("{err}").contains("injected WAL read failure"));
+    for fail_on in 1..=2 {
+        wal.set_page_hint(Some(super::WalCursor {
+            lsn: 1,
+            seg_id: 1,
+            offset: MAGIC.len() as u64 + 8 + payload.len() as u64,
+            commit_ts: 1,
+        }));
+        vfs.fail_on.store(fail_on, Ordering::Relaxed);
+        let err = wal.records_after(1, 1).err().unwrap();
+        assert!(
+            format!("{err}").contains("injected WAL read failure"),
+            "hinted fail_on {fail_on}"
+        );
+    }
 }
 
 /// A barrier failure on a closed segment poisons the WAL, so no later frame

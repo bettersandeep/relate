@@ -1,5 +1,5 @@
 //! Segment framing shared by writable recovery and read-only follow.
-use std::io::SeekFrom;
+use std::io::{BufReader, Read, SeekFrom};
 
 use relate_core::{Error, Result};
 use relate_engine_api::RedoOp;
@@ -139,21 +139,64 @@ pub(super) fn classify_segment_header(vfs: &dyn Vfs, path: &str) -> Result<Segme
     })
 }
 
-/// Whether every byte from the file's current position to `file_len` is
-/// zero — the all-zeros shape of an unsynced length extension on a closed
+const SCAN_READ_BUF_BYTES: usize = 64 * 1024;
+
+struct VfsReader {
+    file: Box<dyn VfsFile>,
+    remaining: u64,
+    last_err: Option<Error>,
+}
+
+impl VfsReader {
+    fn new(file: Box<dyn VfsFile>, remaining: u64) -> Self {
+        Self {
+            file,
+            remaining,
+            last_err: None,
+        }
+    }
+}
+
+impl Read for VfsReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (buf.len() as u64).min(self.remaining) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        match self.file.read_exact(&mut buf[..n]) {
+            Ok(()) => {
+                self.remaining -= n as u64;
+                Ok(n)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_err = Some(err);
+                Err(std::io::Error::other(msg))
+            }
+        }
+    }
+}
+
+fn read_exact_buffered(reader: &mut BufReader<VfsReader>, buf: &mut [u8]) -> Result<()> {
+    if let Err(err) = reader.read_exact(buf) {
+        return Err(reader
+            .get_mut()
+            .last_err
+            .take()
+            .unwrap_or_else(|| Error::io(err.to_string())));
+    }
+    Ok(())
+}
+
+/// Whether every byte from the reader's current position to EOF (`left` bytes)
+/// is zero - the all-zeros shape of an unsynced length extension on a closed
 /// segment (ADR-1011). Read in bounded chunks on the heap; called only on the
 /// closed-segment length-0 path of `scan_seg`.
-fn tail_is_zero(f: &mut dyn VfsFile, file_len: u64) -> Result<bool> {
-    let pos = f.stream_position()?;
-    let mut left = file_len.checked_sub(pos).ok_or_else(|| {
-        Error::storage(format!(
-            "WAL tail scan of {file_len} bytes at position {pos}: position is past the file length"
-        ))
-    })?;
-    let mut buf = vec![0u8; 64 * 1024];
+fn tail_is_zero(reader: &mut BufReader<VfsReader>, mut left: u64) -> Result<bool> {
+    let mut buf = vec![0u8; SCAN_READ_BUF_BYTES];
     while left > 0 {
         let size = left.min(buf.len() as u64) as usize;
-        f.read_exact(&mut buf[..size])?;
+        read_exact_buffered(reader, &mut buf[..size])?;
         if buf[..size].iter().any(|&b| b != 0) {
             return Ok(false);
         }
@@ -244,6 +287,64 @@ pub(super) fn scan_dir(
                 last_ts: &mut last_ts,
             },
             SegSource { id: *id, active },
+            &mut *on_record,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn scan_after_inventory(
+    vfs: &dyn Vfs,
+    prefix: &str,
+    active_seg_id: Option<u32>,
+    closed: &[ClosedSegment],
+    from_lsn: u64,
+    on_record: &mut impl FnMut(WalRecord) -> Result<()>,
+) -> Result<()> {
+    let mut segs = Vec::new();
+    for seg in closed {
+        let Some(high) = &seg.high else {
+            continue;
+        };
+        if high.max_lsn <= from_lsn {
+            continue;
+        }
+        segs.push(seg.seg_id);
+    }
+    if let Some(active_id) = active_seg_id {
+        segs.push(active_id);
+    }
+    segs.sort_unstable();
+    segs.dedup();
+
+    let mut last_ts = segs
+        .first()
+        .and_then(|first| {
+            closed
+                .iter()
+                .rev()
+                .filter(|seg| seg.seg_id < *first)
+                .find_map(|seg| seg.high)
+        })
+        .map_or(0, |h| h.commit_ts);
+
+    for seg_id in segs {
+        let path = segment_path(prefix, seg_id);
+        let active =
+            Some(seg_id) == active_seg_id && !closed.iter().any(|seg| seg.seg_id == seg_id);
+        if classify_segment_header(vfs, &path)?.skips_scan(active) {
+            continue;
+        }
+        scan_seg(
+            vfs,
+            &path,
+            0,
+            ScanWindow {
+                from_lsn,
+                limit: usize::MAX,
+                last_ts: &mut last_ts,
+            },
+            SegSource { id: seg_id, active },
             &mut *on_record,
         )?;
     }
@@ -437,17 +538,27 @@ pub(super) fn scan_seg(
     // header: the ADR-0120 §4 corruption check (an ontology op in a
     // non-`MDBWAL04` segment) needs it per segment.
     let mut header = [0u8; 8];
-    f.read_exact(&mut header)?;
-    let Some(magic) = SegmentMagic::decode(&header) else {
-        return Err(Error::storage(format!("invalid WAL magic: {path}")));
-    };
-    if start_off > 0 {
+    let (mut reader, magic, mut pos) = if start_off == 0 {
+        let mut reader = BufReader::with_capacity(SCAN_READ_BUF_BYTES, VfsReader::new(f, file_len));
+        read_exact_buffered(&mut reader, &mut header)?;
+        let Some(magic) = SegmentMagic::decode(&header) else {
+            return Err(Error::storage(format!("invalid WAL magic: {path}")));
+        };
+        (reader, magic, MAGIC.len() as u64)
+    } else {
+        f.read_exact(&mut header)?;
+        let Some(magic) = SegmentMagic::decode(&header) else {
+            return Err(Error::storage(format!("invalid WAL magic: {path}")));
+        };
         if start_off < MAGIC.len() as u64 || start_off > file_len {
             return Err(Error::storage(format!("invalid WAL offset: {path}")));
         }
         f.seek(SeekFrom::Start(start_off))?;
-    }
-    let mut pos = start_off.max(MAGIC.len() as u64);
+        let reader =
+            BufReader::with_capacity(SCAN_READ_BUF_BYTES, VfsReader::new(f, file_len - start_off));
+        (reader, magic, start_off)
+    };
+    let mut payload = Vec::new();
     let mut delivered = 0;
     let mut end = None;
     let tail_at = loop {
@@ -464,7 +575,7 @@ pub(super) fn scan_seg(
             break Some(frame_start);
         }
         let mut hdr = [0u8; 8];
-        f.read_exact(&mut hdr)?;
+        read_exact_buffered(&mut reader, &mut hdr)?;
         pos += 8;
         let crc = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
@@ -485,7 +596,7 @@ pub(super) fn scan_seg(
         // a synced closed segment stay a hard corruption error. A length-0
         // header with a non-zero checksum field is always corruption.
         if len == 0 {
-            if hdr == [0u8; 8] && (segment.active || tail_is_zero(&mut *f, file_len)?) {
+            if hdr == [0u8; 8] && (segment.active || tail_is_zero(&mut reader, file_len - pos)?) {
                 break Some(frame_start);
             }
             return Err(Error::storage(format!(
@@ -499,8 +610,8 @@ pub(super) fn scan_seg(
             // Incomplete payload at EOF.
             break Some(frame_start);
         }
-        let mut payload = vec![0u8; len];
-        f.read_exact(&mut payload)?;
+        payload.resize(len, 0);
+        read_exact_buffered(&mut reader, &mut payload)?;
         pos = payload_end;
         if crc32fast::hash(&payload) != crc {
             if segment.active && pos == file_len {

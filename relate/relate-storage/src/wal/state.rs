@@ -470,6 +470,14 @@ impl WalState {
         }
     }
 
+    pub(super) fn live_inventory(&self) -> Result<(&WalSource, Option<u32>)> {
+        match self {
+            Self::Writable(w) => Ok((&w.source, Some(w.seg_id))),
+            Self::ReadOnly(ro) => Ok((&ro.source, ro.follow_cursor.map(|c| c.seg_id))),
+            Self::Released => Err(Self::released_history_error()),
+        }
+    }
+
     pub(super) fn live_inventory_mut(&mut self) -> Result<(&mut WalSource, Option<u32>)> {
         match self {
             Self::Writable(w) => Ok((&mut w.source, Some(w.seg_id))),

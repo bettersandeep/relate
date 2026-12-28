@@ -192,23 +192,25 @@ fn remove_if_drops_only_when_the_predicate_holds() {
 fn a_refused_batch_leaves_the_store_untouched() {
     let ids = IdVec::new();
     ids.insert(0, "warm");
-    let refused =
-        ids.install_batch(
-            vec![(1, "a"), (2, "b"), (0, "refused")],
-            |previous| match previous {
-                Some(value) if *value == "warm" => Err(relate_core::Error::storage("refused")),
-                _ => Ok(()),
-            },
-        );
+    let refused = ids.install_batch(
+        vec![(1, "a"), (2, "b"), (0, "refused")],
+        |_id, previous| match previous {
+            Some(value) if *value == "warm" => Err(relate_core::Error::storage("refused")),
+            _ => Ok(()),
+        },
+        |value| value,
+    );
     assert!(refused.is_err());
     assert_eq!(*ids.get(&0).unwrap(), "warm");
     assert!(ids.get(&1).is_none() && ids.get(&2).is_none());
     assert_eq!(ids.span(), 1, "no row was planted, no slot was grown");
 
     assert!(
-        ids.install_batch(Vec::new(), |_| Err(relate_core::Error::storage(
-            "never run"
-        )))
+        ids.install_batch(
+            Vec::new(),
+            |_, _| Err(relate_core::Error::storage("never run")),
+            |value| value,
+        )
         .is_ok(),
         "an empty batch is not a refusal"
     );
