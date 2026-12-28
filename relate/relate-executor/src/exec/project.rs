@@ -11,7 +11,7 @@ use crate::ctx::ExecCtx;
 use crate::eval::expr_vars;
 use crate::metrics::ParkedRecord;
 use crate::overlay::{ExecGraph, MaterializeCache};
-use crate::row::Row;
+use crate::row::{Row, RowNames};
 
 use super::aggregate::{aggregate_ex, Aggregation, EmptyKeylessAgg};
 use super::classification::{ProjectionClass, ProjectionFields, ProjectionShape};
@@ -19,12 +19,13 @@ use super::order::{page, PageBounds};
 use super::pattern_policies::MatchFold;
 use super::post_merge::{adopt_rows, land_feed, Landed, LandedTail};
 use super::scope::{
-    return_columns, star_keeps_binding, star_scope_names_seeded, visible_keys_excluding, Scope,
+    has_duplicate_names, return_columns, star_keeps_binding, star_scope_names_seeded,
+    visible_keys_excluding, Scope,
 };
 use super::stream::{RowStream, Settle};
 use super::{materialize_rows_strict, QueryResult, RowFeed};
 use crate::consumer::{SinkStep, StreamSink};
-use crate::csv::carry_position_keys;
+use crate::csv::{carry_position_keys, POSITION_KEYS};
 
 /// The one class construction over a clause's fields and the scope it
 /// runs under — the scope's star exclusion becomes the class's own fact
@@ -742,12 +743,13 @@ pub(super) fn project_scoped_batch(
 /// (an unexcluded binding survives `*` unconditionally), the one home
 /// of that fact.
 fn star_rows<'r, 'f: 'r>(run: &mut ProjectionRun<'r>, stream: RowStream<'f>) -> Result<Landed> {
-    land_projected(
-        run,
-        stream,
-        keep_bindings(run.class, run.scope),
-        star_output_row,
-    )
+    let keep = keep_bindings(run.class, run.scope);
+    let graph = run.graph;
+    let params = run.params;
+    let class = run.class;
+    land_projected(run, stream, move |refresh, row| {
+        star_output_row(graph, params, class, &keep, refresh, row)
+    })
 }
 
 /// The `*` shape's row assembly: the visible incoming bindings plus the
@@ -805,38 +807,20 @@ fn aggregate_rows<'r, 'f: 'r>(run: &mut ProjectionRun<'r>, feed: RowFeed<'f>) ->
     Ok(agg)
 }
 
-/// The row-assembly builder the landing shapes delegate to — the shared
-/// signature of [`star_output_row`] and [`plain_output_row`], named once
-/// as the type [`land_projected`]'s builder parameter carries.
-type RowBuilder = fn(
-    &ExecGraph<'_>,
-    &BTreeMap<String, Value>,
-    &ProjectionClass<'_>,
-    &HashSet<String>,
-    &mut Refresh<'_>,
-    Row,
-) -> Result<Row>;
-
-/// The one landing for the row-assembly shapes — the exact body the
-/// `*` ([`star_rows`]) and plain ([`plain_rows`]) modes shared, now
-/// stated once: the run's facts unpacked into [`land_feed`] over a
-/// builder closure that delegates to the shape's own row assembly
-/// ([`star_output_row`], [`plain_output_row`]) with the kept-binding
-/// set it reads. The two shapes differ only in that assembly and their
-/// keep derivation, never in how the landing runs.
+/// The one landing for the row-assembly shapes: the run's facts unpacked
+/// into [`land_feed`] over a builder closure that delegates to the shape's
+/// own row assembly ([`star_output_row`], [`plain_output_row`]).
 ///
 /// A feed whose pulls still write entity state (ADR-0859: a `SET`'s
 /// barrier the projection streams over) lands its rows under the deferred
-/// policy ([`Refresh::Deferred`]) and, once the feed is spent or stopped —
-/// every remaining write batch has run by then — re-reads their bound
-/// entities and only then inflates them, so a returned or carried entity
-/// is the state serial clause order leaves, not the one its own batch
-/// left, while the feed keeps streaming into the page.
+/// policy ([`Refresh::Deferred`]) and, once the feed is spent or stopped,
+/// re-reads their bound entities and only then inflates them, so a returned
+/// or carried entity is the state serial clause order leaves, not the one
+/// its own batch left, while the feed keeps streaming into the page.
 fn land_projected<'r, 'f: 'r>(
     run: &mut ProjectionRun<'r>,
     stream: RowStream<'f>,
-    keep: HashSet<String>,
-    build: RowBuilder,
+    mut build: impl FnMut(&mut Refresh<'_>, Row) -> Result<Row>,
 ) -> Result<Landed> {
     let graph = run.graph;
     let params = run.params;
@@ -846,24 +830,43 @@ fn land_projected<'r, 'f: 'r>(
     // batch ([`Refresh::defer_for`]).
     run.refresh.defer_for(stream.settle_due());
     let refresh = &mut run.refresh;
-    let built = move |row| build(graph, params, class, &keep, refresh, row);
+    let built = move |row| build(refresh, row);
     let mut landed = land_feed(graph, params, class, bounds, stream, built)?;
     run.refresh.after_landing(graph, &mut landed.rows);
     Ok(landed)
 }
 
 /// The plain projection mode: each item over the incoming row, the kept
-/// bindings the subclauses may name, then the parked order keys — one
-/// landing policy per output row. The items, the parked-key plan and the
-/// plain WHERE are the classification's own — read from it, never handed
-/// back as loose parameters.
+/// bindings the subclauses may name, then the parked order keys. Precomputes
+/// `RowNames` once before the row loop so each row builds with
+/// `Row::from_names` and `Vec::with_capacity` without per-row string clones
+/// or `RowSchema::appended` locks.
 fn plain_rows<'r, 'f: 'r>(run: &mut ProjectionRun<'r>, stream: RowStream<'f>) -> Result<Landed> {
-    land_projected(
-        run,
-        stream,
-        keep_bindings(run.class, run.scope),
-        plain_output_row,
-    )
+    let mut keep = keep_bindings(run.class, run.scope);
+    let fast_schema = (!has_duplicate_names(&run.class.out_names)
+        && !run
+            .class
+            .out_names
+            .iter()
+            .any(|name| POSITION_KEYS.contains(&name.as_str())))
+    .then(|| {
+        keep.retain(|name| !run.class.out_names.iter().any(|out| out == name));
+        RowNames::new(&run.class.out_names)
+    });
+    let graph = run.graph;
+    let params = run.params;
+    let class = run.class;
+    land_projected(run, stream, move |refresh, row| {
+        plain_output_row(
+            graph,
+            params,
+            class,
+            fast_schema.as_ref(),
+            &keep,
+            refresh,
+            row,
+        )
+    })
 }
 
 /// The bindings a plain projection keeps from its incoming row: the ones a
@@ -912,10 +915,29 @@ fn plain_output_row(
     graph: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
     class: &ProjectionClass<'_>,
+    fast_schema: Option<&RowNames>,
     keep: &HashSet<String>,
     refresh: &mut Refresh<'_>,
     mut row: Row,
 ) -> Result<Row> {
+    if let Some(schema) = fast_schema {
+        let mut values = Vec::with_capacity(class.out_names.len());
+        for (_, slot) in class.value_items() {
+            let val = slot.eval(graph, &row, params)?;
+            values.push(refresh.apply(graph, val));
+        }
+        let mut row2 = Row::from_names(schema, values);
+        carry_position_keys(&row, &mut row2);
+        if !keep.is_empty() {
+            for (name, value) in row.iter_mut() {
+                if keep.contains(name.as_str()) {
+                    row2.insert_name(name, std::mem::replace(value, Value::Null));
+                }
+            }
+        }
+        drop(row);
+        return Ok(row2);
+    }
     // Reserved to the item count: `collect::<Result<Vec<_>>>()` reports a
     // size hint of 0, and the first push would allocate spare slots the
     // ledger does not charge.

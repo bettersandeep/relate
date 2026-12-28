@@ -12,11 +12,11 @@ use relate_names::SmallName;
 
 use crate::eval::{eval, eval_row_invariant, is_agg_expr};
 use crate::overlay::ExecGraph;
-use crate::row::Row;
+use crate::row::{Row, RowNames};
 
 use super::super::classification::WhereMode;
 use super::super::order::{park_order_keys, OrderKeys};
-use super::super::scope::visible_keys_excluding;
+use super::super::scope::{has_duplicate_names, visible_keys_excluding};
 use super::super::stream::RowStream;
 use super::bill::{GroupBill, InputBill};
 use super::eval::{agg_eval, AggScope};
@@ -374,6 +374,13 @@ impl<'a> Aggregation<'a> {
         // ADR-0198 ruling 1: a `*` item projects the row's carried
         // variables through alongside the aggregate aliases.
         let has_star = roles.iter().any(|role| matches!(role, ItemRole::Star));
+        let item_names: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(i, p)| p.output_name(i))
+            .collect();
+        let fast_schema =
+            (!has_star && !has_duplicate_names(&item_names)).then(|| RowNames::new(&item_names));
         for group in 0..group_count {
             // The group's own first row — narrowed to the columns this
             // finish reads — is the seed every non-aggregate leaf reads;
@@ -386,31 +393,60 @@ impl<'a> Aggregation<'a> {
                 keys: key_values,
             } = seeds.take(group);
             let seed_row = seed.as_ref().or(import_scope.as_deref());
-            let mut n = seed_row.cloned().unwrap_or_default();
             let folded = accs.finish_group(group, graph, seed.as_ref(), params);
-            if has_star {
-                // The variables `*` carries are already in the first-row
-                // seed; keep the internal `__*` names out of the projected
-                // row, the same filter the non-aggregating `*` path applies.
-                n.retain(|name, _| !graph.is_internal_key(name));
-            }
-            for (i, (p, role)) in items.iter().zip(&roles).enumerate() {
-                let val = match *role {
-                    ItemRole::Star => continue,
-                    ItemRole::Aggregate => agg_eval(
-                        graph,
-                        AggScope::of_group(&folded, seed_row),
-                        &p.expr,
-                        params,
-                    )?,
-                    ItemRole::Key(slot) => key_values[slot].clone(),
-                    ItemRole::Leaf => match seed_row {
-                        Some(row) => eval(graph, row, &p.expr, params)?,
-                        None => eval_row_invariant(&p.expr, graph, params)?.unwrap_or(Value::Null),
-                    },
+            let mut n =
+                if let Some(schema) = fast_schema
+                    .as_ref()
+                    .filter(|_| seed_row.is_none_or(Row::is_empty))
+                {
+                    let mut values = Vec::with_capacity(item_names.len());
+                    for (p, role) in items.iter().zip(&roles) {
+                        let val = match *role {
+                            ItemRole::Star => continue,
+                            ItemRole::Aggregate => agg_eval(
+                                graph,
+                                AggScope::of_group(&folded, seed_row),
+                                &p.expr,
+                                params,
+                            )?,
+                            ItemRole::Key(slot) => key_values[slot].clone(),
+                            ItemRole::Leaf => match seed_row {
+                                Some(row) => eval(graph, row, &p.expr, params)?,
+                                None => eval_row_invariant(&p.expr, graph, params)?
+                                    .unwrap_or(Value::Null),
+                            },
+                        };
+                        values.push(val);
+                    }
+                    Row::from_names(schema, values)
+                } else {
+                    let mut n = seed_row.cloned().unwrap_or_default();
+                    if has_star {
+                        // The variables `*` carries are already in the first-row
+                        // seed; keep the internal `__*` names out of the projected
+                        // row, the same filter the non-aggregating `*` path applies.
+                        n.retain(|name, _| !graph.is_internal_key(name));
+                    }
+                    for (i, (p, role)) in items.iter().zip(&roles).enumerate() {
+                        let val = match *role {
+                            ItemRole::Star => continue,
+                            ItemRole::Aggregate => agg_eval(
+                                graph,
+                                AggScope::of_group(&folded, seed_row),
+                                &p.expr,
+                                params,
+                            )?,
+                            ItemRole::Key(slot) => key_values[slot].clone(),
+                            ItemRole::Leaf => match seed_row {
+                                Some(row) => eval(graph, row, &p.expr, params)?,
+                                None => eval_row_invariant(&p.expr, graph, params)?
+                                    .unwrap_or(Value::Null),
+                            },
+                        };
+                        n.insert_name(&item_names[i], val);
+                    }
+                    n
                 };
-                n.insert(p.output_name(i), val);
-            }
             // Park the `ORDER BY` keys beside the projected columns, through
             // the same decision and writer every other projection path uses.
             // A key reads `n`, the projected row, so an aggregate call in it
@@ -446,7 +482,7 @@ impl<'a> Aggregation<'a> {
                     plan.predicate(),
                     params,
                 )?;
-                n.insert(plan.parked().to_string(), keeps);
+                n.insert_name(plan.parked(), keeps);
             }
             // The resolved aggregate values are shared with `n` until the
             // folded group lets go; drop it so the output row's landing

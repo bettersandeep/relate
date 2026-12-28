@@ -502,6 +502,60 @@ impl Row {
         }
     }
 
+    /// Truncate this row to a prefix schema in O(1) without reallocating
+    /// the value buffer or rebuilding the schema.
+    pub(crate) fn truncate_to(&mut self, names: &RowNames) {
+        debug_assert!(
+            names.0.names.len() <= self.values.len()
+                && self.schema.names[..names.0.names.len()] == names.0.names[..],
+            "truncate target schema must be a prefix of this row's schema"
+        );
+        self.values.truncate(names.0.names.len());
+        self.schema = Arc::clone(&names.0);
+    }
+
+    /// Project this row onto `slots` using a prebuilt shared `RowNames`
+    /// schema, moving values without cloning column names or allocating a
+    /// new schema.
+    pub(crate) fn project_slots(&mut self, slots: &[usize], names: &RowNames) {
+        debug_assert_eq!(slots.len(), names.0.names.len());
+        let mut values = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            values.push(std::mem::replace(&mut self.values[slot], Value::Null));
+        }
+        self.schema = Arc::clone(&names.0);
+        self.values = values;
+    }
+
+    /// Retain columns whose name satisfies `keep` across a batch of rows,
+    /// caching the kept slots and target `RowNames` per input schema so
+    /// uniform batches avoid per-row schema rebuilds and share one target
+    /// `Arc<RowSchema>`.
+    pub(crate) fn retain_by_name_batch(rows: &mut [Row], mut keep: impl FnMut(&str) -> bool) {
+        let mut last: Option<(SchemaKey, RetentionPlan)> = None;
+        let mut extras: Vec<(SchemaKey, RetentionPlan)> = Vec::new();
+        for row in rows {
+            if let Some((key, plan)) = last.as_ref() {
+                if key.is(row) {
+                    plan.apply(row);
+                    continue;
+                }
+            }
+            if let Some((_, plan)) = extras.iter().find(|(key, _)| key.is(row)) {
+                plan.apply(row);
+                continue;
+            }
+            let key = row.schema_key();
+            let plan = RetentionPlan::for_schema(&row.schema.names, &mut keep);
+            plan.apply(row);
+            if last.is_none() {
+                last = Some((key, plan));
+            } else {
+                extras.push((key, plan));
+            }
+        }
+    }
+
     pub fn entry(&mut self, key: String) -> RowEntry<'_> {
         let slot = self.schema.slot(&key);
         RowEntry {
@@ -545,6 +599,49 @@ impl Row {
         }
         self.schema = RowSchema::from_names(&names);
         self.values = values;
+    }
+}
+
+enum RetentionPlan {
+    KeepAll,
+    Truncate(RowNames),
+    Project { slots: Vec<usize>, schema: RowNames },
+}
+
+impl RetentionPlan {
+    fn for_schema(names: &[String], keep: &mut impl FnMut(&str) -> bool) -> Self {
+        let mut kept_slots = Vec::with_capacity(names.len());
+        let mut kept_names = Vec::with_capacity(names.len());
+        for (slot, name) in names.iter().enumerate() {
+            if keep(name.as_str()) {
+                kept_slots.push(slot);
+                kept_names.push(name.clone());
+            }
+        }
+        if kept_slots.len() == names.len() {
+            return Self::KeepAll;
+        }
+        let is_prefix = kept_slots
+            .iter()
+            .enumerate()
+            .all(|(index, &slot)| index == slot);
+        let schema = RowNames::new(&kept_names);
+        if is_prefix {
+            Self::Truncate(schema)
+        } else {
+            Self::Project {
+                slots: kept_slots,
+                schema,
+            }
+        }
+    }
+
+    fn apply(&self, row: &mut Row) {
+        match self {
+            Self::KeepAll => {}
+            Self::Truncate(schema) => row.truncate_to(schema),
+            Self::Project { slots, schema } => row.project_slots(slots, schema),
+        }
     }
 }
 
@@ -909,5 +1006,67 @@ mod tests {
         for name in row.keys() {
             assert!(row.get(name).is_some());
         }
+    }
+
+    #[test]
+    fn retain_by_name_batch_shares_schema_for_truncate_and_project() {
+        let base_names = RowNames::new(&[
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "__ord0".to_string(),
+            "__ord1".to_string(),
+        ]);
+        let mut rows: Vec<Row> = (0..16)
+            .map(|i| {
+                Row::from_names(
+                    &base_names,
+                    vec![
+                        Value::Int(i),
+                        Value::Int(i + 1),
+                        Value::Int(i + 2),
+                        Value::Int(i + 3),
+                        Value::Int(i + 4),
+                    ],
+                )
+            })
+            .collect();
+
+        // Prefix truncation (unpark tail keys)
+        Row::retain_by_name_batch(&mut rows, |name| !name.starts_with("__ord"));
+        let ptr = rows[0].schema_ptr();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.schema_ptr(), ptr);
+            assert_eq!(row.len(), 3);
+            assert_eq!(row.get("a"), Some(&Value::Int(i as i64)));
+            assert_eq!(row.get("b"), Some(&Value::Int(i as i64 + 1)));
+            assert_eq!(row.get("c"), Some(&Value::Int(i as i64 + 2)));
+            assert_eq!(row.get("__ord0"), None);
+        }
+
+        // Non-prefix projection (drop middle column "b")
+        Row::retain_by_name_batch(&mut rows, |name| name != "b");
+        let ptr2 = rows[0].schema_ptr();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.schema_ptr(), ptr2);
+            assert_eq!(row.len(), 2);
+            assert_eq!(row.get("a"), Some(&Value::Int(i as i64)));
+            assert_eq!(row.get("b"), None);
+            assert_eq!(row.get("c"), Some(&Value::Int(i as i64 + 2)));
+        }
+
+        // Mixed-schema batch
+        let alt_names = RowNames::new(&["x".to_string(), "c".to_string()]);
+        let mut mixed = vec![
+            rows[0].clone(),
+            Row::from_names(&alt_names, vec![Value::Int(99), Value::Int(100)]),
+            rows[1].clone(),
+        ];
+        Row::retain_by_name_batch(&mut mixed, |name| name == "c");
+        assert_eq!(mixed[0].schema_ptr(), mixed[2].schema_ptr());
+        assert_eq!(mixed[0].get("c"), Some(&Value::Int(2)));
+        assert_eq!(mixed[1].get("c"), Some(&Value::Int(100)));
+        assert_eq!(mixed[1].len(), 1);
+        assert_eq!(mixed[2].get("c"), Some(&Value::Int(3)));
     }
 }

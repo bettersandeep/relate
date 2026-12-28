@@ -502,9 +502,7 @@ pub(crate) fn live_from(suffix: &[Clause]) -> Option<HashSet<String>> {
 }
 
 pub(crate) fn trim_rows(graph: &ExecGraph<'_>, rows: &mut [Row], live: &HashSet<String>) {
-    for row in rows {
-        row.retain(|k, _| live.contains(k) || graph.is_internal_key(k));
-    }
+    Row::retain_by_name_batch(rows, |k| live.contains(k) || graph.is_internal_key(k));
 }
 
 pub(crate) fn match_scope(

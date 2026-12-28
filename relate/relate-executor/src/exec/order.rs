@@ -5,6 +5,7 @@
 //! stellar round: the order family is the projection's sibling concern,
 //! not a section of it).
 
+use std::cell::RefCell;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashSet};
 
@@ -14,7 +15,7 @@ use relate_names::SmallName;
 
 use crate::eval::{eval, is_agg_expr};
 use crate::overlay::ExecGraph;
-use crate::row::Row;
+use crate::row::{Row, RowRung, SchemaKey};
 
 use super::scope::is_star_item;
 use super::scope::{projection_names, projects_name, result_column};
@@ -53,6 +54,7 @@ fn uncolliding_parked_prefix(graph: &ExecGraph<'_>, columns: &[String]) -> Strin
 /// anything.
 pub(crate) struct OrderKeys<'a> {
     plan: Vec<KeyPlan<'a>>,
+    park_cache: RefCell<Option<(SchemaKey, RowRung)>>,
 }
 
 /// One key's row-independent plan: the key itself, the projected column it
@@ -251,7 +253,10 @@ impl<'a> OrderKeys<'a> {
     ) -> Self {
         let mut keys = keys.into_iter().peekable();
         if keys.peek().is_none() {
-            return Self { plan: Vec::new() };
+            return Self {
+                plan: Vec::new(),
+                park_cache: RefCell::new(None),
+            };
         }
         let columns = columns();
         let prefix = uncolliding_parked_prefix(graph, &columns);
@@ -265,6 +270,7 @@ impl<'a> OrderKeys<'a> {
                     parked: format!("{prefix}{index}"),
                 })
                 .collect(),
+            park_cache: RefCell::new(None),
         }
     }
 
@@ -375,23 +381,47 @@ pub(crate) fn parked_values(
         .collect()
 }
 
-/// Write each key's resolved value under its parked column — the one write
-/// half of [`park_order_keys`], shared with the folded-aggregate path that
-/// resolves its values statically.
+/// Write each key's resolved value under its parked column. Caches the
+/// extended [`RowRung`] for the last seen input schema so uniform batches
+/// stamp values in O(1) without per-row string allocations or
+/// `RowSchema::appended` locks.
 pub(crate) fn park_values(keys: &OrderKeys<'_>, row: &mut Row, parked: Vec<Value>) {
+    if keys.is_empty() {
+        return;
+    }
+    debug_assert_eq!(parked.len(), keys.len());
+    {
+        let cache = keys.park_cache.borrow();
+        if let Some((input, rung)) = cache.as_ref() {
+            if input.is(row) {
+                row.stamp(rung, parked);
+                return;
+            }
+        }
+    }
+    let all_fresh = (0..keys.len()).all(|index| !row.contains_key(keys.name(index)));
+    if all_fresh {
+        let input = row.schema_key();
+        let rung = RowRung::past(row, (0..keys.len()).map(|index| Some(keys.name(index))));
+        row.stamp(&rung, parked);
+        *keys.park_cache.borrow_mut() = Some((input, rung));
+        return;
+    }
     for (index, value) in parked.into_iter().enumerate() {
-        row.insert(keys.name(index).to_string(), value);
+        row.insert_name(keys.name(index), value);
     }
 }
 
 /// Remove the parked `ORDER BY` columns from every row once the sort has
-/// consumed them — the one strip loop, shared by every projection path.
+/// consumed them. Tail-parked keys truncate in O(1) and share one target
+/// `Arc<RowSchema>` across the batch.
 pub(crate) fn unpark_order_keys(keys: &OrderKeys<'_>, rows: &mut [Row]) {
-    for row in rows {
-        for index in 0..keys.len() {
-            row.shift_remove(keys.name(index));
-        }
+    if keys.is_empty() || rows.is_empty() {
+        return;
     }
+    Row::retain_by_name_batch(rows, |name| {
+        !(0..keys.len()).any(|index| keys.name(index) == name)
+    });
 }
 
 /// The projected column a key whose expression is exactly `expr` answers
