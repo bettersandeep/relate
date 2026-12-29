@@ -39,15 +39,16 @@ on:
     - cron: "20 4 * * 0"
   # The scheduled triggers only fire on the default branch; a manual run
   # exercises every lane on a feature branch before merge. `only: mutation`
-  # runs the weekly mutation lane alone (a full run is hours of runner time).
+  # runs the weekly mutation lane alone (a full run is hours of runner time);
+  # `only: corpus-candidates` runs the weekly bug-corpus miner alone.
   workflow_dispatch:
     inputs:
       only:
-        description: "Run one lane only: `mutation`; empty runs every lane"
+        description: "Run one lane only: `mutation` or `corpus-candidates`; empty runs every lane"
         required: false
         default: ""
         type: choice
-        options: ["", "mutation"]
+        options: ["", "mutation", "corpus-candidates"]
 
 # CI is not a user session: the CLI's anonymous usage metrics
 # (ADR-0079) are opted out on every relate spawn a lane of this
@@ -69,7 +70,7 @@ jobs:
   # job; this lane adds the timing signal and the p50/p99 report.
   ldbc-sf01:
     name: LDBC SF0.1 full latency suite
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     # Checkout is the only token use; the SF0.1 extract fetch and the
@@ -127,7 +128,7 @@ jobs:
   # on a pull request.
   memory-controls-full:
     name: Memory controls full calibration
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
     timeout-minutes: 60
     permissions:
@@ -206,7 +207,7 @@ jobs:
   # the step summary and does not comment on a pull request.
   memory-shape:
     name: Memory shape
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
     timeout-minutes: 40
     permissions:
@@ -284,7 +285,7 @@ jobs:
   # report steps read `!cancelled()` so a red run still publishes.
   memory-shape-indexed:
     name: Memory shape (indexed)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ${{ vars.LOADTEST_RUNNER }}
     timeout-minutes: 40
     permissions:
@@ -367,7 +368,7 @@ jobs:
   # binary and need no image.
   docker-smoke:
     name: Docker image build + smoke (ADR-0128)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Checkout plus `make docker`'s pinned sccache-release fetch through
@@ -434,7 +435,7 @@ jobs:
   # same suites at the ci() scale (0.05) in the dev profile.
   large-fixtures:
     name: Full-scale dataset fixtures (RELATE_FULL_DATA=1)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 70
     # Checkout is the only token use.
@@ -490,7 +491,7 @@ jobs:
   # per-PR test in the shared integration binary. The bound is not widened.
   open-peak-rss:
     name: Open churn peak RSS (ADR-0664)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -513,7 +514,7 @@ jobs:
   # re-pin itself is deliberate (docs/testing/cadences.md).
   baseline-image-drift:
     name: Baseline image drift (Docker Hub vs the pins)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -535,7 +536,7 @@ jobs:
   # closes it on the next green (scripts/cadence_red_streak.py).
   cadence-red-streak:
     name: Cadence red-streak alert
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '30 3 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '30 3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -558,7 +559,7 @@ jobs:
   # token is the workflow's own (the repository creates no secret for this).
   corpus-candidates:
     name: Bug corpus candidates (weekly miner)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '20 4 * * 0'
+    if: (github.event_name == 'workflow_dispatch' && (inputs.only == '' || inputs.only == 'corpus-candidates')) || github.event.schedule == '20 4 * * 0'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -582,7 +583,7 @@ jobs:
   # the wasm32 cargo checks.
   wasm-full:
     name: WASM full (browser smokes + release bundle)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '17 */6 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '17 */6 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 65
     # Checkout plus the wasm-toolchain release download the
@@ -693,7 +694,7 @@ jobs:
   # rules apply to this lane too.
   os-sweep:
     name: OS sweep (${{ matrix.os }})
-    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '17 */6 * * *'
+    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '17 */6 * * *'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 195
     # Checkout is the only token use.
@@ -783,7 +784,7 @@ jobs:
   # (7 to 8 each).
   mutation:
     name: Mutation lane (${{ matrix.target }} ${{ matrix.shard }})
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '20 4 * * 0'
+    if: (github.event_name == 'workflow_dispatch' && (inputs.only == '' || inputs.only == 'mutation')) || github.event.schedule == '20 4 * * 0'
     runs-on: linux-4-core-x86
     permissions:
       contents: read
@@ -871,7 +872,7 @@ jobs:
   mutation-verdict:
     name: Mutation lane verdict
     needs: mutation
-    if: always() && (github.event_name == 'workflow_dispatch' && inputs.only != 'probe' || github.event.schedule == '20 4 * * 0')
+    if: always() && ((github.event_name == 'workflow_dispatch' && (inputs.only == '' || inputs.only == 'mutation')) || github.event.schedule == '20 4 * * 0')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
