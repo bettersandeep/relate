@@ -54,6 +54,27 @@ fn the_keyword_aware_escaper_round_trips_every_name() {
     assert_render_round_trips("quote_identifier", quote_identifier);
 }
 
+/// The round trip can fail: an escaper that wraps the name in backticks but
+/// does not double a backtick inside it writes text that does not parse (or
+/// parses to another name) for the names that hold one, and the round trip
+/// goes red on it.
+#[test]
+fn an_escaper_that_loses_a_backtick_turns_the_round_trip_red() {
+    fn forgets_to_double_backticks(name: &str) -> String {
+        format!("`{name}`")
+    }
+    let red = std::panic::catch_unwind(|| {
+        assert_render_round_trips("planted escaper", forgets_to_double_backticks);
+    });
+    let panic = red.expect_err("an escaper that loses a backtick must fail the round trip");
+    let text = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .expect("the round trip panics with a message");
+    assert!(text.contains("planted escaper: "), "{text}");
+}
+
 /// The three schema objects of one name: a node index, a relationship
 /// index and a constraint, each named after the name plus a kind suffix.
 fn schema_ddl(name: &str) -> [String; 3] {
