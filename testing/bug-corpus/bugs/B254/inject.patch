@@ -1,15 +1,15 @@
 diff --git a/relate/relate-executor/src/graph/entity_mutation.rs b/relate/relate-executor/src/graph/entity_mutation.rs
-index c5646d5ec..cda313be5 100644
+index d0d8f2faa..259e198e5 100644
 --- a/relate/relate-executor/src/graph/entity_mutation.rs
 +++ b/relate/relate-executor/src/graph/entity_mutation.rs
-@@ -89,7 +89,9 @@ impl Graph {
-         // hops is born carrying its labels with chunks already in place:
-         // its labels enter those degree histograms here, the pairing
+@@ -84,7 +84,9 @@ impl Graph {
+         // is born carrying its labels with chunks already in place: its
+         // labels enter those degree histograms here, the pairing
          // `unbucket_removed_labels` releases against.
--        if let Some(label_ids) = retained_labels {
-+        if let Some(label_ids) = retained_labels
-+            .filter(|_| !(relate_core::corpus_trigger!("B254", true) && relate_core::corpus_on!("B254")))
-+        {
-             self.rebucket_added_labels(id, &label_ids);
-         }
+-        self.rebucket_labels_over_retained_hops(id);
++        if !(relate_core::corpus_trigger!("B254", true) && relate_core::corpus_on!("B254")) {
++            self.rebucket_labels_over_retained_hops(id);
++        }
          self.index_add(id);
+         // ADR-0781: dirty-mark cached node fulltext slots strictly after
+         // install (apply-before-dirty).

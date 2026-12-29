@@ -105,11 +105,14 @@ class ManualRunSelectsLanes(unittest.TestCase):
 
     def test_the_input_offers_each_single_lane_job(self):
         options = workflow("background-cadences.yml")[ON_KEY]["workflow_dispatch"]["inputs"]["only"]["options"]
-        self.assertEqual(options, ["", "mutation", "corpus-candidates"])
+        self.assertEqual(options, ["", "mutation", "corpus-candidates", "bug-corpus"])
 
     def test_only_corpus_candidates_runs_the_miner_and_nothing_else(self):
         ran = ran_for("workflow_dispatch", "corpus-candidates")
         self.assertEqual(ran, {"corpus-candidates"})
+
+    def test_only_bug_corpus_runs_the_monthly_lane_and_nothing_else(self):
+        self.assertEqual(ran_for("workflow_dispatch", "bug-corpus"), {"bug-corpus"})
 
     def test_only_mutation_runs_the_mutation_lane_and_its_verdict_alone(self):
         ran = ran_for("workflow_dispatch", "mutation")
@@ -122,6 +125,41 @@ class ManualRunSelectsLanes(unittest.TestCase):
     def test_the_weekly_schedule_runs_the_miner_and_the_mutation_lane(self):
         ran = ran_for("schedule", schedule="20 4 * * 0")
         self.assertEqual(ran, {"mutation", "mutation-verdict", "corpus-candidates"})
+
+    def test_the_monthly_schedule_runs_the_bug_corpus_lane_and_no_other(self):
+        self.assertEqual(ran_for("schedule", schedule="0 5 2 * *"), {"bug-corpus"})
+
+    def test_no_other_schedule_runs_the_bug_corpus_lane(self):
+        for cron in ("30 3 * * *", "17 */6 * * *", "20 4 * * 0"):
+            self.assertNotIn("bug-corpus", ran_for("schedule", schedule=cron), cron)
+
+
+class BugCorpusLane(unittest.TestCase):
+    """The monthly lane is read-only, never gates, and its steps survive a red one."""
+
+    def test_the_lane_has_read_only_permission_a_timeout_and_the_shared_setup(self):
+        job = jobs()["bug-corpus"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertIsInstance(job["timeout-minutes"], int)
+        self.assertTrue(any(s.get("uses") == "./.github/actions/setup-rust-ci" for s in job["steps"]))
+
+    def test_every_step_after_the_setup_runs_even_when_an_earlier_one_failed(self):
+        steps = jobs()["bug-corpus"]["steps"]
+        after = steps[[s.get("uses") for s in steps].index("./.github/actions/setup-rust-ci") + 1:]
+        self.assertTrue(after)
+        for step in after:
+            self.assertEqual(step.get("if"), "${{ !cancelled() }}", step.get("name"))
+
+    def test_every_run_step_of_the_lane_has_its_own_timeout(self):
+        for step in jobs()["bug-corpus"]["steps"]:
+            if "run" in step and "timeout-minutes" not in step:
+                self.fail(step.get("name"))
+
+    def test_the_job_level_env_names_no_runner_context(self):
+        self.assertNotIn("runner.", str(jobs()["bug-corpus"].get("env", {})))
+
+    def test_the_lane_is_not_a_needed_job_of_the_pull_request_gate(self):
+        self.assertNotIn("bug-corpus", workflow("ci.yml").get("jobs", {}))
 
 
 if __name__ == "__main__":

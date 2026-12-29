@@ -83,7 +83,17 @@ pub(crate) fn place(tree: &Path, patch: &Path) -> Result<Placed, String> {
     if git(tree, &["apply", "--index", patch]).is_ok() {
         return Ok(Placed::Exact);
     }
-    git(tree, &["apply", "--index", "-3", patch]).map(|_| Placed::ThreeWay)
+    // A three-way apply that conflicts leaves conflict markers in the tree and
+    // unmerged index entries, which would break every later bug's build:
+    // restore the tree to what it held before this patch.
+    let before = git(tree, &["write-tree"])?;
+    match git(tree, &["apply", "--index", "-3", patch]) {
+        Ok(_) => Ok(Placed::ThreeWay),
+        Err(e) => {
+            git(tree, &["read-tree", "--reset", "-u", before.trim()])?;
+            Err(e)
+        }
+    }
 }
 
 /// What materializing one bug concluded.

@@ -25,6 +25,9 @@ coincidence, three in a row is a defect; at the 6-hourly cadence three reds
 are 18 hours, and at a nightly cadence three days, against 18 days unseen.
 The hourly full run of ci.yml on main alerts on its first red
 (STREAK_BY_WORKFLOW; ADR-1029): a red main is built on within the hour.
+A monthly job alerts on its first red (STREAK_BY_JOB): three monthly verdicts
+are 90 days, far past the 35-day window and the 100-run cap, so a streak of
+three could never be read and the lane would stay red unseen.
 A `skipped` job (its schedule did not match) and a `cancelled` one carry no
 verdict: they neither extend nor end a streak. The skipped steps map to gate
 rows through the ADR numbers in the step names (the ADR column of
@@ -52,6 +55,9 @@ STREAK = 3
 # full run of ci.yml on main (ADR-1029) alerts on its FIRST red: a red main is
 # built on within the hour, where a nightly lane can afford three days.
 STREAK_BY_WORKFLOW = {"ci.yml": 1}
+# A monthly job has one verdict a month, so STREAK of them (about 90 days) never
+# fits MAX_AGE_DAYS or MAX_RUNS: its first red alerts, keyed by (workflow, job name).
+STREAK_BY_JOB = {("background-cadences.yml", "Bug corpus monthly lane"): 1}
 EXCERPT_LINES = 8
 EXCERPT_WIDTH = 300
 # What a job log calls its first failures: the runner's error annotation, a
@@ -116,8 +122,9 @@ def scheduled_workflows(root: Path) -> list[str]:
     )
 
 
-def threshold(workflow: str) -> int:
-    return STREAK_BY_WORKFLOW.get(workflow, STREAK)
+def threshold(workflow: str, job: str | None = None) -> int:
+    """The consecutive reds that alert: the job's own, else the workflow's, else STREAK."""
+    return STREAK_BY_JOB.get((workflow, job), STREAK_BY_WORKFLOW.get(workflow, STREAK))
 
 
 def completed_runs(gh: Gh, repo: str, workflow: str) -> Iterator[dict]:
@@ -172,7 +179,6 @@ def history(
     it judges): it is read first, its unfinished jobs carry no verdict.
     Returns the jobs and the names of those the window cut off while they had
     reds and fewer than their threshold's verdicts (see Blind)."""
-    need = threshold(workflow)
     budget = budget or Budget()
     cut: str | None = None
     runs: Iterator[dict] = completed_runs(gh, repo, workflow)
@@ -204,9 +210,9 @@ def history(
             jobs.setdefault(job["name"], []).append(
                 JobRun(run["id"], job["id"], job.get("conclusion") or "", job.get("html_url", ""), failing, skipped)
             )
-        if all(settled(jobs.get(name, []), need) for name in names):
+        if all(settled(jobs.get(name, []), threshold(workflow, name)) for name in names):
             break
-    unsettled = [name for name in sorted(names or ()) if not settled(jobs.get(name, []), need)]
+    unsettled = [name for name in sorted(names or ()) if not settled(jobs.get(name, []), threshold(workflow, name))]
     blind = [name for name in unsettled if any(r.conclusion == RED for r in jobs.get(name, []))] if cut else []
     if cut:
         print(
@@ -352,7 +358,7 @@ def alert(gh: Gh, repo: str, root: Path, only: str | None = None, current_run: i
             title = f"{TITLE_PREFIX}: {workflow} / {job}"
             reds = streak(runs)
             existing = open_issue(gh, title)
-            if len(reds) >= threshold(workflow):
+            if len(reds) >= threshold(workflow, job):
                 if existing and reported_run(gh, existing) == reds[0].run_id:
                     said.append(f"{title}: still red ({len(reds)}); #{existing} already reports run {reds[0].run_id}")
                     continue

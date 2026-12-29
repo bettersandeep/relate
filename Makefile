@@ -706,6 +706,15 @@ test-opencode-review-post:
 test-corpus-candidates:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_corpus_candidates.py
 
+## test-corpus-monthly: Unit-test the monthly bug-corpus lane's runner
+##   (scripts/corpus_monthly.py, ADR-0995): stub gates over a throwaway tree —
+##   reach before run, trigger before the second pass, detect = red with the
+##   bug on and green without, an unreproduced red is flaky, a detect resting
+##   on the fix's own tests is not hindsight-free, a red baseline or a
+##   timeout makes the lane red and a missed bug does not
+test-corpus-monthly:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_corpus_monthly.py
+
 ## test-api-gate-scripts: Unit-test the public-API gate (ADR-0960): the C
 ##   header classifier with seeded breaks and the approval-label policy
 test-api-gate-scripts:
@@ -831,7 +840,7 @@ test-scripts: test-compare-loadtest test-install-sh test-release-dryrun test-rel
 	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-cache-save-guard test-remediation test-process-metrics test-advisories-new test-cargo-deny-sources test-workspace-lints-seeded test-gitleaks-scan test-remediation-ci test-check-links test-nextest-timing-report \
 	test-stage-setup-scripts \
 	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts test-api-gate-scripts \
-	test-release-scripts test-front-bench-scripts test-opencode-review-post test-corpus-candidates \
+	test-release-scripts test-front-bench-scripts test-opencode-review-post test-corpus-candidates test-corpus-monthly \
 	test-stamp-swift-package \
 	test-build-xcframework test-rename-residuals test-merge-test-binaries \
 	test-makefile-targets test-premerge-check test-premerge-arms \

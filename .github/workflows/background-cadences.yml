@@ -37,18 +37,21 @@ on:
     - cron: "17 */6 * * *"
     # Weekly, Sundays 04:20 UTC: the mutation lane (ADR-1014).
     - cron: "20 4 * * 0"
+    # Monthly, the 2nd at 05:00 UTC: the bug corpus lane (ADR-0995).
+    - cron: "0 5 2 * *"
   # The scheduled triggers only fire on the default branch; a manual run
   # exercises every lane on a feature branch before merge. `only: mutation`
   # runs the weekly mutation lane alone (a full run is hours of runner time);
-  # `only: corpus-candidates` runs the weekly bug-corpus miner alone.
+  # `only: corpus-candidates` runs the weekly bug-corpus miner alone;
+  # `only: bug-corpus` runs the monthly bug-corpus lane alone (about two hours).
   workflow_dispatch:
     inputs:
       only:
-        description: "Run one lane only: `mutation` or `corpus-candidates`; empty runs every lane"
+        description: "Run one lane only: `mutation`, `corpus-candidates` or `bug-corpus`; empty runs every lane"
         required: false
         default: ""
         type: choice
-        options: ["", "mutation", "corpus-candidates"]
+        options: ["", "mutation", "corpus-candidates", "bug-corpus"]
 
 # CI is not a user session: the CLI's anonymous usage metrics
 # (ADR-0079) are opted out on every relate spawn a lane of this
@@ -576,6 +579,85 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/corpus_candidates.py issue --gh-repo "$GITHUB_REPOSITORY"
+
+  # The monthly bug corpus lane (ADR-0995 decisions 8 to 10): re-injects every
+  # verified switch bug of testing/bug-corpus into a throwaway tree of the
+  # current main and measures which of ten existing gates detect it. It never
+  # gates a PR and never pushes; the result is one artifact (results.jsonl and
+  # report.md) per month. `contents: read` only: upload-artifact uses the
+  # runner's own token, and the lane creates no secret. Wall-clock budget:
+  # about two hours (a cold build of the tree, one baseline run of each of the
+  # ten gates, a second run per triggered bug and gate pair); the 240-minute
+  # limit is a hang detector, never raised to pass. The lane is red only when it
+  # broke (an unplaced patch, an unverified bug, a gate red with every switch off
+  # or timed out); a bug no gate detects is data in the report.
+  bug-corpus:
+    name: Bug corpus monthly lane
+    if: (github.event_name == 'workflow_dispatch' && (inputs.only == '' || inputs.only == 'bug-corpus')) || github.event.schedule == '0 5 2 * *'
+    runs-on: linux-4-core-x86
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # cache: false: the tree builds with the corpus runtime module, a
+      # different crate graph from main's, and the lane must not write a
+      # per-PR cache key.
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          free-disk: "true"
+          cache: "false"
+      # The `runner` context is not available in a job-level `env:`.
+      - name: Build into a target directory outside the checkout
+        if: ${{ !cancelled() }}
+        # No debug info: the tree's builds of the executor, storage and CLI test
+        # binaries filled the runner's disk in the first full run (REL8-4598).
+        run: |
+          {
+            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/corpus-target"
+            echo "CARGO_PROFILE_DEV_DEBUG=0"
+            echo "CARGO_PROFILE_TEST_DEBUG=0"
+            echo "CARGO_PROFILE_CORPUS_DEBUG=0"
+          } >> "$GITHUB_ENV"
+          df -h "$RUNNER_TEMP"
+        timeout-minutes: 5
+      - name: Place every corpus patch on a throwaway tree of this commit
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: cargo run -q -p xtask -- corpus materialize --main "$GITHUB_SHA" --out "$RUNNER_TEMP/corpus-tree"
+      - name: Verify every bug (its witness is red with the bug on and green with it off)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 60
+        run: >-
+          python3 scripts/corpus_monthly.py verify
+          --tree "$RUNNER_TEMP/corpus-tree" --verified "$RUNNER_TEMP/corpus-verified.txt"
+      - name: Count the canaries with every switch off (reach and trigger)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: cargo run -q -p xtask -- corpus all-off --tree "$RUNNER_TEMP/corpus-tree"
+      - name: Measure the ten gates against every bug (ADR-0995 decision 8)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 180
+        run: >-
+          python3 scripts/corpus_monthly.py gates
+          --tree "$RUNNER_TEMP/corpus-tree" --out "$RUNNER_TEMP/corpus-result"
+          --verified "$RUNNER_TEMP/corpus-verified.txt"
+          --seed "$(date -u +%Y%m)"
+      - name: Show the report
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: cat "$RUNNER_TEMP/corpus-result/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the result rows and the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bug-corpus-monthly
+          path: ${{ runner.temp }}/corpus-result
+          retention-days: 400
+          if-no-files-found: error
 
   # The full wasm lane, moved off the continuous path (ADR-0251 §6): the
   # headless-Firefox browser smokes, the release-wasm bundle (ADR-0100)

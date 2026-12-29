@@ -24,10 +24,10 @@ GATES = """| Gate | Status | Checks | Runs | CI time | Local | Fix | ADR |
 """
 
 
-def tree() -> Path:
+def tree(scheduled: str = "cad.yml") -> Path:
     root = Path(tempfile.mkdtemp())
     (root / ".github/workflows").mkdir(parents=True)
-    (root / ".github/workflows/cad.yml").write_text("on:\n  schedule:\n    - cron: '0 * * * *'\njobs: {}\n")
+    (root / ".github/workflows" / scheduled).write_text("on:\n  schedule:\n    - cron: '0 * * * *'\njobs: {}\n")
     (root / ".github/workflows/pr.yml").write_text("on:\n  pull_request:\njobs: {}\n")
     (root / "docs/testing").mkdir(parents=True)
     (root / "docs/testing/verification-gates.md").write_text(GATES)
@@ -203,6 +203,22 @@ class SparseJobs(unittest.TestCase):
 
         gh, _ = self.alert_for(runs, jobs_of)
         self.assertEqual([w for w in gh.writes if w[:2] == ["issue", "create"]], [])
+
+    def test_a_monthly_job_files_on_its_first_red(self):
+        runs = six_hourly(10)  # ten days of runs; the monthly lane ran once, 2 days ago (index 8)
+
+        def jobs_of(index):
+            monthly = job("Bug corpus monthly lane", "failure" if index == 8 else "skipped", runs[index][0])
+            return [monthly, job("Six-hourly lane", "success", runs[index][0])]
+
+        gh = SeededHistory(runs, jobs_of)
+        said = alert.alert(gh, "o/r", tree("background-cadences.yml"))
+        self.assertTrue(any("Bug corpus monthly lane: red 1 runs; filed" in line for line in said), said)
+
+    def test_the_monthly_threshold_is_one_and_every_other_job_keeps_the_default(self):
+        self.assertEqual(alert.threshold("background-cadences.yml", "Bug corpus monthly lane"), 1)
+        self.assertEqual(alert.threshold("background-cadences.yml", "Mutation lane verdict"), alert.STREAK)
+        self.assertEqual(alert.threshold("ci.yml", "anything"), 1)
 
     def test_a_weekly_job_red_three_weeks_files(self):
         runs = six_hourly(28)  # four weeks of runs; the weekly lane runs at index % 28 == 0

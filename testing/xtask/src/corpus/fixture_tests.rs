@@ -193,6 +193,51 @@ fn a_patch_that_does_not_apply_is_reported_unplaced_never_skipped() {
 }
 
 #[test]
+fn a_conflicting_patch_is_unplaced_and_leaves_the_tree_as_it_was() {
+    let base = |repo: &Path| {
+        materialize::git(repo, &["rev-parse", "HEAD:relate/relate-core/src/lib.rs"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    // FX7 edits the line FX6 already changed, carrying the base blob so the
+    // three-way fallback runs and conflicts.
+    let mut fx = fixture(&[(
+        "FX6",
+        "guard_rejects_long_input",
+        inject_patch("FX6", "len > 4"),
+    )]);
+    let blob = base(&fx.repo);
+    let clash = format!(
+        "diff --git a/relate/relate-core/src/lib.rs b/relate/relate-core/src/lib.rs\nindex {blob}..{blob} 100644\n{}",
+        inject_patch("FX7", "len > 5")
+    );
+    write(
+        &fx.corpus.join("bugs/FX7/bug.toml"),
+        &manifest_text("FX7", "guard_rejects_long_input"),
+    );
+    write(&fx.corpus.join("bugs/FX7/inject.patch"), &clash);
+    fx.tree = fx.tree.with_file_name("tree-clash");
+    let results = materialize::materialize(&fx.repo, &fx.corpus, &fx.sha, &fx.tree).unwrap();
+    assert!(
+        matches!(results[0].1, materialize::Outcome::Placed(_)),
+        "{results:?}"
+    );
+    assert!(
+        matches!(results[1].1, materialize::Outcome::Unplaced(_)),
+        "{results:?}"
+    );
+    let lib = fs::read_to_string(fx.tree.join("relate/relate-core/src/lib.rs")).unwrap();
+    assert!(
+        !lib.contains("<<<<<<<"),
+        "conflict markers left in the tree"
+    );
+    assert!(lib.contains("FX6") && !lib.contains("FX7"), "{lib}");
+    let unmerged = materialize::git(&fx.tree, &["diff", "--name-only", "--diff-filter=U"]).unwrap();
+    assert!(unmerged.trim().is_empty(), "unmerged: {unmerged}");
+}
+
+#[test]
 fn a_predicate_with_a_side_effect_is_rejected_by_the_lint() {
     let bad = inject_patch("FX5", "{ n += 1; len > 4 }");
     let m = manifest::parse(&manifest_text("FX5", "guard_rejects_long_input")).unwrap();
