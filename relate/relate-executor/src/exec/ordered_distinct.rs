@@ -17,7 +17,7 @@ use super::ladder_facts::{LadderFacts, LadderRun, MatchClauseInputs};
 use super::match_consumer::sink_shape;
 use super::order::resolve_page_bounds;
 use super::order_basis::{order_basis_of, OrderBasis};
-use super::ordered_source::with_ordered_target;
+use super::ordered_source::{restore_folded_equality, with_ordered_target};
 use super::pushdown::{flatten_and_owned, RangeWindow};
 use super::scope::shadowed_names;
 use super::sink::{finish_match_row, SinkProjection};
@@ -74,6 +74,9 @@ pub(super) fn facet_page(
     let Some(node) = super::one_path::single_node_classic_shape(path) else {
         return Ok(None);
     };
+    if node.force_scan || !is_key(&item.expr, var, key) || ctx.graph.has_property_defaults() {
+        return Ok(None);
+    }
     let mut conjuncts = clause
         .where_clause
         .map(flatten_and_owned)
@@ -81,9 +84,9 @@ pub(super) fn facet_page(
     if let Some(inline) = &node.where_clause {
         conjuncts.extend(flatten_and_owned(inline));
     }
-    if !is_key(&item.expr, var, key) || ctx.graph.has_property_defaults() {
+    let Some(target_node) = restore_folded_equality(node, var, key, &mut conjuncts) else {
         return Ok(None);
-    }
+    };
     let Ok(bounds) = resolve_page_bounds(ctx.graph, ctx.params, fields.skip, fields.limit) else {
         return Ok(None);
     };
@@ -92,7 +95,7 @@ pub(super) fn facet_page(
     };
     let walk = with_ordered_target(
         ctx.graph,
-        node,
+        target_node.as_ref(),
         row,
         &conjuncts,
         ctx.params,

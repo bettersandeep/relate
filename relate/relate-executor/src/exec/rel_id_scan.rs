@@ -188,7 +188,6 @@ fn resolve_plan<'a>(
         return None;
     }
 
-    let bounds = extract_id_bounds(rvar, conjuncts, None, graph, row, params);
     let ordered_dir = graph
         .sees_exact_base_stats()
         .then(|| {
@@ -208,6 +207,15 @@ fn resolve_plan<'a>(
             })
         })
         .flatten();
+    let bounds = extract_id_bounds(
+        rvar,
+        conjuncts,
+        None,
+        graph,
+        row,
+        params,
+        ordered_dir.is_some(),
+    );
 
     let mode = if let Some(direction) = ordered_dir {
         let own_vars: Vec<&SmallName> = [

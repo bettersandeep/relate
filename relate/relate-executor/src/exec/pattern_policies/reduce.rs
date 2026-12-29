@@ -117,13 +117,18 @@ impl<'a> MatchReduce<'a> {
 /// the count of rows it took (the clause's PROFILE row count).
 pub(crate) struct MatchFold<'a> {
     aggregation: RefCell<Aggregation<'a>>,
+    basis: Option<OrderBasis>,
     offered: Cell<u64>,
 }
 
 impl<'a> MatchFold<'a> {
     pub(crate) fn new(aggregation: Aggregation<'a>) -> Self {
+        let basis = (aggregation.is_ungrouped() && !aggregation.has_subclause_aggregates())
+            .then(|| crate::exec::order_basis::single_id_extremum(aggregation.items()))
+            .flatten();
         Self {
             aggregation: RefCell::new(aggregation),
+            basis,
             offered: Cell::new(0),
         }
     }
@@ -135,6 +140,14 @@ impl<'a> MatchFold<'a> {
 }
 
 impl RowFold for MatchFold<'_> {
+    fn window_basis(&self) -> Option<OrderBasis> {
+        self.basis.clone()
+    }
+
+    fn order_saturated(&self) -> bool {
+        self.basis.is_some() && self.offered.get() > 0
+    }
+
     fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
         self.offered.set(self.offered.get() + 1);
         self.aggregation.borrow_mut().offer(graph, row)

@@ -280,6 +280,22 @@ impl<'a> Aggregation<'a> {
         Ok(())
     }
 
+    /// Whether this aggregation has no grouping keys (scalar aggregation).
+    pub(crate) fn is_ungrouped(&self) -> bool {
+        self.key_exprs.is_empty()
+    }
+
+    /// Whether any `ORDER BY` or `WHERE` (`HAVING`) subclause carries an
+    /// aggregate call that must observe every input row.
+    pub(crate) fn has_subclause_aggregates(&self) -> bool {
+        self.subclauses.where_exprs().any(is_agg_expr)
+    }
+
+    /// Projection items folded by this aggregation.
+    pub(crate) fn items(&self) -> &[Projection] {
+        self.items
+    }
+
     /// Fold one input row into its group.
     pub(crate) fn offer(&mut self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
         let Self {

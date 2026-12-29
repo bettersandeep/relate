@@ -711,9 +711,15 @@ fn binding_arm_stream(
     // or ordered `LabelSet` scan instead of copying the full population
     // (ADR-0898). Label expressions (`(n:A|B)`) decline cleanly.
     if np.labels_serve_by_name() {
-        if let Some(bounds) =
-            extract_id_bounds(v, conjuncts, np.where_clause.as_ref(), graph, row, params)
-        {
+        if let Some(bounds) = extract_id_bounds(
+            v,
+            conjuncts,
+            np.where_clause.as_ref(),
+            graph,
+            row,
+            params,
+            false,
+        ) {
             if np.labels.is_empty() {
                 return Ok(CandidateStream::IdRange(bounds));
             }

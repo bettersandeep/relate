@@ -275,3 +275,66 @@ fn selective_property_seeks_beat_id_walk_while_dense_ranges_keep_early_stop() {
         assert!(reads <= max_reads, "{q}: {reads} reads (max {max_reads})");
     }
 }
+
+#[test]
+fn equality_folded_distinct_facet_page_reads_one_representative() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE RANGE INDEX eq_facet_k FOR (n:N) ON (n.k)");
+    run(
+        &mut c,
+        "UNWIND range(1, 1024) AS i CREATE (:N {i: i, k: i % 16}), (:NPlain {i: i, k: i % 16})",
+    );
+
+    // Folded equality (both operand orders and inline map) reads 1 representative.
+    for q in [
+        "MATCH (n:N) WHERE n.k = 5 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+        "MATCH (n:N) WHERE 5 = n.k RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+        "MATCH (n:N {k: 5}) RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+    ] {
+        let prof = run(&mut c, &format!("PROFILE {q}"));
+        let oracle = run(&mut c, &q.replace(":N", ":NPlain"));
+        assert_eq!(prof.rows, oracle.rows, "{q}");
+        assert_eq!(common::rows::first_column_ints(&prof), vec![5], "{q}");
+        let reads = tree_metric(plan(&prof), |m| m.reads.node_reads);
+        assert!(reads <= 1, "{q}: expected <= 1 node read, got {reads}");
+    }
+
+    // Missing key returns 0 rows with 0 node reads.
+    let missing = run(
+        &mut c,
+        "PROFILE MATCH (n:N) WHERE n.k = 99 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+    );
+    assert!(missing.rows.is_empty());
+    assert_eq!(tree_metric(plan(&missing), |m| m.reads.node_reads), 0);
+
+    // Residual predicate on another property must decline and answer accurately.
+    let residual = run(
+        &mut c,
+        "PROFILE MATCH (n:N) WHERE n.k = 5 AND n.i > 900 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+    );
+    assert_eq!(common::rows::first_column_ints(&residual), vec![5]);
+    assert!(
+        tree_metric(plan(&residual), |m| m.reads.node_reads) > 1,
+        "residual predicate must decline facet read"
+    );
+
+    // USING SCAN must decline the facet read.
+    let forced = run(
+        &mut c,
+        "PROFILE MATCH (n:N) USING SCAN n:N WHERE n.k = 5 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+    );
+    assert_eq!(common::rows::first_column_ints(&forced), vec![5]);
+    assert!(
+        tree_metric(plan(&forced), |m| m.reads.node_reads) > 1,
+        "USING SCAN must decline facet read"
+    );
+
+    // Deleted representative: deleting the first node of bucket k=5 still returns [5].
+    run(&mut c, "MATCH (n:N) WHERE n.i = 5 DELETE n");
+    let after_del = run(
+        &mut c,
+        "PROFILE MATCH (n:N) WHERE n.k = 5 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+    );
+    assert_eq!(common::rows::first_column_ints(&after_del), vec![5]);
+    assert!(tree_metric(plan(&after_del), |m| m.reads.node_reads) <= 2);
+}

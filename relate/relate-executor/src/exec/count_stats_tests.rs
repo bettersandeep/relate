@@ -149,8 +149,8 @@ fn count_only_declines_the_shapes_between_the_population_arms() {
         Value::Int(1)
     );
     declines_the_shortcircuit(&g, "MATCH ()-[:R]->(b:B) RETURN count(*) AS n");
-    // A type alternation and a var-length hop change the row set.
-    declines_the_shortcircuit(&g, "MATCH ()-[r:R|SELF]->() RETURN count(*) AS n");
+    // A labeled type alternation and a var-length hop still decline.
+    declines_the_shortcircuit(&g, "MATCH (:A)-[r:R|SELF]->(:B) RETURN count(*) AS n");
     declines_the_shortcircuit(&g, "MATCH ()-[*]->() RETURN count(*) AS n");
 }
 
@@ -170,9 +170,10 @@ fn count_only_declines_the_shapes_the_stats_cannot_answer() {
         exec_cypher(&g, "MATCH (b:B:C) RETURN count(*) AS n").rows[0][0],
         Value::Int(1)
     );
-    // A WHERE, DISTINCT, grouping, SKIP or LIMIT disqualifies.
+    // A WHERE, RETURN DISTINCT, non-identity count(DISTINCT), grouping, SKIP or LIMIT disqualifies.
     declines_the_shortcircuit(&g, "MATCH (a:A) WHERE 1 = 1 RETURN count(*) AS n");
-    declines_the_shortcircuit(&g, "MATCH (a:A) RETURN count(DISTINCT a) AS n");
+    declines_the_shortcircuit(&g, "MATCH (a:A) RETURN DISTINCT count(*) AS n");
+    declines_the_shortcircuit(&g, "MATCH (a:A) RETURN count(DISTINCT a.k) AS n");
     declines_the_shortcircuit(&g, "MATCH (a:A) RETURN count(*) AS n SKIP 1");
     // An undirected rel counts both orientations, which the
     // one-directional pair counts cannot answer; the scan stays (here
@@ -382,4 +383,105 @@ fn count_only_declines_same_variable_self_loop_shapes() {
     // what keeps that divergence out of the answer.
     let r = exec_cypher(&g, "MATCH (a:A)-[:SELF]->(a:A) RETURN count(*) AS n");
     assert_eq!(r.rows[0][0], Value::Int(1));
+}
+
+fn answers_from_shortcircuit(g: &Graph, cypher: &str, expected: i64) {
+    let clauses = clauses_of(cypher);
+    let view = ExecGraph::read(g);
+    let res = count_only_stats_result(&view, &clauses)
+        .unwrap()
+        .unwrap_or_else(|| panic!("expected stats short-circuit for: {cypher}"));
+    assert_eq!(res.rows[0][0], Value::Int(expected), "{cypher}");
+    assert_eq!(
+        exec_cypher(g, cypher).rows[0][0],
+        Value::Int(expected),
+        "full execution parity: {cypher}"
+    );
+}
+
+#[test]
+fn count_distinct_node_identity_answers_from_stats_and_declines_non_identity() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let first = g
+        .create_node(
+            vec!["N".into()],
+            BTreeMap::from([("k".into(), Value::Int(1))]),
+        )
+        .unwrap();
+    for i in 2..=6i64 {
+        g.create_node(
+            vec!["N".into()],
+            BTreeMap::from([("k".into(), Value::Int(i % 2))]),
+        )
+        .unwrap();
+    }
+    let last = g
+        .create_node(
+            vec!["N".into()],
+            BTreeMap::from([("k".into(), Value::Int(7))]),
+        )
+        .unwrap();
+    let extra = g.create_node(vec!["M".into()], BTreeMap::new()).unwrap();
+    g.create_rel(extra, extra, "R".into(), BTreeMap::new())
+        .unwrap();
+    g.commit_write();
+
+    // Delete both ends so live count is 5 (label N) and 6 (all nodes).
+    g.begin_write().unwrap();
+    g.delete_node(first, false).unwrap();
+    g.delete_node(last, false).unwrap();
+    g.commit_write();
+
+    answers_from_shortcircuit(&g, "MATCH (n:N) RETURN count(DISTINCT n) AS x", 5);
+    answers_from_shortcircuit(&g, "MATCH (n:N) RETURN count(DISTINCT id(n)) AS x", 5);
+    answers_from_shortcircuit(&g, "MATCH (n) RETURN count(DISTINCT n) AS x", 6);
+    answers_from_shortcircuit(&g, "MATCH (n) RETURN count(DISTINCT id(n)) AS x", 6);
+    answers_from_shortcircuit(&g, "MATCH (n:NoSuch) RETURN count(DISTINCT n) AS x", 0);
+
+    // Non-identity, filtered, property-map, or joined shapes must decline.
+    declines_the_shortcircuit(&g, "MATCH (n:N) RETURN count(DISTINCT n.k) AS x");
+    declines_the_shortcircuit(
+        &g,
+        "MATCH (n:N) WHERE n.k = 1 RETURN count(DISTINCT n) AS x",
+    );
+    declines_the_shortcircuit(&g, "MATCH (n:N {k: 1}) RETURN count(DISTINCT n) AS x");
+    declines_the_shortcircuit(&g, "MATCH (a:M)-[:R]->(b:M) RETURN count(DISTINCT a) AS x");
+    declines_the_shortcircuit(
+        &g,
+        "MATCH (a:M)-[:R]->(b:M) RETURN count(DISTINCT id(a)) AS x",
+    );
+}
+
+#[test]
+fn count_static_rel_type_union_sums_exact_directed_counts() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let a = g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
+    let b = g.create_node(vec!["B".into()], BTreeMap::new()).unwrap();
+    g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
+    g.create_rel(a, a, "R".into(), BTreeMap::new()).unwrap();
+    g.create_rel(a, b, "S".into(), BTreeMap::new()).unwrap();
+    g.create_rel(a, b, "T".into(), BTreeMap::new()).unwrap();
+    g.commit_write();
+
+    // Directed R|S sums R (2, incl. self-loop) + S (1) = 3; T is excluded.
+    answers_from_shortcircuit(&g, "MATCH ()-[:R|S]->() RETURN count(*) AS c", 3);
+    answers_from_shortcircuit(&g, "MATCH ()<-[:R|S]-() RETURN count(*) AS c", 3);
+    // Repeated alternative contributes only once.
+    answers_from_shortcircuit(&g, "MATCH ()-[:R|S|R]->() RETURN count(*) AS c", 3);
+    answers_from_shortcircuit(&g, "MATCH ()-[:R|R]->() RETURN count(*) AS c", 2);
+    // Unknown type in union contributes 0.
+    answers_from_shortcircuit(&g, "MATCH ()-[:R|NOPE]->() RETURN count(*) AS c", 2);
+    // Bound rel variable still works.
+    answers_from_shortcircuit(&g, "MATCH ()-[r:R|S]->() RETURN count(r) AS c", 3);
+
+    // Undirected, repeated endpoint, labeled endpoints, and inline WHERE decline.
+    declines_the_shortcircuit(&g, "MATCH ()-[:R|S]-() RETURN count(*) AS c");
+    declines_the_shortcircuit(&g, "MATCH (x)-[:R|S]->(x) RETURN count(*) AS c");
+    declines_the_shortcircuit(&g, "MATCH (:A)-[:R|S]->(:B) RETURN count(*) AS c");
+    declines_the_shortcircuit(
+        &g,
+        "MATCH ()-[r:R|S WHERE r.x > 0]->() RETURN count(*) AS c",
+    );
 }

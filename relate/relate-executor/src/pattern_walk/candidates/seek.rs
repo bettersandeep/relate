@@ -119,8 +119,9 @@ impl IdBounds {
 
 /// Extract tight integer [`IdBounds`] on `id(var)` from `conjuncts` and an
 /// optional inline `WHERE` expression, handling both `id(var) <op> expr` and
-/// mirrored `expr <op> id(var)`. Returns `None` when no `id(var)` inequality
-/// applies.
+/// mirrored `expr <op> id(var)`. When `include_eq` is true, single integer
+/// equalities (`id(var) = k`) also tighten the bounds into a point range
+/// `[k, k]`. Returns `None` when no recognized `id(var)` bound applies.
 pub(crate) fn extract_id_bounds(
     var: &SmallName,
     conjuncts: &[Expr],
@@ -128,18 +129,18 @@ pub(crate) fn extract_id_bounds(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
+    include_eq: bool,
 ) -> Option<IdBounds> {
     let mut all: Vec<&Expr> = conjuncts.iter().collect();
     if let Some(w) = inline_where {
         crate::exec::pushdown::and_conjuncts(w, &mut all);
     }
-    let mut bounds = IdBounds::default();
-    let mut any = false;
+    let mut bounds: Option<IdBounds> = None;
     for expr in all {
         let Expr::Binary { op, left, right } = expr else {
             continue;
         };
-        let Some((norm_op, bound_expr)) = orient_id_cmp(var, *op, left, right) else {
+        let Some((norm_op, bound_expr)) = orient_id_cmp(var, *op, left, right, include_eq) else {
             continue;
         };
         let Some(val) = eval_bound(bound_expr, graph, row, params) else {
@@ -147,29 +148,32 @@ pub(crate) fn extract_id_bounds(
         };
         match val {
             Value::Null => {
-                bounds.set_empty();
-                any = true;
+                bounds = Some(IdBounds::Empty);
             }
             Value::Int(k) => {
-                any = true;
+                let slot = bounds.get_or_insert_with(IdBounds::default);
                 match norm_op {
+                    BinaryOp::Eq => {
+                        slot.tighten_min(k);
+                        slot.tighten_max(k);
+                    }
                     BinaryOp::Gt => match k.checked_add(1) {
-                        Some(lo) => bounds.tighten_min(lo),
-                        None => bounds.set_empty(),
+                        Some(lo) => slot.tighten_min(lo),
+                        None => slot.set_empty(),
                     },
-                    BinaryOp::Gte => bounds.tighten_min(k),
+                    BinaryOp::Gte => slot.tighten_min(k),
                     BinaryOp::Lt => match k.checked_sub(1) {
-                        Some(hi) => bounds.tighten_max(hi),
-                        None => bounds.set_empty(),
+                        Some(hi) => slot.tighten_max(hi),
+                        None => slot.set_empty(),
                     },
-                    BinaryOp::Lte => bounds.tighten_max(k),
+                    BinaryOp::Lte => slot.tighten_max(k),
                     _ => {}
                 }
             }
             _ => {}
         }
     }
-    any.then_some(bounds)
+    bounds
 }
 
 fn orient_id_cmp<'a>(
@@ -177,8 +181,10 @@ fn orient_id_cmp<'a>(
     op: BinaryOp,
     left: &'a Expr,
     right: &'a Expr,
+    include_eq: bool,
 ) -> Option<(BinaryOp, &'a Expr)> {
     let flipped = match op {
+        BinaryOp::Eq if include_eq => BinaryOp::Eq,
         BinaryOp::Lt => BinaryOp::Gt,
         BinaryOp::Lte => BinaryOp::Gte,
         BinaryOp::Gt => BinaryOp::Lt,

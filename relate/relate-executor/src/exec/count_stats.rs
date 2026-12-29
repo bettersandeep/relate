@@ -5,8 +5,11 @@
 //! this module owns the count-only recognizer and its answer. Declared
 //! beside `count_stats_tests`, its contract tests (ADR-0387).
 
+use std::collections::HashSet;
+
 use relate_core::Result;
 use relate_ir::{Clause, Direction, Projection};
+use relate_names::SmallName;
 
 use crate::graph::CountProbe;
 use crate::overlay::ExecGraph;
@@ -15,7 +18,8 @@ use crate::row::Row;
 use super::project::return_result;
 use super::scope::Scope;
 use super::shortcut_common::{
-    count_of, match_return_pattern, node_population, node_vars_unique, Count, Pop,
+    count_distinct_identity_of, count_of, match_return_pattern, node_population, node_vars_unique,
+    Count, Pop,
 };
 use super::QueryResult;
 use crate::exec::catalog::count_value;
@@ -59,23 +63,26 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
         return None;
     }
     let item = &items[0];
-    // The one count grammar (ADR-0217: the vocabulary's own classifier
-    // via `count_of`, never a re-derived name literal): `count(*)`, or
-    // `count(var)` — every other expression is the scan's.
-    let counted_var = count_of(&item.expr)?;
+    // Plain `count(*)` / `count(var)`, or — for a single-node population where
+    // every emitted row carries one unique non-null node — `count(DISTINCT var)`
+    // / `count(DISTINCT id(var))`. Checked before `node_vars_unique` so
+    // non-shortcut aggregations decline with zero allocations.
+    let is_single_node = pattern.rels.is_empty() && pattern.nodes.len() == 1;
+    let counted_var = count_of(&item.expr).or_else(|| {
+        is_single_node
+            .then(|| count_distinct_identity_of(&item.expr))
+            .flatten()
+    })?;
     // Round 3, F-1-4: repeated node variables decline (the pair count
     // includes distinct-endpoint rels the same-variable shape excludes).
     if !node_vars_unique(pattern) {
         return None;
     }
-    let probe = if pattern.rels.is_empty() {
+    let probe = if is_single_node {
         // The single-node shape: the whole label population, or —
         // LABS-851 — the whole node population when the node carries no
         // label at all.
-        let [node] = &pattern.nodes[..] else {
-            return None;
-        };
-        single_node_count_probe(node)
+        single_node_count_probe(&pattern.nodes[0])
     } else if pattern.rels.len() == 1 && pattern.nodes.len() == 2 {
         let rp = &pattern.rels[0];
         // Round 3, F-1-3: the rel-side predicate fields — a dynamic or
@@ -115,18 +122,15 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
                     e.to_string(),
                 ))
             }
-            // LABS-851: both endpoints unlabeled — the whole rel
-            // population, one type ([`CountProbe::RelType`]) or every
-            // type ([`CountProbe::AllRels`]); direction is irrelevant
-            // (the same rels, seen from either end).
-            (Pop::Any, Pop::Any, [(rel_type, _)]) => {
-                Some(CountProbe::RelType(rel_type.to_string()))
-            }
-            (Pop::Any, Pop::Any, []) => Some(CountProbe::AllRels),
+            // LABS-851 + static rel-type unions: both endpoints unlabeled —
+            // zero, one, or many static types deduplicated in O(n) and summed
+            // under a single stats lock; direction is irrelevant (the same
+            // rels, seen from either end).
+            (Pop::Any, Pop::Any, types) => Some(rel_types_probe(types)),
             // One labeled endpoint beside one unlabeled endpoint (the
             // (label, type) side counts are not maintained — the
-            // LABS-851 follow-up arm), a type alternation, or a shape
-            // the per-label counts cannot mirror — the scan answers.
+            // LABS-851 follow-up arm), or a shape the per-label counts
+            // cannot mirror — the scan answers.
             _ => None,
         }
     } else {
@@ -162,6 +166,25 @@ pub(super) fn population_count_probe(pop: Pop<'_>) -> Option<CountProbe> {
 
 fn single_node_count_probe(node: &relate_ir::NodePattern) -> Option<CountProbe> {
     population_count_probe(node_population(node))
+}
+
+/// Build a deduplicated `CountProbe` for an unlabeled directed relationship
+/// type list (`[]` -> `AllRels`, non-empty -> `RelTypes` with O(n) dedup so
+/// repeated alternatives like `R|S|R` contribute once).
+fn rel_types_probe(
+    types: &[(SmallName, relate_names::Token<relate_names::RelTypeId>)],
+) -> CountProbe {
+    if types.is_empty() {
+        return CountProbe::AllRels;
+    }
+    let mut seen: HashSet<&SmallName> = HashSet::with_capacity(types.len());
+    let mut unique: Vec<String> = Vec::with_capacity(types.len());
+    for (rel_type, _) in types {
+        if seen.insert(rel_type) {
+            unique.push(rel_type.to_string());
+        }
+    }
+    CountProbe::RelTypes(unique)
 }
 
 /// Read an exact base-store count under the stats lock window, returning

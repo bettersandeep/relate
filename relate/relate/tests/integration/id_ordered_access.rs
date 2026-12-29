@@ -543,3 +543,123 @@ fn undirected_rel_seek_emits_valid_orientations_across_shapes() {
     assert_eq!(col_ints(&r_bound, 0), vec![62, 63]);
     assert!(profile_db_hits(&r_bound) <= 12);
 }
+
+#[test]
+fn single_int_id_equality_stays_selective_under_order_by_id_limit() {
+    let (_db, mut c) = build_chain_db(4_096);
+
+    // Present node id equality (both operand orders and param).
+    for q in [
+        "PROFILE MATCH (n:Item) WHERE id(n) = 4095 RETURN id(n) AS x ORDER BY x LIMIT 2",
+        "PROFILE MATCH (n:Item) WHERE 4095 = id(n) RETURN id(n) AS x ORDER BY x LIMIT 2",
+    ] {
+        let r = run(&mut c, q);
+        assert_eq!(col_ints(&r, 0), vec![4_095], "{q}");
+        assert!(
+            profile_db_hits(&r) <= 2,
+            "{q}: expected <= 2 db hits, got {}",
+            profile_db_hits(&r)
+        );
+    }
+    let r_param = run_with_params(
+        &mut c,
+        "PROFILE MATCH (n:Item) WHERE id(n) = $id RETURN id(n) AS x ORDER BY x LIMIT 2",
+        BTreeMap::from([("id".to_string(), Value::Int(4_095))]),
+    );
+    assert_eq!(col_ints(&r_param, 0), vec![4_095]);
+    assert!(profile_db_hits(&r_param) <= 2);
+
+    // Absent & null node id equalities.
+    let r_absent = run(
+        &mut c,
+        "PROFILE MATCH (n:Item) WHERE id(n) = 999999 RETURN id(n) AS x ORDER BY x LIMIT 2",
+    );
+    assert!(r_absent.rows.is_empty());
+    assert!(profile_db_hits(&r_absent) <= 2);
+
+    let r_null = run(
+        &mut c,
+        "PROFILE MATCH (n:Item) WHERE id(n) = null RETURN id(n) AS x ORDER BY x LIMIT 2",
+    );
+    assert!(r_null.rows.is_empty());
+    assert_eq!(profile_db_hits(&r_null), 0);
+
+    // Present directed relationship id equality (both operand orders).
+    for q in [
+        "PROFILE MATCH ()-[r:KNOWS]->() WHERE id(r) = 4094 RETURN id(r) AS x ORDER BY x LIMIT 2",
+        "PROFILE MATCH ()-[r:KNOWS]->() WHERE 4094 = id(r) RETURN id(r) AS x ORDER BY x LIMIT 2",
+    ] {
+        let r = run(&mut c, q);
+        assert_eq!(col_ints(&r, 0), vec![4_094], "{q}");
+        assert!(
+            profile_db_hits(&r) <= 2,
+            "{q}: expected <= 2 db hits, got {}",
+            profile_db_hits(&r)
+        );
+    }
+}
+
+#[test]
+fn single_node_id_extremum_stops_at_first_visible_id() {
+    let (_db, mut c) = build_chain_db(4_096);
+    run(
+        &mut c,
+        "MATCH (n:Item) WHERE n.v IN [0, 4095] DETACH DELETE n",
+    );
+
+    let r_min = run(&mut c, "PROFILE MATCH (n:Item) RETURN min(id(n)) AS x");
+    assert_eq!(col_ints(&r_min, 0), vec![1]);
+    assert!(
+        profile_db_hits(&r_min) <= 64,
+        "min(id(n)) should stop after first chunk, got {} db hits",
+        profile_db_hits(&r_min)
+    );
+
+    let r_max = run(&mut c, "PROFILE MATCH (n:Item) RETURN max(id(n)) AS x");
+    assert_eq!(col_ints(&r_max, 0), vec![4_094]);
+    assert!(
+        profile_db_hits(&r_max) <= 64,
+        "max(id(n)) should stop after first chunk, got {} db hits",
+        profile_db_hits(&r_max)
+    );
+
+    // Empty label returns a single null row.
+    let r_empty = run(&mut c, "MATCH (n:EmptyLabel) RETURN min(id(n)) AS x");
+    assert_eq!(r_empty.rows, vec![vec![Value::Null]]);
+
+    // Mixed aggregates and filtered extrema retain exact answers.
+    let r_mixed = run(
+        &mut c,
+        "MATCH (n:Item) RETURN min(id(n)) AS lo, max(id(n)) AS hi, count(*) AS c",
+    );
+    assert_eq!(
+        r_mixed.rows,
+        vec![vec![Value::Int(1), Value::Int(4_094), Value::Int(4_094)]]
+    );
+
+    let r_filtered = run(
+        &mut c,
+        "MATCH (n:Item) WHERE n.v < 100 RETURN max(id(n)) AS x",
+    );
+    assert_eq!(col_ints(&r_filtered, 0), vec![99]);
+
+    // Multi-row correlated input must not falsely halt on the first outer row.
+    let r_corr = run(
+        &mut c,
+        "UNWIND [50, 10] AS target MATCH (n:Item) WHERE n.v = target RETURN min(id(n)) AS x",
+    );
+    assert_eq!(col_ints(&r_corr, 0), vec![10]);
+
+    // HAVING / ORDER BY subclause aggregates must observe every input row.
+    let r_having = run(
+        &mut c,
+        "MATCH (n:Item) WITH min(id(n)) AS lo WHERE count(*) > 5 RETURN lo",
+    );
+    assert_eq!(col_ints(&r_having, 0), vec![1]);
+
+    let r_rel_having = run(
+        &mut c,
+        "MATCH ()-[r:KNOWS]->() WITH min(id(r)) AS lo WHERE count(*) > 5 RETURN lo",
+    );
+    assert_eq!(col_ints(&r_rel_having, 0), vec![1]);
+}

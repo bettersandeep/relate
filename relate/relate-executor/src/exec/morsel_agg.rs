@@ -764,6 +764,17 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(None);
     };
 
+    if super::ordered_source::yields_to_node_id_extremum(
+        graph,
+        rows,
+        patterns,
+        where_clause,
+        params,
+        output.items,
+    ) {
+        return Ok(None);
+    }
+
     if any_rel_bound(patterns, rows) {
         return Ok(None);
     }

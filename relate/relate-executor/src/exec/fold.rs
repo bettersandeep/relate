@@ -18,21 +18,22 @@ use crate::row::Row;
 pub(crate) trait RowFold {
     fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()>;
 
-    /// The order this consumer's top-k window is keyed by first, when a
-    /// candidate stream of that order exists — the static half of
+    /// The order in which this consumer's answer can stop reading early
+    /// (a top-k window's first key or an extremum aggregate's id direction),
+    /// when a candidate stream of that order exists — the static half of
     /// [`Self::order_saturated`]. A clause that is one bare node scan binding
-    /// the basis variable hands such a window to the walker, whose
-    /// start-node loop can stop once the window is full, instead of to a
-    /// rung that builds a row for every candidate first.
+    /// the basis variable hands such a consumer to the walker, whose
+    /// start-node loop can stop once [`Self::order_saturated`] holds, instead
+    /// of to a rung that builds a row for every candidate first.
     fn window_basis(&self) -> Option<OrderBasis> {
         None
     }
 
-    /// Whether this consumer is a full window, so that no row offered later
-    /// from a stream arriving in [`Self::window_basis`]'s order can enter
-    /// it. The walk's start-node loop reads it to stop scanning
-    /// (`ScanCaps::order_saturated`); the default, a consumer with no
-    /// such window, never stops it.
+    /// Whether this consumer needs no further rows from a stream arriving in
+    /// [`Self::window_basis`]'s order (a full top-k window, or an extremum
+    /// aggregate after its first visible row). The walk's start-node loop
+    /// reads it to stop scanning (`ScanCaps::order_saturated`); the default
+    /// never stops it.
     fn order_saturated(&self) -> bool {
         false
     }

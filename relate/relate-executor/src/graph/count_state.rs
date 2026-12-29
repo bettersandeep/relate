@@ -198,12 +198,12 @@ pub(crate) enum CountProbe {
     /// live node count, which the per-label map cannot answer — a node
     /// with no label counts nowhere in it.
     AllNodes,
-    /// One rel type over unlabeled endpoints (`MATCH ()-[r:T]->()`): the
-    /// per-type live count (`rel_type_counts`).
-    RelType(String),
-    /// [`CountProbe::RelType`] for an already-resolved token id: the one
-    /// by-id read both spellings end in.
+    /// One rel type over unlabeled endpoints for an already-resolved token id.
     RelTypeId(RelTypeId),
+    /// One or more deduplicated static relationship types over unlabeled
+    /// endpoints, directed (`MATCH ()-[:T]->()`, `MATCH ()-[:R|S]->()`):
+    /// summed under a single stats lock.
+    RelTypes(Vec<String>),
     /// Every rel type over unlabeled endpoints, directed
     /// (`MATCH ()-->() RETURN count(*)`): the sum of the per-type counts.
     /// Undirected declines at the recognizer (each rel matches twice minus
@@ -746,9 +746,7 @@ impl Graph {
     /// constraint-key estimate read this boundary.
     pub(crate) fn pattern_rel_type_rows(&self, rel_type: &str) -> u64 {
         let stats = self.count_stats.lock().unwrap();
-        self.interned_count(&stats.rel.rel_type_counts, rel_type, |name| {
-            self.interner.rel_type_id(name)
-        })
+        self.rel_type_count(&stats, rel_type)
     }
 
     /// [`Graph::pattern_rel_type_rows`] for an already-resolved token id.
@@ -931,6 +929,19 @@ impl Graph {
             .unwrap_or(0)
     }
 
+    fn rel_type_count(&self, stats: &CountStats, name: &str) -> u64 {
+        self.interned_count(&stats.rel.rel_type_counts, name, |n| {
+            self.interner.rel_type_id(n)
+        })
+    }
+
+    fn loud_sum(counts: impl Iterator<Item = u64>) -> u64 {
+        counts.fold(0u64, |acc, n| {
+            acc.checked_add(n)
+                .expect("rel-type total overflow: a sum past u64 is a broken store")
+        })
+    }
+
     /// The probe read under the held bundle guard — no re-locking: the
     /// public `pattern_*` readers lock again and must not be called
     /// from inside the window. Sibling-visible for the GRAPH COUNTS
@@ -958,23 +969,11 @@ impl Graph {
             // (or unknown-name) type is a hard 0, and every type summed
             // is the directed total.
             CountProbe::AllNodes => stats.node_total,
-            CountProbe::RelType(t) => {
-                self.interned_count(&stats.rel.rel_type_counts, t.as_str(), |name| {
-                    self.interner.rel_type_id(name)
-                })
-            }
             CountProbe::RelTypeId(id) => stats.rel.rel_type_counts.get(&id).copied().unwrap_or(0),
-            CountProbe::AllRels => stats
-                .rel
-                .rel_type_counts
-                .values()
-                .copied()
-                // The read-side total rides the family's loudness
-                // contract: a sum past u64 is a broken store.
-                .fold(0u64, |acc, n| {
-                    acc.checked_add(n)
-                        .expect("rel-type total overflow: a sum past u64 is a broken store")
-                }),
+            CountProbe::RelTypes(types) => {
+                Self::loud_sum(types.iter().map(|t| self.rel_type_count(stats, t.as_str())))
+            }
+            CountProbe::AllRels => Self::loud_sum(stats.rel.rel_type_counts.values().copied()),
         }
     }
 }

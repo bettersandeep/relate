@@ -215,6 +215,30 @@ pub(crate) fn count_of(expr: &Expr) -> Option<Count<'_>> {
     }
 }
 
+/// Recognize `count(DISTINCT var)` or `count(DISTINCT id(var))` — the
+/// distinct-identity twin of [`count_of`] for a single-node population where
+/// every row carries one unique non-null node.
+pub(crate) fn count_distinct_identity_of(expr: &Expr) -> Option<Count<'_>> {
+    let Expr::Function {
+        name,
+        distinct: true,
+        args,
+    } = expr
+    else {
+        return None;
+    };
+    if name.with_str(relate_ir::classify_aggregate) != Some(relate_ir::AggregateKind::Count) {
+        return None;
+    }
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    match arg {
+        Expr::Variable(v) => Some(Count::Of(v)),
+        _ => relate_ir::id_call_variable(arg).map(Count::Of),
+    }
+}
+
 /// `count(*)`, or `count(var)` over the pattern's own node (bound on every
 /// row, so equal to `count(*)`) — the grouped recognizers' count arm,
 /// derived from the one [`count_of`] grammar.

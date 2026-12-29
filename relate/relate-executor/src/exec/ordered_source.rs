@@ -192,6 +192,35 @@ fn serves_ordered(
     .is_some()
 }
 
+/// Normalize a single folded property equality (`node.properties = {k: expr}`
+/// matching `key`) into an explicit `var.k = expr` conjunct and a node with
+/// both `properties` and `prop_keys` cleared together. Returns `None` when
+/// `node.properties` holds an unrelated or multi-entry map.
+pub(super) fn restore_folded_equality<'a>(
+    node: &'a NodePattern,
+    var: &SmallName,
+    key: &SmallName,
+    conjuncts: &mut Vec<Expr>,
+) -> Option<std::borrow::Cow<'a, NodePattern>> {
+    if node.properties.is_none() {
+        return Some(std::borrow::Cow::Borrowed(node));
+    }
+    let (_, prop_name, prop_expr) = node.single_label_single_prop()?;
+    if !key.with_str(|k| k == prop_name) {
+        return None;
+    }
+    conjuncts.push(Expr::Binary {
+        op: BinaryOp::Eq,
+        left: Box::new(Expr::property(Expr::Variable(var.clone()), key.clone())),
+        right: Box::new(prop_expr.clone()),
+    });
+    Some(std::borrow::Cow::Owned(NodePattern {
+        properties: None,
+        prop_keys: Vec::new(),
+        ..node.clone()
+    }))
+}
+
 pub(super) fn with_ordered_target<R>(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
@@ -668,4 +697,31 @@ pub(crate) fn is_ordered_node_scan(
                 || serves_ordered(graph, node, row, &conjuncts, params, &basis)
         }
     }
+}
+
+/// Whether `try_fold_morsel_agg` should yield an unfiltered single-node
+/// `min(id(n))` / `max(id(n))` to the streaming `MatchFold` + `NodeIdWalk`
+/// path so it stops at the first visible ID instead of scanning the label.
+pub(crate) fn yields_to_node_id_extremum(
+    graph: &ExecGraph<'_>,
+    rows: &[Row],
+    patterns: &[PathPattern],
+    where_clause: Option<&Expr>,
+    params: &BTreeMap<String, Value>,
+    items: &[relate_ir::Projection],
+) -> bool {
+    if where_clause.is_some() || rows.len() > 1 || !graph.sees_exact_base_stats() {
+        return false;
+    }
+    let Some(OrderBasis::Id { var, .. }) = super::order_basis::single_id_extremum(items) else {
+        return false;
+    };
+    if !is_bare_node_scan_of(patterns, where_clause, &var, params) {
+        return false;
+    }
+    let node = &patterns[0].nodes[0];
+    node.where_clause.is_none()
+        && rows
+            .first()
+            .is_none_or(|row| id_walk::id_walk_eligible(graph, node, row, &var))
 }
