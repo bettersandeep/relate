@@ -129,11 +129,16 @@ impl<'a> GraphStats<'a> {
     /// `Value::Null` returns `None` because null never matches a seek
     /// predicate.
     fn resolve_seek_value(&self, expr: &Expr) -> Option<Value> {
-        let value = expr.seek_value(self.params).or_else(|| {
+        self.resolve_value(expr).filter(|value| !value.is_null())
+    }
+
+    /// [`GraphStats::resolve_seek_value`] keeping a null: known, and equal
+    /// to nothing. `None` is a bound whose value is not known here.
+    fn resolve_value(&self, expr: &Expr) -> Option<Value> {
+        expr.seek_value(self.params).or_else(|| {
             let (exec_graph, row) = self.row_ctx?;
             crate::eval::eval_bound(expr, exec_graph, row, self.params)
-        })?;
-        (!value.is_null()).then_some(value)
+        })
     }
 
     /// The POINT-index seek one `WHERE` conjunct on `var` expresses over
@@ -401,13 +406,16 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         )
     }
 
+    /// A null value is the index's exact zero, as it is for any other value
+    /// that equals nothing; dropping it here would price the node as
+    /// unknown and start the walk at a label scan.
     fn equality_rows(
         &self,
         (label, label_token): &NamedToken<LabelId>,
         property: &NamedToken<PropKeyId>,
         value: &Expr,
     ) -> Option<u64> {
-        let value = self.resolve_seek_value(value)?;
+        let value = self.resolve_value(value)?;
         let lid = self.id_of_label(label, *label_token)?;
         let kid = self.id_of_key(&property.0, property.1)?;
         self.graph.pattern_equality_rows_by_id(lid, kid, &value)

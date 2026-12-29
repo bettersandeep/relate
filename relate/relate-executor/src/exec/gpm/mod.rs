@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use relate_core::{NodeId, Path, RelId, Result, Value};
 use relate_ir::{
-    MatchMode, NodePattern, PathPattern, PatternElement, QuantifiedPathPattern, RelPattern,
+    Expr, MatchMode, NodePattern, PathPattern, PatternElement, QuantifiedPathPattern, RelPattern,
 };
 
 use crate::ctx::ExecCtx;
@@ -29,6 +29,7 @@ mod early;
 mod emit;
 mod group_predicates;
 mod inline_predicates;
+mod middle_start;
 mod parallel_count;
 mod qpp;
 mod rel;
@@ -51,6 +52,7 @@ use early::{early_predicates, EarlyPredicates};
 use emit::StateSink;
 use group_predicates::{DeferredQpp, GroupPredicates};
 use inline_predicates::{deferred_predicates_hold, defers_inline, DeferredPredicates};
+use middle_start::MiddleStart;
 use shortest_route::match_shortest_route;
 pub(crate) use shortest_route::{fold_shortest_route, try_fold_shortest_return, RouteCaches};
 use sink::MatchedSink;
@@ -489,15 +491,20 @@ pub(crate) fn match_gpm_path(
         Some(PatternElement::Node(node)) => (1, node),
         _ => (0, &anonymous),
     };
-    let states = gpm_start_nodes(
-        graph,
-        first,
-        row,
-        used,
-        params,
-        where_clause,
-        elements.len() <= start,
-    )?;
+    // A cheaper known node behind a fixed prefix starts the walk instead.
+    let middle = MiddleStart::choose(graph, path, filters, &row, params, where_clause);
+    let states = match middle {
+        Some(_) => Vec::new(),
+        None => gpm_start_nodes(
+            graph,
+            first,
+            &row,
+            &used,
+            params,
+            where_clause,
+            elements.len() <= start,
+        )?,
+    };
     // The rider (`emit`): with no selector choosing across candidates, a
     // cap or an EXISTS probe rides the walk itself — every complete state
     // flows through the per-candidate pipeline as it emerges and the walk
@@ -537,6 +544,12 @@ pub(crate) fn match_gpm_path(
         };
         crate::ctx::phase_walk(|| {
             let mut machine = WalkMachine::new(&gctx, filters, &mut sink);
+            if let Some(middle) = &middle {
+                let start = middle.continue_at();
+                return middle.for_each_state(&gctx, where_clause, &row, &used, &mut |state| {
+                    machine.run(start, state)
+                });
+            }
             for state in states {
                 if gctx.halted() {
                     break;
@@ -673,61 +686,106 @@ fn bind_path_value(
     }
 }
 
-fn gpm_start_nodes(
-    graph: &ExecGraph<'_>,
-    node: &NodePattern,
-    row: Row,
-    used: UsedSet,
-    params: &BTreeMap<String, Value>,
-    residual: &Residual<'_>,
-    last: bool,
-) -> Result<Vec<GpmState>> {
-    let mut out = Vec::new();
-    // The start completes the path only when no element follows it.
-    let completion = residual.completion_at(last);
-    // The residual's ready conjuncts, derived once for the whole candidate
-    // loop (every candidate binds the same names before the residual
-    // runs), not re-derived per scanned node.
-    let ready =
-        super::pushdown::ready_conjuncts_ordered(residual, &row, node.variable.as_ref(), &[]);
-    // LABS-448: the seek phase — the start resolution — is stamped inside
-    // the one counted funnel; bound first, iterated second, the shape
-    // every seek site shares.
-    let candidates = node_candidates(graph, node, &row, params, residual.conjuncts)?;
-    for id in candidates {
-        graph.cancel_tick()?;
-        let mut bound = row.clone();
+/// The admission of one node as the path's first element, its per-row
+/// derivations made once for the whole candidate loop.
+struct StartAdmission<'a> {
+    graph: &'a ExecGraph<'a>,
+    node: &'a NodePattern,
+    row: &'a Row,
+    params: &'a BTreeMap<String, Value>,
+    /// The residual's ready conjuncts: every candidate binds the same
+    /// names before the residual runs, so they are not re-derived per
+    /// scanned node.
+    ready: Vec<&'a Expr>,
+    completion: Completion,
+}
+
+impl<'a> StartAdmission<'a> {
+    fn new(
+        graph: &'a ExecGraph<'a>,
+        node: &'a NodePattern,
+        row: &'a Row,
+        params: &'a BTreeMap<String, Value>,
+        residual: &'a Residual<'a>,
+        last: bool,
+    ) -> Self {
+        StartAdmission {
+            graph,
+            node,
+            row,
+            params,
+            ready: super::pushdown::ready_conjuncts_ordered(
+                residual,
+                row,
+                node.variable.as_ref(),
+                &[],
+            ),
+            // The start completes the path only when no element follows it.
+            completion: residual.completion_at(last),
+        }
+    }
+
+    /// The walk state that starts at `id`, or `None` when `id` does not
+    /// match the element.
+    fn admit(&self, id: NodeId, used: &UsedSet) -> Result<Option<GpmState>> {
+        let StartAdmission {
+            graph,
+            node,
+            params,
+            completion,
+            ..
+        } = *self;
+        let mut bound = self.row.clone();
         // The admission-then-bind prefix, one spelling: the boundary
         // accept's own policy (bind.rs), admitted on the cloned row the
         // start's later stages read — the same content the pristine row
         // held, so the verdict is the one the pre-clone admission gave.
         if !gpm_bind_boundary_node(graph, params, node, id, &mut bound)? {
-            continue;
+            return Ok(None);
         }
         // Before the path completes, a raising predicate defers
         // (`Completion`): the start may never complete the pattern.
         let mut deferred = DeferredPredicates::default();
         let inline = node.where_clause.as_ref();
         if !deferred.admit_inline_where(graph, &bound, inline, params, completion)? {
-            continue;
+            return Ok(None);
         }
-        if !super::completion::conjuncts_hold_at(graph, &bound, &ready, params, completion)? {
-            continue;
+        if !super::completion::conjuncts_hold_at(graph, &bound, &self.ready, params, completion)? {
+            return Ok(None);
         }
         // the start's slice entry rides as its id (`GpmState`); an
         // invisible start contributes no state — the one slice-entry
         // policy (`push_visible_node`).
         let mut nodes = Vec::new();
-        if push_visible_node(graph, id, &mut nodes) {
-            out.push(GpmState {
-                row: bound,
-                used: used.clone(),
-                current: id,
-                nodes,
-                rels: Vec::new(),
-                deferred,
-            });
-        }
+        Ok(push_visible_node(graph, id, &mut nodes).then(|| GpmState {
+            row: bound,
+            used: used.clone(),
+            current: id,
+            nodes,
+            rels: Vec::new(),
+            deferred,
+        }))
+    }
+}
+
+fn gpm_start_nodes(
+    graph: &ExecGraph<'_>,
+    node: &NodePattern,
+    row: &Row,
+    used: &UsedSet,
+    params: &BTreeMap<String, Value>,
+    residual: &Residual<'_>,
+    last: bool,
+) -> Result<Vec<GpmState>> {
+    let mut out = Vec::new();
+    let start = StartAdmission::new(graph, node, row, params, residual, last);
+    // LABS-448: the seek phase — the start resolution — is stamped inside
+    // the one counted funnel; bound first, iterated second, the shape
+    // every seek site shares.
+    let candidates = node_candidates(graph, node, row, params, residual.conjuncts)?;
+    for id in candidates {
+        graph.cancel_tick()?;
+        out.extend(start.admit(id, used)?);
     }
     Ok(out)
 }

@@ -210,10 +210,13 @@ fn id_fn_named_path_anonymous_pivot_and_optional_match() {
 #[test]
 fn a_value_that_equals_nothing_never_scans_the_near_label() {
     let mut c = graph();
-    let params = BTreeMap::from([(
-        "ids".to_string(),
-        Value::List(vec![int(20), Value::Null].into()),
-    )]);
+    let params = BTreeMap::from([
+        (
+            "ids".to_string(),
+            Value::List(vec![int(20), Value::Null].into()),
+        ),
+        ("none".to_string(), Value::Null),
+    ]);
     let ret = "RETURN n.id AS id";
     let cases: &[(String, &[i64])] = &[
         (
@@ -227,6 +230,24 @@ fn a_value_that_equals_nothing_never_scans_the_near_label() {
         (
             format!("UNWIND [20, null] AS x MATCH (f:Far {{id: x}})<-[:R]-(n:Near) {ret}"),
             &[10],
+        ),
+        // The anonymous node is priced by the estimator alone: no named
+        // prefilter proves its null empty.
+        (
+            format!("UNWIND [20, null] AS x MATCH (n:Near)-[:R]->(:Far {{id: x}}) {ret}"),
+            &[10],
+        ),
+        (
+            format!("UNWIND $ids AS x MATCH (:Far {{id: x}})<-[:R]-(n:Near) {ret}"),
+            &[10],
+        ),
+        (
+            format!("UNWIND [null] AS x MATCH (n:Near)-[:R]->(:Far {{id: x}}) {ret}"),
+            &[],
+        ),
+        (
+            format!("MATCH (n:Near)-[:R]->(:Far {{id: $none}}) {ret}"),
+            &[],
         ),
         (
             format!("UNWIND [20, null] AS x MATCH (n:Near)-[:R]->(f:Far WHERE f.id = x) {ret}"),
@@ -256,4 +277,145 @@ fn a_value_that_equals_nothing_never_scans_the_near_label() {
     for (query, want) in cases {
         assert_starts_at_the_known_node(&mut c, &params, query, want);
     }
+}
+
+/// The known node sits in the middle and a variable-length or quantified
+/// hop follows it: the fixed prefix is found backward from the node.
+#[test]
+fn a_known_middle_node_starts_a_walk_with_a_variable_length_tail() {
+    let mut c = graph();
+    run(
+        &mut c,
+        "MATCH (f:Far) CREATE (f)-[:S]->(:Tail {id: f.id})-[:S]->(:Tail {id: f.id + 1000})",
+    );
+    let id = element_id(&mut c, 20);
+    let params = BTreeMap::from([
+        ("k".to_string(), int(20)),
+        ("id".to_string(), Value::String(id.as_str().into())),
+    ]);
+    let ret = "RETURN n.id + t.id AS x ORDER BY x";
+    for query in [
+        format!("MATCH (n:Near)-[:R]->(f:Far {{id: 20}})-[:S*1..2]->(t) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far {{id: $k}})-[:S*1..2]->(t) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(:Far {{id: 20}})-[:S*]->(t) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far)-[:S*1..2]->(t) WHERE f.id = 20 {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far)-[:S*1..2]->(t) WHERE 20 = f.id {ret}"),
+        format!("MATCH (t)<-[:S*1..2]-(f:Far {{id: 20}})<-[:R]-(n:Near) {ret}"),
+        format!(
+            "UNWIND [20, null] AS k MATCH (n:Near)-[:R]->(f:Far {{id: k}})-[:S*1..2]->(t) {ret}"
+        ),
+        format!("UNWIND [20] AS k MATCH (n:Near)-[:R]->(:Far {{id: k}})-[:S*1..2]->(t) {ret}"),
+        format!("MATCH (f:Far {{id: 20}}) MATCH (n:Near)-[:R]->(f)-[:S*1..2]->(t) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f)-[:S*1..2]->(t) WHERE elementId(f) = $id {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far {{id: 20}})-[:S]->{{1,2}}(t) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far {{id: 20}}) ((a)-[:S]->(b)){{1,2}} (t) {ret}"),
+    ] {
+        assert_starts_at_the_known_node(&mut c, &params, &query, &[30, 1030]);
+    }
+    for query in [
+        "MATCH (n:Near)-[:R]->(f:Far {id: 20})-[:S*1..2]->(t) RETURN count(*)",
+        "MATCH (n:Near)-[:R]->(f:Far {id: 20})-[:S*1..2]->(t) RETURN count(t)",
+    ] {
+        assert_starts_at_the_known_node(&mut c, &params, query, &[2]);
+    }
+    let res = run(
+        &mut c,
+        "PROFILE MATCH (n:Near)-[:R]->(f:Far {id: 20})-[:S*1..2]->(t) RETURN t.id",
+    );
+    let shown = format!("{:?}", plan(&res));
+    assert!(
+        shown.contains("reason: Cheapest"),
+        "the plan names the start: {shown}"
+    );
+}
+
+/// Every answer from a middle start equals the answer of the same pattern
+/// whose key no index can serve (`id + 0`), so the walk starts at the
+/// first element. The graph has self-loops, parallel relationships and
+/// cycles, where uniqueness and direction handling could go wrong.
+#[test]
+fn a_middle_start_answers_what_the_first_element_start_answers() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE INDEX n_id FOR (n:N) ON (n.id)");
+    run(
+        &mut c,
+        "UNWIND range(0, 39) AS i CREATE (:N {id: i, m: i % 3})",
+    );
+    run(
+        &mut c,
+        "UNWIND range(0, 99) AS i
+         MATCH (a:N {id: (i * 7) % 40}) MATCH (b:N {id: (i * 11 + i / 40) % 40})
+         CREATE (a)-[:R {w: i % 4}]->(b)",
+    );
+    run(
+        &mut c,
+        "UNWIND [3, 3, 8] AS i MATCH (a:N {id: i}) CREATE (a)-[:R {w: 1}]->(a)",
+    );
+    let shapes = [
+        "MATCH (a:N)-[r:R]->(e:N)-[s:R*1..2]-(y) WHERE KEY RETURN a.id, id(r), [q IN s | id(q)], y.id",
+        "MATCH (a:N)-[r:R]-(e:N)-[s:R*0..2]->(y) WHERE KEY RETURN a.id, id(r), [q IN s | id(q)], y.id",
+        "MATCH p = (a:N)<-[:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN [n IN nodes(p) | n.id], [q IN relationships(p) | id(q)]",
+        "MATCH (b)-[t:R]->(a:N)-[r:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN b.id, id(t), a.id, id(r), y.id",
+        "MATCH (a:N {m: 1})-[r:R {w: 1}]-(e:N)-[:R*1..2]->(y) WHERE KEY AND a.id < y.id RETURN a.id, id(r), y.id",
+        "MATCH (a:N)-[r:R WHERE r.w > a.m]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN a.id, id(r), y.id",
+        "MATCH (a:N)-[r:R]-(e:N)-[:R]->{1,2}(y:N) WHERE KEY RETURN a.id, id(r), y.id",
+        "MATCH (a:N)-[r:R]-(e:N)((x)-[g:R]->(z)){1,2}(y) WHERE KEY RETURN a.id, id(r), [q IN g | id(q)], y.id",
+        "MATCH (a:N)-[:R]-(e:N)-[:R*1..2]->(a) WHERE KEY RETURN a.id",
+        "MATCH TRAIL (a:N)-[r:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN a.id, id(r), y.id",
+        "MATCH ACYCLIC (a:N)-[r:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN a.id, id(r), y.id",
+        "MATCH REPEATABLE ELEMENTS (a:N)-[r:R]-(e:N)-[:R]->{1,2}(y) WHERE KEY RETURN a.id, id(r), y.id",
+        "MATCH ANY SHORTEST (a:N)-[:R]-(e:N)-[:R]->{1,2}(y) WHERE KEY RETURN a.id, y.id",
+        "MATCH (a:N)-[:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN count(*)",
+        "MATCH (a:N)-[:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN a.id, count(DISTINCT y)",
+        "MATCH (a:N {id: 5}) MATCH (a)-[r:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN a.id, id(r), y.id",
+        "MATCH (q:N {id: 6}) OPTIONAL MATCH (a:N)-[r:R]-(e:N)-[:R*1..2]->(y) WHERE KEY RETURN q.id, a.id, y.id",
+        "RETURN EXISTS { MATCH (a:N)-[:R]-(e:N)-[:R*1..2]->(y) WHERE KEY }",
+        "RETURN COUNT { MATCH (a:N)-[:R]-(e:N)-[:R*1..2]->(y) WHERE KEY }",
+    ];
+    let mut answered = 0;
+    for shape in shapes {
+        for key in [3, 8, 6, 17, 39, 99] {
+            let mut sorted = |spelling: String| {
+                let mut rows: Vec<String> = run(&mut c, &shape.replace("KEY", &spelling))
+                    .rows
+                    .iter()
+                    .map(|row| format!("{row:?}"))
+                    .collect();
+                rows.sort();
+                rows
+            };
+            let first = sorted(format!("e.id + 0 = {key}"));
+            let middle = sorted(format!("e.id = {key}"));
+            assert_eq!(middle, first, "{shape} with key {key}");
+            answered += first.len();
+        }
+    }
+    assert!(answered > 500, "the shapes answer rows: {answered}");
+}
+
+/// An earlier element's failing predicate raises only for a row that
+/// completes the match, whichever element the walk starts at; and a middle
+/// node whose key reads an earlier element is not a start at all.
+#[test]
+fn a_middle_start_keeps_errors_and_peer_references() {
+    let mut c = graph();
+    run(&mut c, "MATCH (f:Far) CREATE (f)-[:S]->(:Tail {id: f.id})");
+    // Near 0 divides by zero but does not reach Far 20.
+    let res = run(
+        &mut c,
+        "MATCH (n:Near WHERE 1 / n.id >= 0)-[:R]->(f:Far {id: 20})-[:S*1..2]->(t) RETURN n.id",
+    );
+    assert_eq!(res.rows, vec![vec![int(10)]]);
+    // Near 0 reaches Far 1, so the match completes on the failing row.
+    let err = c
+        .query(
+            "MATCH (n:Near WHERE 1 / n.id >= 0)-[:R]->(f:Far {id: 1})-[:S*1..2]->(t) RETURN n.id",
+        )
+        .expect_err("the completed row divides by zero");
+    assert!(err.to_string().contains("zero"), "{err}");
+    let res = run(
+        &mut c,
+        "MATCH (n:Near)-[:R]->(f:Far {id: n.id * 2})-[:S*1..2]->(t) RETURN count(*)",
+    );
+    assert_eq!(res.rows, vec![vec![int(NEAR)]]);
 }

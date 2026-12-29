@@ -92,3 +92,9 @@ Extend start selection across `relate-ir`, `relate-planner`, and
 - Patterns served by the variable-length frontier engine keep their existing
   start selection.
 - Result order without `ORDER BY` may differ for affected queries.
+
+## Later references
+
+- [ADR-1073](./1073-gpm-fixed-prefix-start-selection-and-null-equality-pricing.md)
+  extends start selection to nodes behind a fixed prefix in the GPM engine and
+  prices null equalities as zero rows in `GraphStats::equality_rows`.

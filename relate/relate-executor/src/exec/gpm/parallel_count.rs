@@ -30,8 +30,21 @@ use crate::UsedSet;
 
 use super::{
     complete_state, gpm_start_nodes, reject_static_common_end_nodes, GpmFilters, GpmState,
-    WalkMachine, WalkState,
+    MiddleStart, WalkMachine, WalkState,
 };
+
+/// Matched prefixes of a middle start held at once: enough to be worth
+/// sharing across threads, and a bound on memory whatever the known node's
+/// degree. Small under test, so a test crosses a batch boundary.
+const MIDDLE_START_BATCH: usize = if cfg!(test) { 64 } else { 16 * 1024 };
+
+/// Add one part's walk count to the running total.
+fn add_tally(total: &mut u128, part: u128) -> Result<()> {
+    *total = total
+        .checked_add(part)
+        .ok_or_else(|| Error::execution("count overflow"))?;
+    Ok(())
+}
 
 fn guaranteed_node_vars(path: &PathPattern) -> Vec<&SmallName> {
     path.elements
@@ -66,22 +79,22 @@ fn finish_gpm_count(
     Ok(finish_folded_rows(graph, output, vec![row])?.matched(total_u64))
 }
 
-/// Evaluate chunks of start [`GpmState`]s using a single worker-local
-/// [`GpmFilters`] and [`WalkState`], tallying every complete state that passes
+/// Walk every state `run_states` hands on, from the element at `start`,
+/// under a single [`WalkState`], tallying every complete state that passes
 /// `complete_state` and every `MATCH`-level `WHERE` conjunct into a local `u128`
 /// counter.
 #[allow(clippy::too_many_arguments)]
-fn count_gpm_seed_chunks(
+fn count_gpm_states(
     ctx: ExecCtx<'_>,
     path: &PathPattern,
     entering: &Row,
     match_mode: MatchMode,
     conjuncts: &[Expr],
     residual: &Residual<'_>,
+    filters: &GpmFilters<'_>,
     start: usize,
-    run_chunks: impl FnOnce(&mut dyn FnMut(&[GpmState]) -> Result<()>) -> Result<()>,
+    run_states: impl FnOnce(&mut dyn FnMut(GpmState) -> Result<()>) -> Result<()>,
 ) -> Result<u128> {
-    let filters = GpmFilters::resolve(ctx.graph, path);
     let walk_state = WalkState::new(path, entering, match_mode, residual);
     let halt = Cell::new(false);
     let gctx = walk_state.gctx(ctx, &halt);
@@ -101,13 +114,10 @@ fn count_gpm_seed_chunks(
         Ok(())
     };
     crate::ctx::phase_walk(|| {
-        let mut machine = WalkMachine::new(&gctx, &filters, &mut sink);
-        run_chunks(&mut |chunk| {
-            for state in chunk {
-                ctx.graph.cancel_tick()?;
-                machine.run(start, state.clone())?;
-            }
-            Ok(())
+        let mut machine = WalkMachine::new(&gctx, filters, &mut sink);
+        run_states(&mut |state| {
+            ctx.graph.cancel_tick()?;
+            machine.run(start, state)
         })
     })?;
     Ok(tally)
@@ -172,58 +182,88 @@ pub(crate) fn try_fold_gpm_parallel_count(
     let scope = match_scope(graph, entering, patterns);
     let residual = Residual::complete(&conjuncts, &scope);
 
-    let states = gpm_start_nodes(
-        graph,
-        first,
-        entering.clone(),
-        UsedSet::default(),
-        params,
-        &residual,
-        path.elements.len() <= start,
-    )?;
-    if states.is_empty() {
-        return Ok(Some(finish_gpm_count(graph, output, 0)?));
-    }
-
     let exec_ctx = ExecCtx::new(graph, params);
-    let budget = parallel_budget::gpm_seed_budget(states.len());
-    let total = if let Some(parallel_total) = parallel::run_chunks_parallel(
-        exec_ctx,
-        &states,
-        budget,
-        CHARGE_QUANTUM_BYTES,
-        0u128,
-        |worker_ctx, source| {
-            count_gpm_seed_chunks(
-                worker_ctx,
-                path,
-                entering,
-                match_mode,
-                &conjuncts,
-                &residual,
-                start,
-                |on_chunk| source.for_each_chunk(worker_ctx.graph, on_chunk),
-            )
-        },
-        |acc, part| {
-            *acc = acc
-                .checked_add(part)
-                .ok_or_else(|| Error::execution("count overflow"))?;
-            Ok(())
-        },
-    )? {
-        parallel_total
-    } else {
-        count_gpm_seed_chunks(
+    let filters = GpmFilters::resolve(graph, path);
+    let used = UsedSet::default();
+    // Count the walks of a list of matched starts, shared across the query
+    // threads when there is enough work.
+    let count_from = |start: usize, states: &[GpmState]| -> Result<u128> {
+        let shared = parallel::run_chunks_parallel(
+            exec_ctx,
+            states,
+            parallel_budget::gpm_seed_budget(states.len()),
+            CHARGE_QUANTUM_BYTES,
+            0u128,
+            |worker_ctx, source| {
+                let worker_filters = GpmFilters::resolve(worker_ctx.graph, path);
+                count_gpm_states(
+                    worker_ctx,
+                    path,
+                    entering,
+                    match_mode,
+                    &conjuncts,
+                    &residual,
+                    &worker_filters,
+                    start,
+                    |walk| {
+                        source.for_each_chunk(worker_ctx.graph, |chunk| {
+                            chunk.iter().try_for_each(|state| walk(state.clone()))
+                        })
+                    },
+                )
+            },
+            add_tally,
+        )?;
+        if let Some(total) = shared {
+            return Ok(total);
+        }
+        count_gpm_states(
             exec_ctx,
             path,
             entering,
             match_mode,
             &conjuncts,
             &residual,
+            &filters,
             start,
-            |on_chunk| on_chunk(&states),
-        )?
+            |walk| states.iter().try_for_each(|state| walk(state.clone())),
+        )
+    };
+
+    let total = match MiddleStart::choose(graph, path, &filters, entering, params, &residual) {
+        // A cheaper known node behind a fixed prefix: its matched prefixes
+        // are the starts, shared out a bounded batch at a time, since one
+        // node can have any number of them.
+        Some(middle) => {
+            let walk_state = WalkState::new(path, entering, match_mode, &residual);
+            let halt = Cell::new(false);
+            let gctx = walk_state.gctx(exec_ctx, &halt);
+            let start = middle.continue_at();
+            let mut total = 0u128;
+            let mut batch: Vec<GpmState> = Vec::new();
+            middle.for_each_state(&gctx, &residual, entering, &used, &mut |state| {
+                batch.push(state);
+                if batch.len() == MIDDLE_START_BATCH {
+                    add_tally(&mut total, count_from(start, &batch)?)?;
+                    batch.clear();
+                }
+                Ok(())
+            })?;
+            add_tally(&mut total, count_from(start, &batch)?)?;
+            total
+        }
+        None => {
+            let states = gpm_start_nodes(
+                graph,
+                first,
+                entering,
+                &used,
+                params,
+                &residual,
+                path.elements.len() <= start,
+            )?;
+            count_from(start, &states)?
+        }
     };
 
     Ok(Some(finish_gpm_count(graph, output, total)?))
@@ -260,6 +300,42 @@ mod tests {
                 "the MATCH reports the walks it counted: {query}"
             );
             assert_eq!(record_for(&records, 1).rows, Some(1), "{query}");
+        }
+    }
+
+    /// A middle start counts the same walks on one thread and on several,
+    /// with one hub whose prefixes fill several batches and with many
+    /// middle nodes, and with no match at all.
+    #[test]
+    fn a_middle_start_counts_the_same_on_every_thread_count() {
+        let g = Graph::default();
+        for statement in [
+            "CREATE INDEX hub_id FOR (h:Hub) ON (h.id)",
+            "UNWIND range(1, 1000) AS i CREATE (:P {id: i})",
+            "UNWIND range(1, 40) AS i CREATE (:Hub {id: i})-[:OUT]->(:Leaf)-[:OUT]->(:Leaf)",
+            "MATCH (p:P), (h:Hub) WHERE p.id <= 300 AND h.id = 1 CREATE (p)-[:IN]->(h)",
+            "MATCH (p:P), (h:Hub) WHERE p.id > 300 AND p.id <= 400 AND h.id = p.id % 39 + 2 CREATE (p)-[:IN]->(h)",
+        ] {
+            exec_autocommit(&g, statement).unwrap();
+        }
+        for (query, want) in [
+            ("MATCH (p:P)-[:IN]->(h:Hub {id: 1})-[:OUT*1..2]->(l) RETURN count(*) AS n", 600),
+            ("MATCH (p:P)-[:IN]->(h:Hub)-[:OUT*1..2]->(l) RETURN count(*) AS n", 800),
+            ("MATCH (p:P)-[:IN]->(h:Hub {id: 1})-[:OUT*1..2]->(l) WHERE p.id > 290 RETURN count(*) AS n", 20),
+            ("MATCH (p:P)-[:IN]->(h:Hub {id: 99})-[:OUT*1..2]->(l) RETURN count(*) AS n", 0),
+        ] {
+            for threads in [1, 4] {
+                let records = with_min_parallel_work_units(1, || {
+                    relate_core::with_query_threads(threads, || profiled(&g, query))
+                });
+                let head = record_for(&records, 0);
+                assert_eq!(head.rows, Some(want), "{threads} threads: {query}");
+                assert_eq!(
+                    head.start.map(|start| start.element),
+                    Some(1),
+                    "{threads} threads start in the middle: {query}"
+                );
+            }
         }
     }
 }
