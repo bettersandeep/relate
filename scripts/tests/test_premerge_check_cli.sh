@@ -106,4 +106,60 @@ else
 	tap_not_ok "conflict arm (status $status; got: $out)"
 fi
 
+# The base fetch never touches the shared origin/<branch> ref: another
+# process on the clone (a watcher, a worker in a sibling worktree) fetching
+# at the same moment used to fail the run with "cannot lock ref
+# 'refs/remotes/origin/main': is at X but expected Y". An origin that moves
+# while eight runs and a competing fetch loop hit the clone must produce
+# only the conflict verdict (exit 1), never an environment error (2) naming
+# the fetch, and must leave no private ref behind.
+origin="$sandbox/origin.git"
+git clone -q --bare "$repo" "$origin"
+git -C "$repo" remote add origin "$origin"
+git -C "$repo" fetch -q origin
+pusher="$sandbox/pusher"
+git clone -q "$origin" "$pusher"
+git -C "$pusher" config user.email t@example.invalid
+git -C "$pusher" config user.name t
+git -C "$pusher" config commit.gpgsign false
+(
+	i=0
+	while [ "$i" -lt 40 ]; do
+		i=$((i + 1))
+		echo "$i" >"$pusher/g"
+		git -C "$pusher" add g
+		git -C "$pusher" commit -q -m "move $i"
+		git -C "$pusher" push -q origin main
+		git -C "$repo" fetch -q origin 2>/dev/null
+	done
+) &
+mover=$!
+race_failures=0
+for round in 1 2 3 4 5 6 7 8; do
+	n=0
+	while [ "$n" -lt 8 ]; do
+		n=$((n + 1))
+		"$repo/scripts/premerge-check.sh" "$side" main >"$sandbox/race.$n.out" 2>&1 &
+		echo $! >"$sandbox/race.$n.pid"
+	done
+	n=0
+	while [ "$n" -lt 8 ]; do
+		n=$((n + 1))
+		wait "$(cat "$sandbox/race.$n.pid")"
+		status=$?
+		if [ "$status" -ne 1 ] || ! grep -q "the merge CONFLICTS" "$sandbox/race.$n.out"; then
+			race_failures=$((race_failures + 1))
+			sed -n '1,5p' "$sandbox/race.$n.out" >&2
+		fi
+	done
+done
+wait "$mover"
+tap_check "64 concurrent runs beside a moving origin and a competing fetch all reach the conflict verdict" "$race_failures"
+leftover=$(git -C "$repo" for-each-ref refs/premerge)
+if [ -z "$leftover" ]; then
+	tap_ok "no private base ref outlives its run"
+else
+	tap_not_ok "private refs left behind: $leftover"
+fi
+
 tap_done

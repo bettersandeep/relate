@@ -32,8 +32,11 @@
 #                 never a PR number.
 #   <rev>         any commit-ish to merge.
 #   <base>        the base to merge onto: a branch name (default `main`),
-#                 fetched from the remote and answered through the ref that
-#                 fetch wrote — never a stale local branch; or a full 40- or
+#                 fetched from the remote into a private ref of this run
+#                 (refs/premerge/base-<pid>, removed on exit) and answered
+#                 through it — never a stale local branch, and never the
+#                 shared origin/<branch> ref, which another process on the
+#                 clone may be fetching at the same moment; or a full 40- or
 #                 64-character commit id, used as it stands (an
 #                 after-the-fact check against a pinned base; it must be
 #                 a local commit, else exit 2). A shorter
@@ -161,7 +164,13 @@ source "$remediation_lib"
 # `set -e` would exit 1, the status this gate reserves for "do not merge".
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/premerge-check.XXXXXX") \
     || fail "cannot create a scratch directory under ${TMPDIR:-/tmp}"
+# The private base ref of this run (set by resolve_base), deleted on every exit.
+private_ref=
 cleanup() {
+    if [ -n "$private_ref" ]; then
+        git -C "$REPO" update-ref -d "$private_ref" 2>/dev/null \
+            || echo "premerge-check: could not delete $private_ref; run: git -C $REPO update-ref -d $private_ref" >&2
+    fi
     if [ "${PREMERGE_KEEP:-0}" = "1" ]; then
         echo "premerge-check: kept $scratch (its wt/ is a worktree registered in $REPO; retire it with: git -C $REPO worktree remove --force $scratch/wt)" >&2
         return
@@ -240,18 +249,21 @@ fi
 is_commit "$head_rev" || fail "$head_rev is not a commit (fetch it first)"
 
 # Resolve the base to the ref the merge runs against. A branch name is
-# fetched once, by its bare name, and answered through the ref that fetch
-# wrote — and the ref is verified, because a fetch succeeding only proves
-# the remote had the branch, not that this clone's refspec mapped it there
-# (a single-branch or custom-refspec clone maps other names nowhere). A
-# failed fetch is reported with git's own error rather than a guess, and it
-# is an error, never a fall back to the stale local branch of that name.
+# fetched once, by its bare name, into a private ref of this run — never into
+# refs/remotes/origin/<name>: every worktree of the clone shares that ref,
+# and a second fetch (a watcher, another worker) updating it at the same
+# moment fails this one with "cannot lock ref ... is at X but expected Y".
+# The fetch names the remote by URL, not by name, because a named remote
+# also refreshes its tracking ref opportunistically. The fetched ref is
+# verified as a commit. A failed fetch is reported with git's own error
+# rather than a guess, and it is an error, never a fall back to the stale
+# local branch of that name.
 # A base spelled as a FULL object id is a commit id used as it stands, for
 # after-the-fact checks against a pinned base; one that is not a local
 # commit is an error, never reinterpreted as a branch name. Assigns
 # `base_ref` in the caller's shell, so `fail` owns the exit status directly.
 resolve_base() {
-    local given=$1 ref
+    local given=$1 ref remote_url
     case $given in
         origin/*) given=${given#origin/} ;;
         refs/remotes/origin/*) given=${given#refs/remotes/origin/} ;;
@@ -265,12 +277,15 @@ resolve_base() {
         base_ref=$given
         return 0
     fi
-    if ! git -C "$REPO" fetch origin "$given" >/dev/null 2>"$scratch/fetch.err"; then
+    remote_url=$(git -C "$REPO" remote get-url origin 2>"$scratch/fetch.err") \
+        || fail "cannot read the origin remote:" "$scratch/fetch.err"
+    ref="refs/premerge/base-$$"
+    private_ref=$ref
+    if ! git -C "$REPO" fetch --no-tags "$remote_url" "+refs/heads/$given:$ref" >/dev/null 2>"$scratch/fetch.err"; then
         fail "cannot fetch base branch $given:" "$scratch/fetch.err"
     fi
-    ref="refs/remotes/origin/$given"
     if ! is_commit "$ref"; then
-        fail "fetching $given did not produce $ref — this clone's refspec does not map it, refusing to merge against an unverified base"
+        fail "fetching $given did not produce a commit at $ref, refusing to merge against an unverified base"
     fi
     base_ref=$ref
 }
