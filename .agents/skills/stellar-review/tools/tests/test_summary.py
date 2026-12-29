@@ -32,7 +32,8 @@ class TestBuildSummary(unittest.TestCase):
         disp = Disposition(
             new=entries, carried=[], resolved=[], waived=[], fail_new=entries,
             low_new=[], unanchored=[self.entry(i) for i in context_ids],
-            anchored_carried=[], dropped_nits=0, dropped_scope=0, rejected=rejected)
+            anchored_carried=[], dropped_nits=0, dropped_scope=0, rejected=rejected,
+            failing=len(anchored_ids))
         return summary.build_summary(FACTS, None, 3, "deadbeef", Outcome.FAIL, led, disp)
 
     def ids(self, ids):
@@ -66,7 +67,7 @@ class TestBuildSummary(unittest.TestCase):
 
     def test_open_count_names_arithmetic(self):
         out = self.render(set(), context_ids=[2], anchored_ids=[1])
-        self.assertIn("1 issue(s) open (1 + 0 anchored new (fail/low) + 0 carried)", out)
+        self.assertIn("1 important issue(s) open in changed lines (1 open on the diff: 1 + 0 anchored new (fail/low) + 0 carried)", out)
 
     def test_open_any_and_open_gating_are_derived_once(self):
         e, c = self.entry(1), self.entry(2)

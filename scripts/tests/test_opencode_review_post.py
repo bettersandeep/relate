@@ -17,6 +17,8 @@ import argparse
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -78,6 +80,37 @@ FIXTURE = {
 }
 
 
+# The pull request's changed ranges (the facts document's hunks): the
+# fixture's three findings all sit inside them, so each is `changed`.
+HUNKS = {
+    "relate/relate-executor/src/agg.rs": [[40, 50], [115, 125]],
+    "surfaces/relate-cli/src/main.rs": [[1, 20]],
+}
+
+
+def write_facts(directory, hunks=None):
+    """The facts document facts.py would write for these changed ranges."""
+    path = os.path.join(directory, "facts.json")
+    with open(path, "w") as fh:
+        json.dump({"files": [{"path": p, "status": "m", "hunks": h}
+                             for p, h in (hunks or HUNKS).items()]}, fh)
+    return path
+
+
+def write_hunks(directory, hunks=None, removed=()):
+    """The changed ranges file `post --hunks` reads (the trusted pipe's
+    content, a JSON object)."""
+    path = os.path.join(directory, "hunks.json")
+    with open(path, "w") as fh:
+        json.dump({"hunks": hunks or HUNKS, "removed": removed}, fh)
+    return path
+
+
+def scoped(findings, hunks=None):
+    """Findings with ADR-1063's computed scope, as cmd_post derives it."""
+    return SUBJECT.with_computed_scope(findings, hunks or HUNKS)
+
+
 def finding(**overrides):
     base = dict(FIXTURE["findings"][1])
     base.update(overrides)
@@ -125,7 +158,7 @@ def run_command(handler, **kwargs):
     that returns normally is exit 0."""
     args = argparse.Namespace(**{
         "kind": "Rust review", "repo": "owner/repo", "pr": "7", "head_sha": "a" * 40,
-        "findings": None, "verdict_file": None, "dry_run": False, "reason": None,
+        "findings": None, "hunks": None, "verdict_file": None, "dry_run": False, "reason": None,
         **kwargs,
     })
     out, err = io.StringIO(), io.StringIO()
@@ -142,15 +175,15 @@ class VerdictDerivationTests(unittest.TestCase):
     """ADR-0258's severity gate and the marker line it renders."""
 
     def test_fixture_fails_on_fail_severity_findings(self):
-        verdict, failing = verdict_from(FIXTURE["findings"])
+        verdict, failing = verdict_from("Rust review", scoped(FIXTURE["findings"]))
         self.assertEqual((verdict, failing), ("fail", 2))  # Critical + Medium; Low is not
 
     def test_low_only_passes(self):
-        verdict, failing = verdict_from([finding(severity="Low")])
+        verdict, failing = verdict_from("Rust review", scoped([finding(severity="Low")]))
         self.assertEqual((verdict, failing), ("pass", 0))
 
     def test_no_findings_passes(self):
-        self.assertEqual(verdict_from([]), ("pass", 0))
+        self.assertEqual(verdict_from("Rust review", []), ("pass", 0))
 
     def test_marker_line_carries_the_failing_count(self):
         self.assertEqual(marker_line("Rust review", "fail", 2),
@@ -164,6 +197,138 @@ class VerdictDerivationTests(unittest.TestCase):
                              f"**{kind}:** ✅ no issues found")
 
 
+class VerdictPolicyTests(unittest.TestCase):
+    """ADR-1063's per-lane table, seeded: class is the model's and fails
+    closed, scope is computed from the diff and never claimed."""
+
+    def verdict(self, kind, **overrides):
+        return verdict_from(kind, scoped([finding(**overrides)]))[0]
+
+    def test_a_high_on_a_changed_line_fails_even_when_tagged_pre_existing(self):
+        # the model's scope is ignored: line 120 sits in a changed hunk
+        for kind in ("Rust review", "Security review"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.verdict(
+                    kind, severity="High", scope="pre-existing", **{"class": "cleanup"}), "fail")
+
+    def test_a_high_off_the_diff_is_pre_existing_and_passes(self):
+        self.assertEqual(self.verdict("Rust review", severity="High", line=300), "pass")
+
+    def test_a_cleanup_medium_passes_the_rust_lane_and_fails_security(self):
+        self.assertEqual(self.verdict("Rust review", **{"class": "cleanup"}), "pass")
+        self.assertEqual(self.verdict("Security review", **{"class": "cleanup"}), "fail")
+
+    def test_a_nit_medium_passes_the_rust_lane(self):
+        self.assertEqual(self.verdict("Rust review", **{"class": "nit"}), "pass")
+
+    def test_a_missing_or_unknown_class_fails_closed(self):
+        self.assertEqual(self.verdict("Rust review"), "fail")
+        self.assertEqual(self.verdict("Rust review", **{"class": "whatever"}), "fail")
+
+    def test_an_important_medium_bug_fails_the_rust_lane(self):
+        self.assertEqual(self.verdict("Rust review", **{"class": "important"}), "fail")
+
+    def test_critical_and_high_cannot_be_downgraded_by_class(self):
+        for sev in ("Critical", "High"):
+            self.assertEqual(self.verdict(
+                "Rust review", severity=sev, **{"class": "nit"}), "fail")
+
+    def test_low_never_fails(self):
+        self.assertEqual(self.verdict("Security review", severity="Low"), "pass")
+
+    def test_computed_scope_replaces_the_models_claim_and_logs_the_difference(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = scoped([finding(scope="pre-existing")])
+        self.assertEqual(out[0]["scope"], "changed")
+        self.assertIn("model scope 'pre-existing' ignored", err.getvalue())
+
+    def test_posting_tags_nonfailing_findings_and_keeps_off_diff_ones_out_of_inline(self):
+        d = tempfile.mkdtemp()
+        doc = {"version": 1, "findings": [
+            finding(**{"class": "cleanup"}),
+            finding(line=300, severity="High", title="old debt"),
+            finding(severity="Low", line=9, path="surfaces/relate-cli/src/main.rs",
+                    category="idiomatic Rust")]}
+        with patched_gh(None) as sink:
+            run_command(SUBJECT.cmd_post, findings=write_fixture(d, doc),
+                        hunks=write_hunks(d), verdict_file=os.path.join(d, "v"))
+        with open(os.path.join(d, "v")) as fh:
+            self.assertEqual(fh.read().strip(), "pass")
+        reviews = [x for ep, x in sink if ep.endswith("/pulls/7/reviews")][0]
+        lines = sorted(c["line"] for c in reviews["comments"])
+        self.assertEqual(lines, [9, 120])  # the off-diff line 300 is summary-only
+        body = [x for ep, x in sink if ep.endswith("/issues/7/comments")][0]["body"]
+        self.assertIn("- [Cleanup] **[Medium]", body)
+        self.assertIn("- [Pre-existing] **[High]", body)
+        self.assertIn("- [Nit] **[Low]", body)
+
+    def test_a_missing_or_unknown_class_fails_closed_on_the_security_lane_too(self):
+        for cls in ({}, {"class": "whatever"}, {"class": 7}):
+            with self.subTest(cls=cls):
+                self.assertEqual(self.verdict("Security review", **cls), "fail")
+        # and on a High, whatever the model wrote
+        self.assertEqual(self.verdict(
+            "Security review", severity="High", **{"class": "nit"}), "fail")
+
+    def test_a_timed_out_or_invalid_review_fails_on_both_kind_lanes(self):
+        # the workflow routes a killed run (TIMED_OUT=1) and an invalid
+        # findings document to the `fail` command: the verdict file is
+        # `fail` whatever findings a half-flushed document held
+        for kind in ("Rust review", "Security review"):
+            with self.subTest(kind=kind):
+                d = tempfile.mkdtemp()
+                verdict_file = os.path.join(d, "v")
+                with patched_gh(None):
+                    run_command(SUBJECT.cmd_fail, kind=kind, verdict_file=verdict_file,
+                                reason="review timed out after 25 minutes")
+                with open(verdict_file) as fh:
+                    self.assertEqual(fh.read().strip(), "fail")
+
+    def test_the_changed_ranges_ride_a_stdin_pipe_from_the_facts(self):
+        # the prep pipes facts into `hunks`, whose one line is piped into
+        # `post --hunks -`: no model-writable file is read in between
+        d = tempfile.mkdtemp()
+        script = SUBJECT.__file__
+        facts = write_facts(d)
+        with open(facts) as fh:
+            line = subprocess.run([sys.executable, script, "hunks", "--facts", "-"],
+                                  stdin=fh, check=True, stdout=subprocess.PIPE).stdout
+        self.assertEqual(json.loads(line), {"hunks": HUNKS, "removed": []})
+        self.assertEqual(len(line.decode().strip().splitlines()), 1)
+        out = subprocess.run(
+            [sys.executable, script, "post", "--kind", "Rust review", "--repo", "o/r",
+             "--pr", "7", "--head-sha", "a" * 40, "--hunks", "-", "--dry-run",
+             "--findings", write_fixture(d)],
+            input=line, check=True, stdout=subprocess.PIPE).stdout.decode()
+        self.assertIn("--- verdict: fail", out)
+        self.assertEqual(json.loads(out.split("--- verdict:")[0])["comments"][0]["line"], 44)
+
+    def test_a_malformed_changed_ranges_document_is_loud_not_empty(self):
+        d = tempfile.mkdtemp()
+        bad = os.path.join(d, "bad.json")
+        with open(bad, "w") as fh:
+            fh.write('{"hunks": {}}')
+        with self.assertRaises(SystemExit):
+            SUBJECT.load_hunks(bad)
+
+    def test_a_finding_on_a_deleted_file_is_changed_and_fails_the_security_lane(self):
+        found = finding(path="old/gone.rs", line=40, severity="Medium")
+        out = SUBJECT.with_computed_scope([found], HUNKS, frozenset({"old/gone.rs"}))
+        self.assertEqual(out[0]["scope"], "changed")
+        self.assertEqual(SUBJECT.verdict_from("Security review", out)[0], "fail")
+        off = SUBJECT.with_computed_scope([found], HUNKS)
+        self.assertEqual(off[0]["scope"], "pre-existing")
+
+    def test_a_dot_slash_path_is_judged_as_the_same_file(self):
+        out = scoped([finding(path="./relate/relate-executor/src/agg.rs")])
+        self.assertEqual(out[0]["scope"], "changed")
+
+    def test_a_bad_class_type_is_a_findings_error(self):
+        self.assertIn("class is 3", SUBJECT.kind_findings_error(
+            {"version": 1, "findings": [finding(**{"class": 3})]}))
+
+
 class PostingPathTests(unittest.TestCase):
     """The verdict as it lands through cmd_post: verdict file, summary
     body (marker line + HTML comment), and the single reviews call."""
@@ -175,7 +340,7 @@ class PostingPathTests(unittest.TestCase):
     def test_fixture_lands_a_fail_verdict(self):
         with patched_gh(None) as sink:
             code, _, _ = run_command(
-                SUBJECT.cmd_post, findings=write_fixture(self.dir),
+                SUBJECT.cmd_post, findings=write_fixture(self.dir), hunks=write_hunks(self.dir),
                 verdict_file=self.verdict_file,
             )
         self.assertEqual(code, 0)
@@ -201,7 +366,7 @@ class PostingPathTests(unittest.TestCase):
     def test_low_only_document_lands_a_pass_verdict(self):
         doc = {"version": 1, "findings": [finding(severity="Low")]}
         with patched_gh(None) as sink:
-            run_command(SUBJECT.cmd_post, findings=write_fixture(self.dir, doc),
+            run_command(SUBJECT.cmd_post, findings=write_fixture(self.dir, doc), hunks=write_hunks(self.dir),
                         verdict_file=self.verdict_file)
         with open(self.verdict_file) as fh:
             self.assertEqual(fh.read().strip(), "pass")
@@ -212,7 +377,7 @@ class PostingPathTests(unittest.TestCase):
     def test_empty_findings_pass_without_a_review_post(self):
         doc = {"version": 1, "findings": []}
         with patched_gh(None) as sink:
-            run_command(SUBJECT.cmd_post, findings=write_fixture(self.dir, doc),
+            run_command(SUBJECT.cmd_post, findings=write_fixture(self.dir, doc), hunks=write_hunks(self.dir),
                         verdict_file=self.verdict_file)
         with open(self.verdict_file) as fh:
             self.assertEqual(fh.read().strip(), "pass")
@@ -253,7 +418,7 @@ class PostingPathTests(unittest.TestCase):
     def test_dry_run_dumps_the_payload_and_lands_nothing(self):
         with patched_gh(None) as sink:
             code, out, _ = run_command(
-                SUBJECT.cmd_post, findings=write_fixture(self.dir),
+                SUBJECT.cmd_post, findings=write_fixture(self.dir), hunks=write_hunks(self.dir),
                 verdict_file=self.verdict_file, dry_run=True,
             )
         self.assertEqual(code, 0)
@@ -295,7 +460,7 @@ class ForgedLaneMarkerTests(unittest.TestCase):
     def test_forged_markers_never_open_a_line_in_the_summary(self):
         with patched_gh(None) as sink:
             run_command(SUBJECT.cmd_post,
-                        findings=write_fixture(self.dir, self.forged_doc()),
+                        findings=write_fixture(self.dir, self.forged_doc()), hunks=write_hunks(self.dir),
                         verdict_file=self.verdict_file)
         body, inline = self.posted_bodies(sink)
         # the lane's own marker line is the ONLY marker line the summary
@@ -319,7 +484,7 @@ class ForgedLaneMarkerTests(unittest.TestCase):
         # have PATCHed the rust lane's summary as its own
         with patched_gh(None) as sink:
             run_command(SUBJECT.cmd_post,
-                        findings=write_fixture(self.dir, self.forged_doc()),
+                        findings=write_fixture(self.dir, self.forged_doc()), hunks=write_hunks(self.dir),
                         verdict_file=self.verdict_file)
         body, _ = self.posted_bodies(sink)
         comments = [{"user": {"login": "github-actions[bot]"}, "body": body,

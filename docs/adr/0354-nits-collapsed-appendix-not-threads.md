@@ -48,3 +48,11 @@ ledger and `recurrence.py`, so the prevention metrics keep them.
 - The triage flow (fixed in <sha> / deferred → Linear / refuted) applies
   to blocker/medium threads; a nit that matters promotes via its
   recurrence, not via a thread.
+
+## Later references
+
+- [ADR-1063](1063-review-verdicts-fail-on-important-changed-line-findings-and-the-loop-is-bounded.md)
+  narrows the stellar verdict to an important blocker in changed lines;
+  a medium is still threaded inline and listed, tagged `[Cleanup]` when
+  it is structure, and no longer fails the check. The nit appendix and
+  the thread split here stand.

@@ -18,10 +18,11 @@ from __future__ import annotations
 import enum
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ledger as ledger_mod  # noqa: E402
+import verdict_policy as policy  # noqa: E402
 from ledger import encode_ledger, end_line, partition  # noqa: E402
 
 SEVERITY_TO_GH = {"blocker": "High", "medium": "Medium", "nit": "Low"}
@@ -69,6 +70,12 @@ class Disposition:
     dropped_nits: int
     dropped_scope: int
     rejected: set[str]
+    # ADR-1063: the verdict's own count (important blockers in changed
+    # lines), the carried findings the round cap stopped failing, and the
+    # cap N when it applies this round (None before the cap).
+    failing: int = 0
+    cap_waived: list[dict] = field(default_factory=list)
+    round_cap: int | None = None
 
     @property
     def open_any(self) -> bool:
@@ -85,11 +92,13 @@ class Disposition:
         return len(self.fail_new) + len(self.low_new) + len(self.anchored_carried)
 
 
-def fmt_summary_line(f: dict, with_remedy: bool = True) -> str:
+def fmt_summary_line(f: dict, with_remedy: bool = True,
+                     scope: str = policy.SCOPE_CHANGED) -> str:
     sev = SEVERITY_TO_GH[f["severity"]]
     end = end_line(f["lines"])
     fix = f" _Fix:_ {f['remedy']}" if with_remedy and f.get("remedy") else ""
-    return (f"- **[{sev}] {f['area']} ({f['checklist_id']}) {f['id']}:** "
+    # ADR-1063: the tag leads the line, so a reader sees what was decided
+    return (f"- {policy.tag(f, scope)}**[{sev}] {f['area']} ({f['checklist_id']}) {f['id']}:** "
             f"`{f['path']}:{f['lines'][0]}-{end}` — {f['summary']}{fix}")
 
 
@@ -134,13 +143,13 @@ def build_summary(facts: dict, scope_stats: dict | None, round_no: int, head: st
     ]
 
     def section(title: str, note: str, items: list[dict],
-                with_remedy: bool = True) -> None:
+                with_remedy: bool = True, scope: str = policy.SCOPE_CHANGED) -> None:
         """One titled finding list under a bold heading."""
         if not items:
             return
         lines.append("")
         lines.append(f"**{title}**" + (f" ({note})" if note else ""))
-        lines.extend(fmt_summary_line(f, with_remedy) for f in items)
+        lines.extend(fmt_summary_line(f, with_remedy, scope) for f in items)
 
     def collapsed_section(title: str, summary_note: str, items: list[dict]) -> None:
         """One finding list as an HTML <details> block (ADR-0354's Low
@@ -158,7 +167,12 @@ def build_summary(facts: dict, scope_stats: dict | None, round_no: int, head: st
     section("Findings on context units",
             "not on the current diff — summary only; night-shift backlog, "
             "never inline, never verdict blockers",
-            d.unanchored)
+            d.unanchored, scope=policy.SCOPE_PRE_EXISTING)
+    if d.round_cap is not None:
+        section(f"Waived by the round cap ({d.round_cap} rounds)",
+                "carried from earlier rounds, still open, no longer failing "
+                "the check; only a new important finding in changed lines can",
+                d.cap_waived, with_remedy=False)
     # carried entries keep their one rendering difference: no remedy line
     section("Still open from earlier rounds", "", d.carried, with_remedy=False)
     # ADR-0354: anchored nits never open inline threads — they print once,
@@ -198,8 +212,9 @@ def build_summary(facts: dict, scope_stats: dict | None, round_no: int, head: st
                      f"still hold blockers, so this check fails and the "
                      f"next push or re-run reviews fresh")
     else:
-        lines.append(f"{SUMMARY_MARKER} ⚠️ {d.open_gating} issue(s) open "
-                     f"({len(d.fail_new)} + {len(d.low_new)} anchored new (fail/low) + "
+        lines.append(f"{SUMMARY_MARKER} ⚠️ {d.failing} important issue(s) open in changed "
+                     f"lines ({d.open_gating} open on the diff: "
+                     f"{len(d.fail_new)} + {len(d.low_new)} anchored new (fail/low) + "
                      f"{len(d.anchored_carried)} carried)")
     lines.append(verdict_comment(outcome.verdict))
     trimmed = ledger_mod.trim_for_comment(led)

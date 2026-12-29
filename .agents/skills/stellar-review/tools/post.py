@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import briefs as briefs_mod  # noqa: E402
 import facts as facts_mod  # noqa: E402
 import ledger as ledger_mod  # noqa: E402
+import verdict_policy as policy  # noqa: E402
 from fileout import ensure_parent  # noqa: E402
 # The summary comment's renderer and the rendering vocabulary the poster
 # and the renderer share — summary.py, imported here so post.py stays the
@@ -61,10 +62,20 @@ FAIL_SEVERITIES = {"blocker", "medium"}
 
 
 def is_fail_severity(finding: dict) -> bool:
-    """ADR-0354's verdict policy: the poster threads only findings whose
-    severity can fail the verdict. The one spelling of the policy, so a
-    severity-vocabulary change touches one site."""
+    """ADR-0354's threading policy: the poster threads inline only findings
+    whose severity is blocker or medium. Whether a finding FAILS the
+    verdict is the narrower ADR-1063 table (`fails_verdict`): the two are
+    deliberately different sets, a Medium is threaded and visible but
+    fails only in the lanes the table names."""
     return finding["severity"] in FAIL_SEVERITIES
+
+
+def fails_verdict(entry: dict) -> bool:
+    """ADR-1063's verdict row for this lane: an anchored (changed-line)
+    ledger entry fails the check when it is important and its severity is
+    in the stellar row (blocker). Callers pass anchored entries only —
+    a finding outside the diff is pre-existing and never fails."""
+    return policy.fails(policy.STELLAR, entry, policy.SCOPE_CHANGED)
 NIT_CAP = 8
 
 # ---------------------------------------------------------------------------
@@ -192,6 +203,11 @@ def validate_findings(doc: dict) -> list[dict]:
             raise FindingsError(f"findings[{i}]: unknown area {f['area']!r}")
         if f["severity"] not in SEVERITY_TO_GH:
             raise FindingsError(f"findings[{i}]: unknown severity {f['severity']!r}")
+        if type(f["start_line"]) is not int or f["start_line"] < 1:
+            raise FindingsError(f"findings[{i}]: start_line is {f['start_line']!r}, "
+                                "not a positive integer")
+        if "class" in f and not isinstance(f["class"], str):
+            raise FindingsError(f"findings[{i}]: class is {f['class']!r}, not a string")
         f = {k: (sanitize(v) if isinstance(v, str) else v) for k, v in f.items()}
         out.append(f)
     return out
@@ -216,7 +232,7 @@ def dedupe(findings: list[dict]) -> list[dict]:
     return kept
 
 
-ONE_K_CROSSING = "flag-1k-crossing"
+ONE_K_CROSSING = policy.ONE_K_CROSSING
 
 
 def cap_nits(findings: list[dict]) -> tuple[list[dict], int]:
@@ -250,15 +266,15 @@ def anchor_line(f: dict, hunks_by_path: dict[str, list[list[int]]]) -> int | Non
     return max((min(hi, e) for e in ends), default=None)
 
 
-def intersects_hunks(f: dict, hunks_by_path: dict[str, list[list[int]]]) -> bool:
+def intersects_hunks(f: dict, hunks_by_path: dict[str, list[list[int]]],
+                     removed: frozenset[str] = frozenset()) -> bool:
     """The one on-diff policy (ADR-0275, ADR-0346): a finding is on the
     diff when its whole line *range* intersects a hunk — flag-1k-crossing
     is exempt because file growth is a whole-file fact whose natural quote
     (the file span) never intersects a hunk."""
-    if f.get("checklist_id") == ONE_K_CROSSING:
-        return True
     lo, hi = finding_span(f)
-    return facts_mod.range_in_hunks(f["path"], lo, hi, hunks_by_path)
+    return policy.computed_scope(f["path"], lo, hi, hunks_by_path,
+                                 f.get("checklist_id"), removed) == policy.SCOPE_CHANGED
 
 
 # ---------------------------------------------------------------------------
@@ -316,12 +332,13 @@ def finding_doc(entry: dict) -> dict:
             "end_line": end_line(entry["lines"]),
             "severity": entry["severity"], "area": entry["area"],
             "checklist_id": entry["checklist_id"], "why": entry["summary"],
-            "remedy": entry.get("remedy", "")}
+            "remedy": entry.get("remedy", ""), "class": entry.get("class")}
 
 
 def inline_body(f: dict, fid: str) -> str:
     sev = SEVERITY_TO_GH[f["severity"]]
-    return (f"**[{sev}] {f['area']} ({f['checklist_id']}):** {f['why']}\n\n"
+    lead = policy.tag(f, policy.SCOPE_CHANGED)
+    return (f"{lead}**[{sev}] {f['area']} ({f['checklist_id']}):** {f['why']}\n\n"
             f"Suggested fix: {f['remedy']}\n\n_finding {fid}_")
 
 
@@ -377,6 +394,16 @@ def cmd_post(args: argparse.Namespace) -> None:
     findings = dedupe(validate_findings(doc))
     findings, dropped_nits = cap_nits(findings)
 
+    # ADR-1063: scope is computed from the diff's changed ranges, never
+    # taken from the model; a disagreement is a signal, logged only.
+    hunks = facts_mod.hunks_by_path(facts)
+    removed = facts_mod.removed_paths(facts)
+    for f in findings:
+        lo, hi = finding_span(f)
+        policy.note_scope_disagreement(
+            f, policy.computed_scope(f["path"], lo, hi, hunks, f.get("checklist_id"), removed),
+            f"{f['path']}:{lo}")
+
     round_no = led["rounds"] + 1
     # Resolutions are honored only for ids this round's scope actually
     # checked — never for findings on sealed units (trust boundary: the
@@ -420,10 +447,9 @@ def cmd_post(args: argparse.Namespace) -> None:
     # split. A finding that does not intersect the PR's diff hunks is
     # pre-existing file debt: ledger + night-shift backlog, printed once
     # in the summary's context section, never a merge blocker here.
-    hunks = facts_mod.hunks_by_path(facts)
 
     def is_anchored(entry):
-        return intersects_hunks(finding_doc(entry), hunks)
+        return intersects_hunks(finding_doc(entry), hunks, removed)
 
     anchored_new, unanchored = partition(new_entries, is_anchored)
     anchored_carried = [c for c in disp["carried"] if is_anchored(c)]
@@ -433,12 +459,18 @@ def cmd_post(args: argparse.Namespace) -> None:
     # collapsed appendix.
     fail_new, low_new = partition(anchored_new, is_fail_severity)
 
-    # gate: any open blocker/medium on this PR's own diff fails (ADR-0258
-    # severities via mapping) — anchored new + anchored carried only
-    # ADR-0354: anchored new fail-severity findings arrive pre-split
-    # (fail_new); the severity membership applies once more, to the
-    # anchored carried — one spelling of the verdict's failing set
-    failing = fail_new + [c for c in anchored_carried if is_fail_severity(c)]
+    # ADR-1063: the verdict is the lane's table row — an important
+    # blocker in changed lines (anchored new + anchored carried). A
+    # medium or nit is threaded or listed, tagged, and never fails.
+    # After REVIEW_ROUND_CAP rounds a CARRIED finding no longer fails —
+    # only a new important finding in changed lines can; the carried
+    # ones are listed as waived by the cap, never dropped.
+    failing_new = [f for f in fail_new if fails_verdict(f)]
+    failing_carried = [c for c in anchored_carried if fails_verdict(c)]
+    cap = policy.round_cap()
+    capped = round_no > cap
+    cap_waived = failing_carried if capped else []
+    failing = failing_new + ([] if capped else failing_carried)
     # The timeout salvage path (LABS-635) folds into the one verdict
     # expression: a partial round's findings still count (ledger, inline,
     # summary) so the killed round's work is not lost — but a partial
@@ -475,7 +507,9 @@ def cmd_post(args: argparse.Namespace) -> None:
         Disposition(**disp, fail_new=fail_new, low_new=low_new,
                     unanchored=unanchored, anchored_carried=anchored_carried,
                     dropped_nits=dropped_nits, dropped_scope=len(dropped_scope),
-                    rejected=attempted if degraded else set()))
+                    rejected=attempted if degraded else set(),
+                    failing=len(failing), cap_waived=cap_waived,
+                    round_cap=cap if capped else None))
 
     if args.dry_run:
         dry_run_dump(review_doc, verdict, summary)

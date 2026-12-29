@@ -146,3 +146,9 @@ runner, one workflow per review skill, gated fail-closed on severity.
   accepting the drift this ADR's router alternative rejected; a pinned
   catalog ID set through the override restores a reproducible gate. The
   runner, skill, and gate decisions here stand unchanged.
+- [ADR-1063](1063-review-verdicts-fail-on-important-changed-line-findings-and-the-loop-is-bounded.md)
+  narrows what fails the check: a finding fails only when it is important,
+  in changed lines, and in its lane's severity row, so a Medium that is
+  structure or cleanup is posted tagged and no longer fails it; the
+  security lane keeps every Medium. The runner, skill and fail-closed
+  decisions here stand.

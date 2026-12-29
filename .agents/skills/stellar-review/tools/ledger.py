@@ -35,6 +35,7 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import briefs  # noqa: E402
 import facts as facts_mod  # noqa: E402
+import verdict_policy as policy  # noqa: E402
 from fileout import ensure_parent, write_text_atomic  # noqa: E402
 
 VERSION = 1
@@ -486,6 +487,48 @@ def _resolved_tail(led: dict) -> list[dict]:
     ]
 
 
+# Finding severities, weakest first: a carried entry never covers a stronger
+# finding than itself.
+SEVERITY_ORDER = ("nit", "medium", "blocker")
+
+
+def _spans_overlap(entry_lines: list, find: dict) -> bool:
+    """Whether the entry's filed line range and the finding's range share a
+    line; an entry or finding with no start line overlaps nothing."""
+    e_lo = entry_lines[0] if entry_lines else None
+    f_lo = find.get("start_line")
+    if e_lo is None or f_lo is None:
+        return False
+    e_hi = entry_lines[1] or e_lo
+    f_hi = find.get("end_line") or f_lo
+    return e_lo <= f_hi and f_lo <= e_hi
+
+
+def already_posted(led: dict, find: dict, round_no: int) -> dict | None:
+    """The open or waived ledger entry a new finding repeats, else None
+    (ADR-1063's no-repost rule): the same finding, meaning the same file,
+    the same class of problem (checklist id) and an overlapping line range,
+    at no higher severity than the entry. A different line, or a stronger
+    severity, is a new finding and is judged. Resolved entries do not match
+    — a problem that comes back after its fix is a new finding — and a
+    finding with no checklist id has no class of problem to match on. Only
+    entries of earlier rounds match: two findings of one round are both
+    new."""
+    cid = find.get("checklist_id", "")
+    if not cid:
+        return None
+    rank = SEVERITY_ORDER.index(find["severity"])
+    for entry in led["findings"].values():
+        if (entry["status"] in ("open", "waived")
+                and entry.get("round_filed") != round_no
+                and entry["path"] == find["path"]
+                and entry.get("checklist_id") == cid
+                and SEVERITY_ORDER.index(entry["severity"]) >= rank
+                and _spans_overlap(entry.get("lines") or [], find)):
+            return entry
+    return None
+
+
 def apply_update(facts: dict, led: dict, review: dict, waivers: list[str],
                  allowed_resolve_ids: set[str] | None = None,
                  resolves: list[str] | None = None) -> dict:
@@ -519,6 +562,14 @@ def apply_update(facts: dict, led: dict, review: dict, waivers: list[str],
     # new findings
     seq = sum(1 for f in led["findings"].values() if f.get("round_filed") == round_no)
     for find in review.get("findings", []):
+        earlier = already_posted(led, find, round_no)
+        if earlier is not None:
+            # ADR-1063: a finding already on the pull request is never
+            # posted again — the earlier entry carries it.
+            print(f"ledger.py: {find['path']}:{find.get('start_line')} "
+                  f"({find.get('checklist_id', '')}) repeats {earlier['id']}; "
+                  "carried, not re-posted", file=sys.stderr)
+            continue
         seq += 1
         fid = f"F-{round_no}-{seq}"
         uid = find.get("unit")
@@ -544,6 +595,7 @@ def apply_update(facts: dict, led: dict, review: dict, waivers: list[str],
             "quote": find.get("quote", "")[:400],
             "round_filed": round_no,
             "confidence": find.get("confidence", "high"),
+            "class": policy.finding_class(find),
         }
 
     # waivers (manual, e.g. post.py --waive F-3:reason); applied after

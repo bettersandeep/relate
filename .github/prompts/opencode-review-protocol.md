@@ -28,6 +28,7 @@ For each <FINDING_DESC> the skill surfaces, record one finding object in `./.ste
       "path": "<file path exactly as it appears in the diff>",
       "line": 42,
       "severity": "High",
+      "class": "important",
       "category": "<short category label from the skill's detection table>",
       "title": "<one-line description of the issue>",
       "why": "<one sentence: why this matters>",
@@ -37,9 +38,9 @@ For each <FINDING_DESC> the skill surfaces, record one finding object in `./.ste
 }
 ```
 
-<SEVERITY_NOTE> One finding per object. If the same issue appears on multiple lines, pick the clearest occurrence and reference the others in `why`. <FINDING_NOTE>
+<SEVERITY_NOTE> `class` is `important`, `cleanup` or `nit`: a `Critical` or `High` finding is always `important`; a `Medium` is `important` when it is a bug (a wrong result, a crash, a leak, data loss, a security hole, a broken contract or gate) and `cleanup` when it is structure, duplication, naming or polish. Leave `class` out only if you cannot judge it: a missing class counts as `important`. Do not write a `scope`: the posting step computes it from the diff. One finding per object. If the same issue appears on multiple lines, pick the clearest occurrence and reference the others in `why`. <FINDING_NOTE>
 
-A scripted posting step turns this document into the inline comments, the single summary comment, and the fail/pass verdict — deterministically, never by you: the verdict fails when any recorded finding is `Critical`, `High`, or `Medium`, and passes when the recorded findings are only `Low` or none. Keep every field plain text; the posting step strips HTML-comment markers from model text. If the skill finds nothing worth flagging, record an empty `findings` list — that is a passing review.
+A scripted posting step turns this document into the inline comments, the single summary comment, and the fail/pass verdict — deterministically, never by you: the verdict fails only on an `important` finding in lines the pull request changed that is in this lane's failing severities (the rust lane: `Critical`, `High`, or a `Medium` bug; the security lane: `Critical`, `High`, or any `Medium`), and passes otherwise. Findings that do not fail are still posted, tagged `[Cleanup]`, `[Nit]` or `[Pre-existing]`. Keep every field plain text; the posting step strips HTML-comment markers from model text. If the skill finds nothing worth flagging, record an empty `findings` list — that is a passing review.
 
 ## Step 4 — Stop
 

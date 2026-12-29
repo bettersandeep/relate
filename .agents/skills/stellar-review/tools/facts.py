@@ -221,6 +221,14 @@ def hunks_by_path(facts_doc: dict) -> dict[str, list[list[int]]]:
     return {f["path"]: f["hunks"] for f in facts_doc["files"]}
 
 
+def removed_paths(facts_doc: dict) -> frozenset[str]:
+    """The deleted files. A deleted file has no head-side lines, so it has
+    no hunk range to carry (and an inline comment has no line to anchor
+    to); its removed lines are changed lines all the same, so the on-diff
+    relation reads this set beside the hunk table."""
+    return frozenset(f["path"] for f in facts_doc["files"] if f["status"] == "d")
+
+
 def intersecting_hunk_ends(path: str, start: int, end: int, hbp: dict) -> list[int]:
     """The end lines of the hunks the line range [start, end] intersects,
     in file order — empty when it intersects none. The one spelling of

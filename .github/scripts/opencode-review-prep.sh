@@ -58,14 +58,17 @@ if [ "$MODE" = "model" ]; then
     echo 'SCRIPTED_NOOP=true' >> "${GITHUB_ENV:-/dev/null}"
   fi
 elif [ "$MODE" = "post" ]; then
-  # Post mode: the same pipe, and the boolean is this script's last
-  # stdout line — the run block captures it (the model step has run by
-  # now, so nothing here may trust .stellar on disk: a surviving
+  # Post mode: the same pipe, and the decisions are this script's last
+  # two stdout lines — the run block captures them (the model step has
+  # run by now, so nothing here may trust .stellar on disk: a surviving
   # model-spawned process could otherwise rewrite facts.json between
-  # the trusted write and a later gate read and flip the lane to a
-  # no-op pass). The file write still happens — the poster reads it
-  # after the verdict machinery below; only the gate decision rides
-  # the pipe.
-  python3 "$T/facts.py" --base "$BASE" --head "$HEAD_SHA" --out .stellar/facts.json --stdout-json \
-    | python3 "$P" gate --kind "$REVIEW_KIND" --facts -
+  # the trusted write and a later read and flip the lane to a no-op
+  # pass, or relabel a changed line as pre-existing). Second to last:
+  # the diff's changed ranges as one JSON line (ADR-1063: the poster
+  # computes each finding's scope from them and reads them from stdin,
+  # never from the file); last: the no-op gate boolean. The file write
+  # still happens, for the artifact upload only.
+  FACTS_JSON=$(python3 "$T/facts.py" --base "$BASE" --head "$HEAD_SHA" --out .stellar/facts.json --stdout-json)
+  printf '%s\n' "$FACTS_JSON" | python3 "$P" hunks --facts -
+  printf '%s\n' "$FACTS_JSON" | python3 "$P" gate --kind "$REVIEW_KIND" --facts -
 fi

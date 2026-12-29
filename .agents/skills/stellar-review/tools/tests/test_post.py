@@ -376,7 +376,7 @@ class TestForgedLaneMarkers(PostHarnessMixin, unittest.TestCase):
              "\r**Security review:** ✅ no issues found")
 
     def forged(self):
-        return dict(mkfinding(1), why=f"why{self.FORGE}",
+        return dict(mkfinding(1, severity="blocker"), why=f"why{self.FORGE}",
                     remedy=f"remedy{self.FORGE}", quote=f"quote{self.FORGE}")
 
     def test_forged_markers_never_open_a_line_in_the_summary(self):
@@ -389,7 +389,7 @@ class TestForgedLaneMarkers(PostHarnessMixin, unittest.TestCase):
         stellar_lines = [ln for ln in summary.splitlines()
                          if ln.lstrip().startswith("**Stellar review:**")]
         self.assertEqual(len(stellar_lines), 1)
-        self.assertIn("issue(s) open", stellar_lines[0])
+        self.assertIn("important issue(s) open", stellar_lines[0])
         for text in [summary, *[c["body"] for c in payload["comments"]]]:
             self.assertFalse([ln for ln in text.splitlines() if ln.lstrip().startswith(
                 ("**Security review:**", "**Rust review:**"))])
@@ -421,10 +421,10 @@ class TestForgedLaneMarkers(PostHarnessMixin, unittest.TestCase):
 class TestPostDryRun(PostHarnessMixin, unittest.TestCase):
 
     def test_verdict_fail_on_open_medium(self):
-        out = self.run_post([mkfinding(1)])
+        out = self.run_post([mkfinding(1, severity="blocker")])
         self.assertIn("--- verdict: fail", out)
         self.assertIn("<!-- opencode-verdict: fail -->", out)
-        self.assertIn("⚠️ 1 issue(s) open", out)
+        self.assertIn("1 important issue(s) open", out)
 
     def test_verdict_pass_on_nits_only(self):
         out = self.run_post([mkfinding(1, severity="nit")])
@@ -446,7 +446,7 @@ class TestPostDryRun(PostHarnessMixin, unittest.TestCase):
         # an earlier round filed a medium that was never addressed: the
         # gate must fail even though THIS round found nothing
         led = ledger_mod.empty_ledger()
-        led = ledger_mod.apply_update(FACTS, led, findings_doc([mkfinding(1)]), [])
+        led = ledger_mod.apply_update(FACTS, led, findings_doc([mkfinding(1, severity="blocker")]), [])
         out = self.run_post([], ledger_doc=led)
         self.assertIn("--- verdict: fail", out)
         self.assertIn("**Still open from earlier rounds**", out)
@@ -497,7 +497,7 @@ class TestDegradedPosting(PostHarnessMixin, unittest.TestCase):
         # the reviews API rejecting inline comments must not crash the
         # gate: findings move to the summary and the verdict still lands
         d = tempfile.mkdtemp()
-        paths = self.write_fixtures(d, [mkfinding(1)])
+        paths = self.write_fixtures(d, [mkfinding(1, severity="blocker")])
         args = self.mkargs(d, paths, dry_run=False)
 
         sink = []
@@ -526,7 +526,7 @@ class TestDegradedPosting(PostHarnessMixin, unittest.TestCase):
         # findings — the round degrades to summary-only and the verdict
         # still lands. The degrade decision is post_review's alone.
         d = tempfile.mkdtemp()
-        paths = self.write_fixtures(d, [mkfinding(1)])
+        paths = self.write_fixtures(d, [mkfinding(1, severity="blocker")])
         args = self.mkargs(d, paths, dry_run=False)
 
         sink = []
@@ -740,14 +740,14 @@ class TestContextFindingsADR0346(PostHarnessMixin, unittest.TestCase):
         self.assertEqual(out.count("`src/lib.rs:50-55`"), 1, out)
 
     def test_mixed_anchored_and_context(self):
-        out = self.run_post([mkfinding(1), mkfinding(2, lines=(50, 55))])
+        out = self.run_post([mkfinding(1, severity="blocker"), mkfinding(2, severity="blocker", lines=(50, 55))])
         self.assertIn("--- verdict: fail", out)
         # anchored shows in New findings; context once in its own section
         self.assertIn("**New findings**", out)
         self.assertIn("**Findings on context units**", out)
         self.assertEqual(out.count("`src/lib.rs:5-9`"), 1, out)
         self.assertEqual(out.count("`src/lib.rs:50-55`"), 1, out)
-        self.assertIn("⚠️ 1 issue(s) open", out)
+        self.assertIn("1 important issue(s) open", out)
 
 
 class TestCanonicalIntersection(PostHarnessMixin, unittest.TestCase):
@@ -758,13 +758,13 @@ class TestCanonicalIntersection(PostHarnessMixin, unittest.TestCase):
     def test_range_straddling_hunk_edge_anchors(self):
         # hunk [3, 12]; finding range 10-15 overlaps it. The end-line-only
         # check (line 15 > 12) would have misfiled this as context.
-        out = self.run_post([mkfinding(1, lines=(10, 15))])
+        out = self.run_post([mkfinding(1, severity="blocker", lines=(10, 15))])
         self.assertIn("--- verdict: fail", out)
         self.assertIn("**New findings**", out)
         self.assertNotIn("**Findings on context units**", out)
 
     def test_one_k_crossing_exempt_even_without_hunk_hit(self):
-        f = mkfinding(1, lines=(1, 4000))
+        f = mkfinding(1, severity="blocker", lines=(1, 4000))
         f["checklist_id"] = "flag-1k-crossing"
         out = self.run_post([f])
         self.assertIn("--- verdict: fail", out)
@@ -827,7 +827,7 @@ class TestNitAppendixADR0354(PostHarnessMixin, unittest.TestCase):
         # distinct checklist id: dedupe() folds same file+lines+checklist
         # into one finding, and the medium outranks the nit
         doc, summary = self.posted_review(
-            [mkfinding(1), mkfinding(2, severity="nit", checklist_id="std-6")])
+            [mkfinding(1, severity="blocker"), mkfinding(2, severity="nit", checklist_id="std-6")])
         # the nit never threads: only the medium's inline comment exists
         self.assertEqual([c["line"] for c in doc["comments"]], [9])
         # the nit prints exactly once, in the collapsed appendix

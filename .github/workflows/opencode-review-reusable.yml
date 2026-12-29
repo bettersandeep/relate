@@ -966,7 +966,11 @@ jobs:
           # computed facts piped straight into the gate — never a
           # re-read of model-writable .stellar/facts.json between the
           # trusted write and this decision.
-          GATE=$(.github/scripts/opencode-review-prep.sh post | tail -n 1)
+          PREP_OUT=$(.github/scripts/opencode-review-prep.sh post)
+          GATE=$(printf '%s\n' "$PREP_OUT" | tail -n 1)
+          # The diff's changed ranges (ADR-1063) ride the same trusted pipe,
+          # the prep's second-to-last line, into the poster's stdin.
+          HUNKS=$(printf '%s\n' "$PREP_OUT" | tail -n 2 | head -n 1)
           if [ "$GATE" = "true" ]; then
             python3 "$P" noop --kind "$REVIEW_KIND" --repo "$REPO" --pr "$PR_NUMBER"
             exit 0
@@ -983,8 +987,9 @@ jobs:
             python3 "$P" fail --kind "$REVIEW_KIND" --repo "$REPO" --pr "$PR_NUMBER" \
               --reason "review timed out after ${{ inputs.review_timeout_minutes }} minutes — a killed run's findings document is not trusted for a verdict; the next push or re-run starts a fresh round"
           elif [ "$VALID" = "true" ]; then
-            python3 "$P" post --kind "$REVIEW_KIND" --repo "$REPO" --pr "$PR_NUMBER" \
-              --head-sha "$HEAD_SHA" --findings .stellar/findings.json
+            printf '%s\n' "$HUNKS" | python3 "$P" post --kind "$REVIEW_KIND" --repo "$REPO" --pr "$PR_NUMBER" \
+              --head-sha "$HEAD_SHA" --findings .stellar/findings.json \
+              --hunks -
           else
             python3 "$P" fail --kind "$REVIEW_KIND" --repo "$REPO" --pr "$PR_NUMBER" \
               --reason "model run produced no valid .stellar/findings.json — $VALID_MSG"

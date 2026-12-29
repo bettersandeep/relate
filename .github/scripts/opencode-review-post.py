@@ -7,8 +7,9 @@ The model step runs with no GitHub token at all; its only output is
 through gh: it validates the findings document, posts every inline
 comment in ONE POST /repos/{repo}/pulls/{pr}/reviews call, upserts the
 single summary comment (discover-then-edit), derives the verdict itself
-— ADR-0258's severity gate: any Critical/High/Medium finding fails — and
-writes .opencode-verdict.txt. The fail-closed chain through
+— ADR-1063's per-lane table over the finding's class and its computed
+scope (the diff's changed ranges): only an important finding in changed
+lines fails — and writes .opencode-verdict.txt. The fail-closed chain through
 .github/scripts/enforce-opencode-verdict.sh is unchanged.
 
 The GitHub mechanics — the gh wrapper, payload files, the review POST
@@ -19,6 +20,8 @@ landing, the verdict comment) — are stellar-review's post.py, the one
 canonical implementation, shared by import.
 
 Commands:
+    hunks  Print the diff's changed ranges and deleted paths as one JSON line
+           (the trusted scope input of `post --hunks -`), from the scripted facts.
     gate   Print true/false — whether the kind's no-op gate holds (the
            diff holds no kind-relevant change), from the scripted facts.
     check  Validate a findings document: 'valid' + exit 0, or a distinct
@@ -31,7 +34,7 @@ Commands:
 Usage:
     opencode-review-post.py gate --kind 'Rust review' --facts .stellar/facts.json
     opencode-review-post.py post --kind 'Rust review' --repo owner/name \
-        --pr N --head-sha SHA --findings .stellar/findings.json
+        --pr N --head-sha SHA --findings .stellar/findings.json --hunks -
 """
 
 from __future__ import annotations
@@ -54,12 +57,14 @@ _STELLAR_TOOLS = os.path.join(
 sys.path.insert(0, _STELLAR_TOOLS)
 import post as stellar_post  # noqa: E402
 import facts as stellar_facts  # noqa: E402
+import verdict_policy as policy  # noqa: E402
 
-# ADR-0258's severity vocabulary and gate: Critical/High/Medium fail, Low
-# passes. The one spelling for these lanes; the marker line, the verdict
-# file, and the inline bodies all read these tables.
+# ADR-0258's severity vocabulary. Which severities FAIL the check is
+# ADR-1063's per-lane table (verdict_policy.LANE_FAILS), the one home of
+# the policy: a Critical/High/Medium in changed lines, the Medium needing
+# class `important` in the rust lane and failing whatever its class in
+# the security lane. Low never fails.
 SEVERITIES = ("Critical", "High", "Medium", "Low")
-FAIL_SEVERITIES = frozenset({"Critical", "High", "Medium"})
 SEVERITY_RANK = {name: rank for rank, name in enumerate(SEVERITIES)}
 
 REQUIRED_FIELDS = ("path", "line", "severity", "category", "title", "why", "fix")
@@ -212,6 +217,10 @@ def findings_field_errors(doc: dict) -> str | None:
         for k in ("path", "category", "title", "why", "fix"):
             if not isinstance(f[k], str):
                 return f"findings[{i}]: {k} is {f[k]!r}, not a string"
+        # `class` is optional on the wire (a missing one fails closed as
+        # important, ADR-1063) but must be text when present.
+        if "class" in f and not isinstance(f["class"], str):
+            return f"findings[{i}]: class is {f['class']!r}, not a string"
     return None
 
 
@@ -253,12 +262,26 @@ def load_findings(path: str) -> list[dict]:
 # verdict derivation and rendering
 
 
-def verdict_from(findings: list[dict]) -> tuple[str, int]:
-    """ADR-0258's severity gate, the one spelling for these lanes: fail
-    when any finding is Critical/High/Medium, pass when the worst is Low
-    or there are none. The returned count is the marker line's N — the
-    fail-severity findings, the number that made the check fail."""
-    failing = sum(1 for f in findings if f["severity"] in FAIL_SEVERITIES)
+def with_computed_scope(findings: list[dict], hunks: dict[str, list[list[int]]],
+                        removed: frozenset[str] = frozenset()) -> list[dict]:
+    """Every finding with its `scope` computed from the pull request
+    diff's changed ranges (ADR-1063). A scope the model wrote is
+    replaced; a disagreement is logged and never a verdict input."""
+    out = []
+    for f in findings:
+        scope = policy.computed_scope(f["path"].removeprefix("./"), f["line"], f["line"],
+                                      hunks, None, removed)
+        policy.note_scope_disagreement(f, scope, f"{f['path']}:{f['line']}")
+        out.append(dict(f, scope=scope))
+    return out
+
+
+def verdict_from(kind: str, findings: list[dict]) -> tuple[str, int]:
+    """ADR-1063's verdict, the lane's table row: fail when any finding is
+    important, in changed lines (`scope` already computed), and in the
+    lane's failing severities; pass otherwise. The returned count is the
+    marker line's N — the findings that made the check fail."""
+    failing = sum(1 for f in findings if policy.fails(kind, f, f["scope"]))
     return ("fail" if failing else "pass"), failing
 
 
@@ -280,7 +303,7 @@ def sorted_findings(findings: list[dict]) -> list[dict]:
 
 def inline_body(f: dict) -> str:
     """The protocol's inline-comment body: [Severity] Category, why, fix."""
-    return (f"**[{f['severity']}] {f['category']}:** {f['title']}\n\n"
+    return (f"{policy.tag(f, f['scope'])}**[{f['severity']}] {f['category']}:** {f['title']}\n\n"
             f"Why this matters: {f['why']}\nSuggested fix: {f['fix']}")
 
 
@@ -295,7 +318,7 @@ def build_summary(spec: KindSpec, kind: str, findings: list[dict], verdict: str,
     lines = [spec.heading, "", spec.posture, ""]
     if findings:
         lines.extend(
-            f"- **[{f['severity']}] {f['category']}** "
+            f"- {policy.tag(f, f['scope'])}**[{f['severity']}] {f['category']}** "
             f"`{f['path']}:{f['line']}` — {f['title']}"
             for f in findings
         )
@@ -311,12 +334,12 @@ def build_summary(spec: KindSpec, kind: str, findings: list[dict], verdict: str,
 # commands
 
 
-def cmd_gate(args: argparse.Namespace) -> None:
+def read_facts(path: str) -> dict:
     # --facts - reads the facts from stdin: the trusted producer (the
     # prep, piping facts.py --stdout-json) hands the decision its bytes
     # directly, so the gate never re-reads the model-writable
     # .stellar/facts.json between a trusted write and this read.
-    if args.facts == "-":
+    if path == "-":
         # First JSON value from the stream, tolerantly: the producer may
         # legitimately emit progress text elsewhere in the stream; the
         # facts object is the value that matters (and, in pipe mode, the
@@ -328,8 +351,37 @@ def cmd_gate(args: argparse.Namespace) -> None:
             raise ValueError("gate: no JSON object in the piped facts stream")
         facts, _ = json.JSONDecoder().raw_decode(text, obj_at)
     else:
-        with open(args.facts) as fh:
+        with open(path) as fh:
             facts = json.load(fh)
+    return facts
+
+
+def cmd_hunks(args: argparse.Namespace) -> None:
+    """Print the diff's changed ranges (path -> [[start, end], ...]) as
+    one compact JSON line: the trusted scope input the post step hands
+    `post --hunks -` (ADR-1063)."""
+    facts = read_facts(args.facts)
+    print(json.dumps({"hunks": stellar_facts.hunks_by_path(facts),
+                      "removed": sorted(stellar_facts.removed_paths(facts))},
+                     sort_keys=True, separators=(",", ":")))
+
+
+def load_hunks(path: str) -> tuple[dict[str, list[list[int]]], frozenset[str]]:
+    """The diff facts `post` judges scope against, from the `hunks`
+    command's JSON object, read from stdin (`-`, the trusted pipe) or a
+    file (tests, dry runs): the changed ranges per path and the deleted
+    paths. A malformed document is a loud error, never an empty table: an
+    empty table would call every finding pre-existing."""
+    text = sys.stdin.read() if path == "-" else open(path).read()
+    doc = json.loads(text.strip().splitlines()[-1] if path == "-" else text)
+    if (not isinstance(doc, dict) or not isinstance(doc.get("hunks"), dict)
+            or not isinstance(doc.get("removed"), list)):
+        raise SystemExit(f"{path}: not a {{hunks, removed}} JSON object")
+    return doc["hunks"], frozenset(doc["removed"])
+
+
+def cmd_gate(args: argparse.Namespace) -> None:
+    facts = read_facts(args.facts)
     spec = kind_spec(args.kind)
     print("true" if not spec.is_relevant(facts) else "false")
 
@@ -346,11 +398,17 @@ def cmd_check(args: argparse.Namespace) -> None:
 
 def cmd_post(args: argparse.Namespace) -> None:
     spec = kind_spec(args.kind)
-    findings = sorted_findings(load_findings(args.findings))
-    verdict, failing = verdict_from(findings)
+    # The diff's changed ranges come from the trusted pipe (the prep's
+    # post mode recomputes them from git; never the model-writable
+    # .stellar documents): they decide each finding's scope.
+    hunks, removed = load_hunks(args.hunks)
+    findings = sorted_findings(with_computed_scope(load_findings(args.findings), hunks, removed))
+    verdict, failing = verdict_from(args.kind, findings)
+    # A finding outside the diff has no line GitHub can anchor (the 422
+    # that loses the whole batch): it rides the summary, tagged.
     comments = [
         {"path": f["path"], "line": f["line"], "side": "RIGHT", "body": inline_body(f)}
-        for f in findings
+        for f in findings if f["scope"] == policy.SCOPE_CHANGED
     ]
     review_doc = {
         "commit_id": args.head_sha,
@@ -422,6 +480,9 @@ COMMANDS = {
         (("--facts",), {"required": True}),
         *_KIND,
     ]},
+    "hunks": {"handler": cmd_hunks, "extra_args": [
+        (("--facts",), {"required": True}),
+    ]},
     "check": {"handler": cmd_check, "extra_args": [
         (("--findings",), {"required": True}),
     ]},
@@ -433,6 +494,8 @@ COMMANDS = {
     "post": {"handler": cmd_post, "extra_args": [
         (("--head-sha",), {"required": True}),
         (("--findings",), {"required": True}),
+        (("--hunks",), {"required": True,
+                        "help": "the diff's changed ranges as a JSON object, `-` for stdin"}),
         *_COMMON,
         *_KIND,
         *_REPO_PR,

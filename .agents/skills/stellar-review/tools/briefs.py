@@ -57,6 +57,25 @@ def unquote_diff_path(token: str) -> str:
         return unescaped
 
 
+def quote_diff_path(path: str) -> str:
+    """The inverse of `unquote_diff_path`: a path as git writes it in a diff
+    header token. A path of plain printable ASCII with no space, quote or
+    backslash is bare; any other is double-quoted with octal-escaped UTF-8
+    bytes, so a generated header re-parses to the same path."""
+    if all(32 < ord(c) < 127 and c not in '"\\' for c in path):
+        return path
+    out = []
+    for b in path.encode("utf-8"):
+        c = chr(b)
+        if c in '"\\':
+            out.append("\\" + c)
+        elif 32 <= b < 127:
+            out.append(c)
+        else:
+            out.append("\\%03o" % b)
+    return '"' + "".join(out) + '"'
+
+
 DIFF_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\S+')
 
 

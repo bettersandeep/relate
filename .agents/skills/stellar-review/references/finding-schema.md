@@ -13,6 +13,7 @@ posting, verdict) is produced by scripts.
     {
       "area": "structure | branching | boundaries | comparison",
       "severity": "blocker | medium | nit",
+      "class": "important | cleanup | nit",
       "path": "relate/relate-core/src/namespace.rs",
       "start_line": 51,
       "end_line": 61,
@@ -70,6 +71,15 @@ posting, verdict) is produced by scripts.
    finding's quoted code with the current unit body.
 9. **`confidence`** matters only for nits: the poster drops non-`high`
    nits and caps the rest.
-10. **`coverage`** lists the brief files you actually read (e.g.
+10. **`class`** (ADR-1063) is yours to judge: `important` for a bug (a
+   wrong result, a crash, a leak, data loss, a broken contract or gate),
+   `cleanup` for structure, duplication, naming or polish, `nit` for a
+   nit. A `blocker` is always important whatever you write. Leave it out
+   only when you cannot judge it: a missing or unknown class counts as
+   important. Never write a `scope`: the poster computes it from the
+   diff's changed ranges and ignores yours. The verdict fails only on an
+   important `blocker` in changed lines; everything else is posted
+   tagged `[Cleanup]`, `[Nit]` or `[Pre-existing]`.
+11. **`coverage`** lists the brief files you actually read (e.g.
    `brief-structure-2.md`). The orchestrator merges these into the final
    document.
