@@ -25,8 +25,8 @@ pub(super) fn preview_setting_text(
     let union = sources.union();
     // The registry's own listed partition (ADR-0756) — the same
     // derivation the fail-closed known-names list renders through.
-    relate_core::PreviewFeature::iter_listed()
-        .filter(|feature| union.enabled(*feature))
+    union
+        .listed_enabled()
         .map(|feature| {
             // The provenance, joined for the multi-source case.
             let enabled_by = sources

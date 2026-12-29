@@ -16,7 +16,10 @@ use std::sync::Arc;
 
 use relate_core::Result;
 
-use crate::{codec, install_config, on_vfs, BundleVfs, SnapshotCodecKind, StoreTarget, Vfs};
+use crate::{
+    assemble_target, codec, install_config, BundleVfs, SnapshotCodecKind, StoreBacking,
+    StoreContainer, StoreTarget, Vfs, DEFAULT_VFS_WAL_PREFIX,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{NativeVfs, OpenMode};
 
@@ -52,11 +55,22 @@ fn reject_bundle_wal_dir(wal_dir: Option<PathBuf>) -> Result<()> {
 /// bundle; the installer's own refusal covers a mismatched configuration
 /// (a created-exclusive bundle is removed by the publish path's cleanup).
 pub(crate) fn bundle_store_target(
-    vfs: Arc<dyn Vfs>,
+    bundle: Arc<BundleVfs>,
     requested: Option<SnapshotCodecKind>,
     config: Option<crate::CodecOpenConfig>,
 ) -> Result<StoreTarget> {
-    let mut target = on_vfs(vfs, SnapshotCodecKind::created(requested));
+    let vfs: Arc<dyn Vfs> = Arc::clone(&bundle) as Arc<dyn Vfs>;
+    let wal_vfs = Arc::clone(&vfs);
+    let mut target = assemble_target(
+        StoreBacking {
+            vfs,
+            wal_vfs,
+            wal_prefix: DEFAULT_VFS_WAL_PREFIX.into(),
+            container: StoreContainer::Bundle(bundle),
+            wal_native: None,
+        },
+        SnapshotCodecKind::created(requested),
+    );
     let codec = codec::resolve_codec(&target, requested)?;
     target.settle_codec(codec);
     install_config(target, config)
@@ -304,7 +318,7 @@ pub(crate) fn open_native_uri(
             vfs,
             wal_vfs,
             wal_prefix: String::new(),
-            native_root: Some(dir),
+            container: StoreContainer::NativeDir(dir),
             wal_native: Some(wal),
         },
         SnapshotCodecKind::created(requested),

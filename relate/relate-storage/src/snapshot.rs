@@ -486,16 +486,47 @@ pub(crate) fn sum_object_bytes(target: &StoreTarget, names: &[&str]) -> Result<u
 // host directory to measure.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn dir_bytes(root: &std::path::Path) -> Result<u64> {
+    dir_bytes_with(root, false)
+}
+
+/// Live open-store variant of [`dir_bytes`]: tolerates `ErrorKind::NotFound`
+/// on descendant entries removed concurrently by checkpoint or compaction while
+/// still failing if the store root itself is missing or another I/O error
+/// occurs.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn dir_bytes_live(root: &std::path::Path) -> Result<u64> {
+    dir_bytes_with(root, true)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn dir_bytes_with(root: &std::path::Path, tolerate_vanished: bool) -> Result<u64> {
     let mut total = 0u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .map_err(|e| Error::storage(format!("{}: {e}", dir.display())))?
-        {
-            let entry = entry.map_err(|e| Error::storage(format!("{}: {e}", dir.display())))?;
+        let is_root = dir == root;
+        let read_dir = match std::fs::read_dir(&dir) {
+            Ok(iter) => iter,
+            Err(e) if tolerate_vanished && !is_root && e.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => return Err(Error::storage(format!("{}: {e}", dir.display()))),
+        };
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if tolerate_vanished && e.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(e) => return Err(Error::storage(format!("{}: {e}", dir.display()))),
+            };
             let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|e| Error::storage(format!("{}: {e}", path.display())))?;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if tolerate_vanished && e.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(e) => return Err(Error::storage(format!("{}: {e}", path.display()))),
+            };
             if meta.is_dir() {
                 pending.push(path);
             } else if meta.is_file() {

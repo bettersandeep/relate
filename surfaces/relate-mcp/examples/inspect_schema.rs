@@ -14,7 +14,14 @@ use serde_json::json;
 
 fn main() {
     let db = Database::open(":memory:").expect("open :memory:");
-    let server = McpServer::new(db, McpServerConfig::default()).expect("valid MCP config");
+    let server = McpServer::new(
+        db,
+        McpServerConfig {
+            store_info: Some(true),
+            ..McpServerConfig::default()
+        },
+    )
+    .expect("valid MCP config");
 
     let ask = |request: serde_json::Value| {
         let response = server
@@ -48,4 +55,19 @@ fn main() {
         json!("Integer")
     );
     println!("get_schema: {text}");
+
+    let info = ask(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "get_info", "arguments": {}},
+    }));
+    let info_text = info["result"]["content"][0]["text"].as_str().unwrap();
+    let info_json: serde_json::Value = serde_json::from_str(info_text).unwrap();
+    assert_eq!(info_json["node_count"], json!(1));
+    println!("get_info: {info_text}");
+
+    let resource = ask(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "resources/read",
+        "params": {"uri": "relate://info"},
+    }));
+    assert_eq!(resource["result"]["contents"][0]["text"], json!(info_text));
 }

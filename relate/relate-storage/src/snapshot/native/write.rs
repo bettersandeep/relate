@@ -93,7 +93,7 @@ fn write_generation(
     let anchor = AnchorState::new(prev.as_ref());
     // A kind with no previous parts is not checked by read_manifest. Reject
     // even an unused alias before a new leaf can be created through it.
-    if let Some(root) = &target.native_root {
+    if let Some(root) = target.filesystem_dir() {
         for kind in Kind::ALL {
             validate_dir(root, kind.dir(), "shard directory", DirAdmit::Optional)?;
         }

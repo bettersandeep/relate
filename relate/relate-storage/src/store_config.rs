@@ -71,6 +71,7 @@ pub struct StoreConfig {
     /// when neither key is present or the list empty.
     exclude: Vec<String>,
     codec: Option<DeclaredCodec>,
+    mcp_store_info: bool,
 }
 
 /// The folder codec a store names (`folder.codec`): the codec's name and
@@ -129,6 +130,12 @@ impl StoreConfig {
         self.codec.as_ref()
     }
 
+    /// Whether `relate.yaml` enables MCP live store-info exposure
+    /// (`mcp.store_info`, ADR-1078). Defaults to `false`.
+    pub fn mcp_store_info(&self) -> bool {
+        self.mcp_store_info
+    }
+
     /// The one codec-scoping decision (ADR-0804, ADR-0877): the declared
     /// list a folder store's open admits under, empty on every other
     /// codec — where the list is inert. The ONE site whose answer is
@@ -162,6 +169,15 @@ struct RawConfig {
     folder: RawFolderKeys,
     #[serde(default)]
     markdown: RawMarkdownKeys,
+    #[serde(default)]
+    mcp: RawMcpKeys,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawMcpKeys {
+    #[serde(default)]
+    store_info: bool,
 }
 
 /// The folder stores' keys (ADR-0837 §2, ADR-0877): the codec the store
@@ -526,6 +542,7 @@ fn config_of(document: serde_json::Value, file: &str) -> Result<StoreConfig> {
         ontology: ontology_locator(&raw).map_err(|reason| named_file_error(file, reason))?,
         exclude: exclude_patterns(&raw).map_err(|reason| named_file_error(file, reason))?,
         codec: declared_codec(&raw).map_err(|reason| named_file_error(file, reason))?,
+        mcp_store_info: raw.mcp.store_info,
     })
 }
 

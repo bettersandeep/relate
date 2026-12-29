@@ -157,15 +157,16 @@ fn unsupported_snapshot_without_wal_never_creates_wal_dir() {
     let wal = root.join("wal");
     // A bare target without the ownership lease: parse_uri would create the
     // WAL directory itself, which is exactly what this test must not mask.
-    let target = StoreTarget {
-        vfs: Arc::new(NativeVfs::new(&root)),
-        wal_vfs: Arc::new(NativeVfs::new(&wal)),
-        wal_prefix: String::new(),
-        native_root: Some(root.clone()),
-        wal_native: Some(wal.clone()),
-        codec: TargetCodec::Json,
-        private_memory: false,
-    };
+    let target = crate::assemble_target(
+        crate::StoreBacking {
+            vfs: Arc::new(NativeVfs::new(&root)),
+            wal_vfs: Arc::new(NativeVfs::new(&wal)),
+            wal_prefix: String::new(),
+            container: crate::StoreContainer::NativeDir(root.clone()),
+            wal_native: Some(wal.clone()),
+        },
+        SnapshotCodecKind::Json,
+    );
     let err = open_store::<relate_executor::Graph>(&target)
         .err()
         .expect("gated open must fail");

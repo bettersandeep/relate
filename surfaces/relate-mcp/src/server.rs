@@ -91,6 +91,10 @@ pub struct McpServerConfig {
     /// and `Off` otherwise. Explicit `List` or `Search` fails startup when
     /// `ontology-tools` preview is disabled.
     pub ontology_tools: Option<OntologyToolsMode>,
+    /// Whether to expose live store metadata via `get_info` and `relate://info`
+    /// (ADR-1078). `None` (default) follows the opened store's `relate.yaml`
+    /// `mcp.store_info` setting (default `false`); `Some(bool)` overrides it.
+    pub store_info: Option<bool>,
 }
 
 impl McpServerConfig {
@@ -118,6 +122,7 @@ impl Default for McpServerConfig {
             statement_timeout: relate::TimeoutPolicy::SERVED,
             result_cap: crate::result_cap::ResultCap::shipped(),
             ontology_tools: None,
+            store_info: None,
         }
     }
 }
@@ -188,6 +193,8 @@ pub struct McpServer {
     namespace_prefix: String,
     /// Resolved ontology surface exposure (`get_ontology` + `--tools`, ADR-0912).
     ontology_exposure: OntologyExposure,
+    /// Whether `get_info` and `relate://info` are enabled (ADR-1078).
+    store_info_enabled: bool,
 }
 
 impl McpServer {
@@ -208,6 +215,9 @@ impl McpServer {
         let ontology_exposure =
             OntologyExposure::resolve(db.preview_features(), config.ontology_tools)
                 .map_err(|err| ServeError::invalid_config(err.to_string()))?;
+        let store_info_enabled = config
+            .store_info
+            .unwrap_or_else(|| db.mcp_store_info_enabled());
         let namespace_prefix = if config.namespace.is_empty() || config.namespace.ends_with('-') {
             config.namespace.clone()
         } else {
@@ -218,6 +228,7 @@ impl McpServer {
             config,
             namespace_prefix,
             ontology_exposure,
+            store_info_enabled,
         })
     }
 
@@ -250,6 +261,11 @@ impl McpServer {
 
     pub(crate) fn ontology_exposure(&self) -> OntologyExposure {
         self.ontology_exposure
+    }
+
+    /// Whether `get_info` and `relate://info` are enabled on this server (ADR-1078).
+    pub fn store_info_enabled(&self) -> bool {
+        self.store_info_enabled
     }
 
     pub(crate) fn advertises_tools_list_changed(&self) -> bool {
@@ -343,7 +359,8 @@ impl McpServer {
 
     fn dispatch(&self, method: &str, params: Option<&Value>) -> Result<Value, RpcError> {
         use relate_wire::mcp::{
-            METHOD_INITIALIZE, METHOD_PING, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+            METHOD_INITIALIZE, METHOD_PING, METHOD_RESOURCES_LIST, METHOD_RESOURCES_READ,
+            METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
         };
         match method {
             METHOD_INITIALIZE => Ok(self.initialize_result(params)),
@@ -351,6 +368,8 @@ impl McpServer {
             m if relate_wire::mcp::is_notification(m) => Ok(Value::Null),
             METHOD_TOOLS_LIST => crate::product::tool_specs(self),
             METHOD_TOOLS_CALL => self.call_tool(params),
+            METHOD_RESOURCES_LIST => Ok(crate::product::resources_list(self)),
+            METHOD_RESOURCES_READ => crate::product::read_resource(self, params),
             other => Err(RpcError {
                 code: METHOD_NOT_FOUND,
                 message: format!("Method not found: {other}"),
@@ -363,11 +382,19 @@ impl McpServer {
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
+        let mut capabilities = serde_json::Map::new();
+        capabilities.insert(
+            "tools".into(),
+            json!({"listChanged": self.advertises_tools_list_changed()}),
+        );
+        if self.store_info_enabled {
+            capabilities.insert("resources".into(), json!({}));
+        }
         json!({
             // Echo the client's version when it sent one: the tool surface
             // is identical across the protocol versions in the field.
             "protocolVersion": requested.unwrap_or(relate_wire::mcp::PRODUCT_DEFAULT_PROTOCOL_VERSION),
-            "capabilities": {"tools": {"listChanged": self.advertises_tools_list_changed()}},
+            "capabilities": Value::Object(capabilities),
             "serverInfo": {
                 "name": "relate-mcp",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -379,10 +406,8 @@ impl McpServer {
         // The one extraction both surfaces run: a malformed payload is
         // refused in the shared vocabulary, with the same words the
         // extension mount answers.
-        let (name, arguments) = crate::tools::call_parts(params).map_err(|error| RpcError {
-            code: error.code(),
-            message: error.to_string(),
-        })?;
+        let (name, arguments) =
+            crate::tools::call_parts(params).map_err(crate::tools::ToolError::into_rpc)?;
         // One envelope shape; the call's outcome only picks the flag.
         let (text, is_error) = match crate::product::call_tool(self, name, arguments) {
             Ok(text) => (text, false),
@@ -446,6 +471,25 @@ mod tests {
         assert_eq!(value["result"]["protocolVersion"], json!("2025-03-26"));
         assert_eq!(value["result"]["serverInfo"]["name"], json!("relate-mcp"));
         assert!(value["result"]["capabilities"]["tools"].is_object());
+        assert!(value["result"]["capabilities"].get("resources").is_none());
+    }
+
+    #[test]
+    fn initialize_advertises_resources_when_store_info_enabled() {
+        let db = Database::open(":memory:").unwrap();
+        let server = McpServer::new(
+            db,
+            McpServerConfig {
+                store_info: Some(true),
+                ..McpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let response = server
+            .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert!(value["result"]["capabilities"]["resources"].is_object());
     }
 
     #[test]
@@ -480,14 +524,14 @@ mod tests {
     fn unknown_method_is_method_not_found() {
         let server = memory_server();
         let response = server
-            .handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#)
+            .handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"#)
             .unwrap();
         let value: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["error"]["code"], json!(METHOD_NOT_FOUND));
         assert!(value["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("resources/list"));
+            .contains("prompts/list"));
     }
 
     #[test]

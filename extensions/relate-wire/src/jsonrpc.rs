@@ -34,8 +34,10 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 /// JSON-RPC 2.0 `Internal error`: the codec wire answers it in place of
 /// a result past the message cap, and the product MCP server uses it for
-/// server-side failures on `tools/list`.
+/// server-side failures on `tools/list` and `resources/read`.
 pub const INTERNAL_ERROR: i64 = -32603;
+/// MCP `Resource not found` error code for an unknown `resources/read` URI.
+pub const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// One JSON-RPC 2.0 request (or notification, when `id` is absent), its
 /// `params` read as `P`.

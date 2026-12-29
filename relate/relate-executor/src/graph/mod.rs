@@ -21,6 +21,8 @@ use count_state::{CountDelta, CountStats};
 // The count-only reader's probe shape (LABS-370 round 3, F-1-5): re-exported
 // for the recognizer in `exec` — the window itself lives on `Graph`.
 pub(crate) use count_state::{CountProbe, LabelSetCount};
+// Whole-population live node/relationship totals (ADR-1078).
+pub use count_snapshot::EntityTotals;
 // The GRAPH COUNTS payload's per-kind entry shape, from the snapshot
 // sibling that owns the whole payload family.
 pub(crate) use count_snapshot::TokenCounts;

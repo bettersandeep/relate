@@ -21,6 +21,7 @@ pub const ARG_STATEMENTS: &str = "statements";
 pub const ARG_TEXT: &str = "text";
 pub const ARG_TIMEOUT_SECONDS: &str = "timeout_seconds";
 pub const ARG_TYPE: &str = "type";
+pub const ARG_URI: &str = "uri";
 
 /// Typed object-shaped MCP tool `inputSchema` carrying its `properties` map
 /// and derived `required` key list so builders and mount-specific extensions
@@ -118,6 +119,11 @@ pub(super) fn schema_input_schema() -> InputSchema {
                             graph.",
         }),
     )
+}
+
+/// The `get_info` argument schema: takes no arguments.
+pub(super) fn info_input_schema() -> InputSchema {
+    InputSchema::new()
 }
 
 /// The `get_ontology` argument schema: the optional document format.

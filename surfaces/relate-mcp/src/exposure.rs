@@ -112,19 +112,18 @@ impl OntologyExposure {
     }
 
     /// Whether a product built-in tool is exposed under this resolved exposure:
-    /// `WriteCypher`/`ReadCypher`/`GetSchema` are always exposed, `GetOntology`
-    /// tracks the `ontology` preview opt-in, and the discovery meta-tools
-    /// (`SearchTools`, `RunReadTool`, `RunWriteTool`) track `--tools search`
-    /// under `ontology-tools`.
-    pub(crate) fn admits_product_tool(self, tool: ProductTool) -> bool {
+    /// `WriteCypher`, `ReadCypher`, and `GetSchema` are always exposed,
+    /// `GetInfo` tracks `mcp.store_info` (ADR-1078), `GetOntology` tracks the
+    /// `ontology` preview opt-in, and the discovery meta-tools (`SearchTools`,
+    /// `RunReadTool`, `RunWriteTool`) track `--tools search` under
+    /// `ontology-tools`.
+    pub(crate) fn admits_product_tool(self, tool: ProductTool, store_info: bool) -> bool {
         match tool {
             ProductTool::WriteCypher | ProductTool::ReadCypher | ProductTool::GetSchema => true,
+            ProductTool::GetInfo => store_info,
             ProductTool::GetOntology => self.get_ontology,
             ProductTool::SearchTools | ProductTool::RunReadTool | ProductTool::RunWriteTool => {
-                match self.tools {
-                    OntologyToolsMode::Search => true,
-                    OntologyToolsMode::Off | OntologyToolsMode::List => false,
-                }
+                matches!(self.tools, OntologyToolsMode::Search)
             }
         }
     }

@@ -16,7 +16,7 @@ static EMPTY_OBJECT: std::sync::LazyLock<Map<String, Json>> = std::sync::LazyLoc
 
 /// Extract an optional JSON object from `value`, delegating the absence/`null`
 /// fold to [`mcp::object_member`] and folding `None` into [`EMPTY_OBJECT`].
-fn object_or_empty<'v>(
+pub(crate) fn object_or_empty<'v>(
     label: &str,
     value: Option<&'v Json>,
 ) -> Result<&'v Map<String, Json>, ToolError> {

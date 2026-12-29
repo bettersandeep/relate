@@ -100,6 +100,19 @@
                 }
             },
             "examples": [{ "ontology": "schema/ontology.yaml" }, { "exclude": ["inbox/**"] }]
+        },
+        "mcp": {
+            "type": "object",
+            "description": "MCP server surface configuration (ADR-1078). Shape validates on every store: a typo'd key refuses on any open.",
+            "additionalProperties": false,
+            "properties": {
+                "store_info": {
+                    "type": "boolean",
+                    "description": "Expose live store metadata via the MCP `get_info` tool and `relate://info` resource (ADR-1078). Defaults to false.",
+                    "examples": [true]
+                }
+            },
+            "examples": [{ "store_info": true }]
         }
     }
 }

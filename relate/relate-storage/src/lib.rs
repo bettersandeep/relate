@@ -59,7 +59,10 @@ pub use codec::{check_view_file_name, ViewNameRefusal};
 #[doc(hidden)]
 pub use codec::{install_shard_codec, ShardDecode, ShardEncode};
 #[cfg(not(target_arch = "wasm32"))]
-pub use info::{store_info, store_info_uri, StoreInfo, StoreLayout, StoreSnapshot};
+pub use info::{
+    store_info, store_info_target, store_info_uri, StoreConstraintInfo, StoreIndexInfo, StoreInfo,
+    StoreInfoReport, StoreLayout, StoreSnapshot, TargetStoreInfo,
+};
 pub use manifest::Manifest;
 pub use open::{
     load, load_with_wal, open_follower_wal, open_store, open_store_readonly, open_writer_wal,
@@ -115,19 +118,42 @@ pub use wal::{
     WalRecord,
 };
 
+/// Physical or virtual container behind a [`StoreTarget`]: one closed
+/// discriminator replacing separate root/bundle/private-memory flags so
+/// illegal combinations are unrepresentable.
+#[derive(Clone)]
+pub(crate) enum StoreContainer {
+    NativeDir(PathBuf),
+    Bundle(#[cfg_attr(target_arch = "wasm32", allow(dead_code))] Arc<BundleVfs>),
+    /// The engine built this store's `MemoryVfs` itself (`:memory:`) and no
+    /// caller holds a handle to it, so no later open can read it back
+    /// (ADR-0105).
+    Memory,
+    /// Caller-supplied VFS (`Database::open_vfs`, ADR-0145): can be reopened
+    /// by its caller, so it is never private memory.
+    Vfs,
+}
+
+impl std::fmt::Debug for StoreContainer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NativeDir(root) => f.debug_tuple("NativeDir").field(root).finish(),
+            Self::Bundle(_) => f.write_str("Bundle"),
+            Self::Memory => f.write_str("Memory"),
+            Self::Vfs => f.write_str("Vfs"),
+        }
+    }
+}
+
 /// Parquet snapshot + WAL on a [`Vfs`] (ADR-0072). `:memory:` is `MemoryVfs`.
 #[derive(Clone)]
 pub struct StoreTarget {
     pub(crate) vfs: Arc<dyn Vfs>,
     wal_vfs: Arc<dyn Vfs>,
     wal_prefix: String,
-    pub(crate) native_root: Option<PathBuf>,
+    container: StoreContainer,
     wal_native: Option<PathBuf>,
     pub(crate) codec: TargetCodec,
-    /// The engine built this store's `MemoryVfs` itself (`:memory:`) and no
-    /// caller holds a handle to it, so no later open can read it back
-    /// (ADR-0105). A caller-supplied VFS is never private.
-    private_memory: bool,
 }
 
 /// The destination-already-exists storage error (ADR-0161): the typed
@@ -478,7 +504,7 @@ pub(crate) fn on_vfs(vfs: Arc<dyn Vfs>, codec: SnapshotCodecKind) -> StoreTarget
             vfs,
             wal_vfs,
             wal_prefix: DEFAULT_VFS_WAL_PREFIX.into(),
-            native_root: None,
+            container: StoreContainer::Vfs,
             wal_native: None,
         },
         codec,
@@ -491,7 +517,7 @@ pub(crate) struct StoreBacking {
     pub(crate) vfs: Arc<dyn Vfs>,
     pub(crate) wal_vfs: Arc<dyn Vfs>,
     pub(crate) wal_prefix: String,
-    pub(crate) native_root: Option<PathBuf>,
+    pub(crate) container: StoreContainer,
     pub(crate) wal_native: Option<PathBuf>,
 }
 
@@ -503,17 +529,16 @@ pub(crate) fn assemble_target(backing: StoreBacking, codec: SnapshotCodecKind) -
         vfs,
         wal_vfs,
         wal_prefix,
-        native_root,
+        container,
         wal_native,
     } = backing;
     StoreTarget {
         vfs,
         wal_vfs,
         wal_prefix,
-        native_root,
+        container,
         wal_native,
         codec: TargetCodec::from_kind(codec),
-        private_memory: false,
     }
 }
 
@@ -528,15 +553,29 @@ fn readonly_vfs_target(
     native_root: Option<PathBuf>,
     codec: SnapshotCodecKind,
 ) -> Result<StoreTarget> {
-    let mut target = on_vfs(vfs, codec);
-    target.native_root = native_root;
+    let container = match native_root {
+        Some(dir) => StoreContainer::NativeDir(dir),
+        None => StoreContainer::Vfs,
+    };
+    let wal_vfs = Arc::clone(&vfs);
+    let target = assemble_target(
+        StoreBacking {
+            vfs,
+            wal_vfs,
+            wal_prefix: DEFAULT_VFS_WAL_PREFIX.into(),
+            container,
+            wal_native: None,
+        },
+        codec,
+    );
     let (wal_vfs, wal_prefix) = target.wal_vfs();
     let ops = codec::codec_ops(codec);
     let use_virtual_wal = !wal::has_segments(&*wal_vfs, wal_prefix)?
         && !(ops.has_published_snapshot)(&target)?
         && (ops.admits_virtual_readonly_wal)(&target)?;
     if use_virtual_wal {
-        return on_vfs_with_empty_memory_wal(target.vfs, target.native_root, codec);
+        let root = target.filesystem_dir().map(Path::to_path_buf);
+        return on_vfs_with_empty_memory_wal(target.vfs, root, codec);
     }
     Ok(target)
 }
@@ -550,12 +589,16 @@ pub(crate) fn on_vfs_with_empty_memory_wal(
     codec: SnapshotCodecKind,
 ) -> Result<StoreTarget> {
     let (wal_vfs, wal_prefix) = wal::empty_memory_wal_vfs()?;
+    let container = match native_root {
+        Some(dir) => StoreContainer::NativeDir(dir),
+        None => StoreContainer::Vfs,
+    };
     Ok(assemble_target(
         StoreBacking {
             vfs,
             wal_vfs,
             wal_prefix: wal_prefix.into(),
-            native_root,
+            container,
             wal_native: None,
         },
         codec,
@@ -592,7 +635,7 @@ impl std::fmt::Debug for StoreTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreTarget")
             .field("codec", &self.codec.kind())
-            .field("native_root", &self.native_root)
+            .field("container", &self.container)
             .finish()
     }
 }
@@ -700,7 +743,15 @@ impl StoreTarget {
 
     /// Filesystem database directory, when this store is a native directory.
     pub fn filesystem_dir(&self) -> Option<&Path> {
-        self.native_root.as_deref()
+        match &self.container {
+            StoreContainer::NativeDir(root) => Some(root.as_path()),
+            StoreContainer::Bundle(_) | StoreContainer::Memory | StoreContainer::Vfs => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn container(&self) -> &StoreContainer {
+        &self.container
     }
 
     pub fn vfs(&self) -> Arc<dyn Vfs> {
@@ -712,11 +763,11 @@ impl StoreTarget {
     /// such a store may drop WAL rows without a snapshot (ADR-0105); a
     /// caller-supplied VFS can be reopened, so it never is.
     pub fn is_private_memory(&self) -> bool {
-        self.private_memory
+        matches!(self.container, StoreContainer::Memory)
     }
 
     fn into_private_memory(mut self) -> Self {
-        self.private_memory = true;
+        self.container = StoreContainer::Memory;
         self
     }
     pub(crate) fn wal_vfs(&self) -> (Arc<dyn Vfs>, &str) {

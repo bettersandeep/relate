@@ -504,7 +504,7 @@ impl ManifestRead<'_> {
 /// it — or constructs the store writable once, which adopts through
 /// the backend's own `Vfs::rename`.
 fn legacy_repair_for(target: &StoreTarget) -> LegacySidecarRepair {
-    if target.native_root.is_some() {
+    if target.filesystem_dir().is_some() {
         LegacySidecarRepair::AdoptAtNextWritableOpen
     } else {
         LegacySidecarRepair::CallerRenames

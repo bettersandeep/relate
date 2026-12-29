@@ -8,15 +8,19 @@ drivers, MCP speaks to agent hosts — Claude Desktop, Claude Code, and
 other MCP clients — as either a spawned child process (stdio) or a network
 listener (streamable HTTP, the `relate serve --mcp PORT` shape).
 
-The surface deliberately exposes exactly the reference server's three
-tools, under Relate names — the explicit correspondence to the
-reference's `get_neo4j_schema` / `read_neo4j_cypher` /
-`write_neo4j_cypher` is in the spec's Tool-name mapping section —
-`get_schema` (the store's labels,
-relationship types, and sampled property types), `read_cypher` (read-only
-statements; writes are rejected), and `write_cypher` (writes, answered
-with the mutation counters and the rows of any `RETURN`). An agent discovers the graph with
-`get_schema`, then explores and edits it with the two cypher tools.
+The surface exposes the reference server's three tools under Relate names —
+the explicit correspondence to the reference's `get_neo4j_schema` /
+`read_neo4j_cypher` / `write_neo4j_cypher` is in the spec's Tool-name mapping
+section — `get_schema` (the store's labels, relationship types, and sampled
+property types), `read_cypher` (read-only statements; writes are rejected),
+and `write_cypher` (writes, answered with the mutation counters and the rows
+of any `RETURN`), plus optional `get_info` (also readable as the `relate://info`
+MCP resource) when a store opts in via `relate.yaml` (`mcp.store_info: true`,
+default `false`; ADR-1078) for live store metadata, snapshot codec, exact
+counts, indexes, constraints, active preview features, and configured server
+bounds. An agent discovers the graph with `get_schema`, inspects store health
+and bounds with `get_info` when enabled, and explores or edits it with the two
+cypher tools.
 
 An agent's context is the scarce resource, so the cypher tools are capped
 by default (ADR-0880): 100 rows or 64 KiB of rendered rows per result, with

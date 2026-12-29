@@ -75,6 +75,7 @@ pub(super) fn load_peek(mut access: BundleAccess) -> Result<(Bundle, u32, u64)> 
         }
     };
     let mut bundle = Bundle {
+        superblock_version: chosen.version,
         generation: chosen.generation,
         catalog,
         ..Bundle::blank(access)

@@ -15,6 +15,8 @@ mod follow;
 #[cfg(test)]
 mod fsm_model_tests;
 mod gate;
+#[cfg(not(target_arch = "wasm32"))]
+mod info;
 mod notifications;
 mod ontology;
 mod open;
@@ -202,7 +204,8 @@ pub use relate_splitter::split_executable_statements;
 /// ```
 #[cfg(not(target_arch = "wasm32"))]
 pub use relate_storage::{
-    store_info, store_info_uri, Manifest, StoreInfo, StoreLayout, StoreSnapshot,
+    store_info, store_info_uri, Manifest, StoreConstraintInfo, StoreIndexInfo, StoreInfo,
+    StoreInfoReport, StoreLayout, StoreSnapshot,
 };
 pub use typed_value::{typed_param_value, typed_response_value, TypedValueError};
 // Research-only (speed-of-light kernels), quarantined behind the
@@ -842,6 +845,12 @@ impl Database {
     /// Warnings recorded for unrecognized preview feature names from `RELATE_PREVIEW` and `relate.yaml` (ADR-0931).
     pub fn preview_warnings(&self) -> &[PreviewWarning] {
         self.inner.resolved.preview.warnings()
+    }
+
+    /// Whether `relate.yaml` enabled MCP live store-info exposure
+    /// (`mcp.store_info`, ADR-1078) when this database opened. Defaults to `false`.
+    pub fn mcp_store_info_enabled(&self) -> bool {
+        self.inner.resolved.mcp_store_info
     }
 
     /// Whether a [`FollowGapPolicy::Yield`] follower has hit a gap or a torn

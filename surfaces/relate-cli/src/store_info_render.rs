@@ -15,6 +15,8 @@ use relate_catalog::{ConstraintDef, IndexDef};
 use relate_engine_api::IndexKindSpec;
 #[cfg(feature = "info")]
 use relate_formatter::sanitize_error_text;
+#[cfg(feature = "info")]
+use relate_storage::StoreInfoReport;
 use relate_storage::{SnapshotCodecKind, StoreInfo, StoreLayout, StoreSnapshot};
 
 /// The marker for fields a cold read cannot recover from an
@@ -94,22 +96,6 @@ enum SnapshotInfo {
     },
 }
 
-impl SnapshotInfo {
-    /// The snapshot's codec, from the one variant→codec mapping: an
-    /// envelope's codec is its own field, a Parquet manifest's codec is
-    /// its variant, and a fresh store has none (`None`). The JSON
-    /// projection consults it; the text renderer's arms already match
-    /// the variant and name its codec directly.
-    #[cfg(feature = "info")]
-    fn codec(&self) -> Option<SnapshotCodecKind> {
-        match self {
-            SnapshotInfo::Fresh => None,
-            SnapshotInfo::Envelope { codec, .. } => Some(*codec),
-            SnapshotInfo::Parquet { .. } => Some(SnapshotCodecKind::Parquet),
-        }
-    }
-}
-
 /// The rows every checkpoint-carrying snapshot shape shares — codec,
 /// format version (its value is the shape's own), checkpoint LSN, and
 /// commit timestamp — spelled once for both arms.
@@ -183,20 +169,13 @@ impl InfoReport {
         }
     }
 
-    fn superblock_version(&self) -> Option<u32> {
-        match self.layout {
-            StoreLayout::NativeDir => None,
-            StoreLayout::Bundle { superblock_version } => Some(superblock_version),
-        }
-    }
-
     /// The store-metadata block every human surface prints, in canonical
     /// order, as `(key, value)` pairs (keys carry no colon). The renderer
     /// decides the key/value separator and alignment; the wording is fixed
     /// here. An envelope-codec store ends the block with the `note` line.
     pub fn store_lines(&self) -> Vec<(String, String)> {
         let mut lines = vec![("layout".to_string(), self.layout_label().to_string())];
-        if let Some(version) = self.superblock_version() {
+        if let Some(version) = self.layout.superblock_version() {
             lines.push(("superblock version".to_string(), version.to_string()));
         }
         // One dispatch over the snapshot shape: each arm pushes its fields
@@ -312,42 +291,6 @@ impl InfoReport {
         }
     }
 
-    /// One JSON object with a fixed key set (snake_case; `null` for
-    /// unavailable), the envelope-only contract of ADR-0165 Decision 5 —
-    /// one literal, so the snapshot arms cannot drift.
-    #[cfg(feature = "info")]
-    pub fn to_json(&self) -> serde_json::Value {
-        let layout = match self.layout {
-            StoreLayout::NativeDir => "native_dir",
-            StoreLayout::Bundle { .. } => "bundle",
-        };
-        // The snapshot-derived values of the fixed key set, as named fields
-        // (not a positional tuple) so a transpose cannot compile.
-        let SnapshotJson {
-            codec,
-            format_version,
-            checkpoint_lsn,
-            commit_ts,
-            counts,
-            indexes,
-            constraints,
-        } = SnapshotJson::from(&self.snapshot);
-        serde_json::json!({
-            "layout": layout,
-            "superblock_version": self.superblock_version(),
-            "codec": codec,
-            "format_version": format_version,
-            "checkpoint_lsn": checkpoint_lsn,
-            "commit_ts": commit_ts,
-            "total_bytes": self.total_bytes,
-            "wal_segments": self.wal_segments,
-            "node_count": counts.map(|(nodes, _)| nodes),
-            "rel_count": counts.map(|(_, rels)| rels),
-            "indexes": indexes.map(|indexes| indexes.iter().map(index_row_json).collect::<Vec<_>>()),
-            "constraints": constraints.map(|constraints| constraints.iter().map(constraint_row_json).collect::<Vec<_>>()),
-        })
-    }
-
     /// The human-table layout label.
     fn layout_label(&self) -> &'static str {
         match self.layout {
@@ -357,95 +300,13 @@ impl InfoReport {
     }
 }
 
-/// The snapshot-derived values of the fixed JSON key set: `None` where the
-/// snapshot shape cannot provide the field (the JSON object emits `null`).
+/// One JSON object with a fixed key set (snake_case; `null` for unavailable),
+/// serialized directly from the shared [`StoreInfoReport::from_cold`] projection
+/// so `relate info --json` and `Database::live_store_info` cannot drift.
 #[cfg(feature = "info")]
-#[derive(Default)]
-struct SnapshotJson<'a> {
-    codec: Option<&'static str>,
-    format_version: Option<u32>,
-    checkpoint_lsn: Option<u64>,
-    commit_ts: Option<u64>,
-    counts: Option<(u64, u64)>,
-    indexes: Option<&'a [IndexDef]>,
-    constraints: Option<&'a [ConstraintDef]>,
-}
-
-#[cfg(feature = "info")]
-impl<'a> From<&'a SnapshotInfo> for SnapshotJson<'a> {
-    fn from(snapshot: &'a SnapshotInfo) -> Self {
-        // The codec from the one accessor (`SnapshotInfo::codec`), never
-        // re-spelled per arm: an envelope's codec is its field, a Parquet
-        // manifest's is the variant.
-        let codec = snapshot.codec().map(SnapshotCodecKind::as_str);
-        match snapshot {
-            SnapshotInfo::Fresh => SnapshotJson::default(),
-            SnapshotInfo::Envelope {
-                checkpoint_lsn,
-                commit_ts,
-                ..
-            } => SnapshotJson {
-                codec,
-                checkpoint_lsn: Some(*checkpoint_lsn),
-                commit_ts: Some(*commit_ts),
-                ..SnapshotJson::default()
-            },
-            SnapshotInfo::Parquet {
-                format_version,
-                checkpoint_lsn,
-                commit_ts,
-                counts,
-                indexes,
-                constraints,
-            } => SnapshotJson {
-                codec,
-                format_version: Some(*format_version),
-                checkpoint_lsn: Some(*checkpoint_lsn),
-                commit_ts: Some(*commit_ts),
-                counts: Some(*counts),
-                indexes: Some(indexes.as_slice()),
-                constraints: Some(constraints.as_slice()),
-            },
-        }
-    }
-}
-
-/// One manifest index row's JSON object — the twin of the table form's
-/// index line: the row names the schema, never the storage
-/// encoding. `IndexDef.property` is dual-encoded in the catalog (bare for
-/// IR-path `CREATE INDEX` rows, legacy `{property}#{KIND}#{name}` for
-/// constraint-backed and catalog-path rows), so the row decodes through
-/// the one canonical pair decoder both renderers share — the bare
-/// property in `property`, the kind in `type` spelled as `SHOW INDEXES`
-/// spells its `type` column. The kind comes from the encoding, not a
-/// theater detail join: every producer writes the encoding and its
-/// detail from the same clause kind, so they cannot disagree.
-#[cfg(feature = "info")]
-fn index_row_json(index: &IndexDef) -> serde_json::Value {
-    let (property, kind) = IndexKindSpec::from_legacy_property(&index.property);
-    serde_json::json!({
-        "name": index.name,
-        "label": index.label,
-        "property": property,
-        "type": kind.display_name(),
-    })
-}
-
-/// One manifest constraint row's JSON object — [`index_row_json`]'s
-/// twin: the fixed seven-key literal in its own named item, so a new
-/// constraint field lands here, beside its key-sequence test, never as
-/// an edit inside the `to_json` macro's closure.
-#[cfg(feature = "info")]
-fn constraint_row_json(constraint: &ConstraintDef) -> serde_json::Value {
-    serde_json::json!({
-        "name": constraint.name,
-        "kind": constraint.kind,
-        "label": constraint.label,
-        "relationship": constraint.relationship,
-        "properties": constraint.properties,
-        "property_type": constraint.property_type,
-        "enforced_label": constraint.enforced_label,
-    })
+pub fn store_info_json(info: &StoreInfo) -> serde_json::Value {
+    serde_json::to_value(StoreInfoReport::from_cold(info))
+        .expect("StoreInfoReport serializes to JSON")
 }
 
 /// The constraint schema text, sanitized for the manifest line
@@ -512,14 +373,16 @@ mod tests {
             commit_ts: 42,
         });
         assert_eq!(
-            InfoReport::from_store_info(&store).superblock_version(),
+            InfoReport::from_store_info(&store)
+                .layout
+                .superblock_version(),
             None
         );
         store.layout = StoreLayout::Bundle {
             superblock_version: 2,
         };
         let report = InfoReport::from_store_info(&store);
-        assert_eq!(report.superblock_version(), Some(2));
+        assert_eq!(report.layout.superblock_version(), Some(2));
         let lines = report.store_lines();
         assert_eq!(lines[0], ("layout".to_string(), ".rl bundle".to_string()));
         assert_eq!(
@@ -650,8 +513,7 @@ mod tests {
             },
             StoreSnapshot::None,
         ] {
-            let report = InfoReport::from_store_info(&info(snapshot));
-            let value = report.to_json();
+            let value = store_info_json(&info(snapshot));
             let object = value.as_object().expect("one JSON object");
             assert_eq!(
                 object.keys().cloned().collect::<Vec<_>>(),
@@ -659,22 +521,20 @@ mod tests {
                 "every snapshot shape emits the same fixed key sequence"
             );
         }
-        let json_codec = InfoReport::from_store_info(&info(StoreSnapshot::Envelope {
+        let json_codec = store_info_json(&info(StoreSnapshot::Envelope {
             codec: SnapshotCodecKind::Json,
             checkpoint_lsn: 7,
             commit_ts: 42,
-        }))
-        .to_json();
+        }));
         assert_eq!(json_codec["codec"], "json");
         assert_eq!(json_codec["format_version"], serde_json::Value::Null);
         assert_eq!(json_codec["node_count"], serde_json::Value::Null);
         assert_eq!(json_codec["indexes"], serde_json::Value::Null);
-        let fresh = InfoReport::from_store_info(&info(StoreSnapshot::None)).to_json();
+        let fresh = store_info_json(&info(StoreSnapshot::None));
         assert_eq!(fresh["codec"], serde_json::Value::Null);
         assert_eq!(fresh["checkpoint_lsn"], serde_json::Value::Null);
         assert_eq!(fresh["total_bytes"], 4163);
-        let parquet =
-            InfoReport::from_store_info(&info(StoreSnapshot::Parquet(manifest()))).to_json();
+        let parquet = store_info_json(&info(StoreSnapshot::Parquet(manifest())));
         assert_eq!(parquet["codec"], "parquet");
         assert_eq!(parquet["node_count"], 3);
         assert_eq!(parquet["rel_count"], 2);
@@ -717,8 +577,7 @@ mod tests {
     #[cfg(feature = "info")]
     #[test]
     fn json_constraint_object_carries_the_enforced_label_field() {
-        let parquet =
-            InfoReport::from_store_info(&info(StoreSnapshot::Parquet(manifest()))).to_json();
+        let parquet = store_info_json(&info(StoreSnapshot::Parquet(manifest())));
         let mut keys: Vec<&str> = parquet["constraints"][0]
             .as_object()
             .expect("one constraint object")
@@ -765,9 +624,10 @@ mod tests {
             ]"#,
         )
         .expect("index fixture rows parse");
-        let report = InfoReport::from_store_info(&info(StoreSnapshot::Parquet(encoded)));
+        let store = info(StoreSnapshot::Parquet(encoded));
+        let report = InfoReport::from_store_info(&store);
         assert_eq!(
-            report.to_json()["indexes"],
+            store_info_json(&store)["indexes"],
             serde_json::json!([
                 {"name": "person_name", "label": "Person", "property": "name", "type": "RANGE"},
                 {"name": "person_email_unique", "label": "Person", "property": "email", "type": "RANGE"},
@@ -790,8 +650,7 @@ mod tests {
     #[cfg(feature = "info")]
     #[test]
     fn json_index_object_carries_the_fixed_key_sequence() {
-        let parquet =
-            InfoReport::from_store_info(&info(StoreSnapshot::Parquet(manifest()))).to_json();
+        let parquet = store_info_json(&info(StoreSnapshot::Parquet(manifest())));
         let keys: Vec<&str> = parquet["indexes"][0]
             .as_object()
             .expect("one index object")

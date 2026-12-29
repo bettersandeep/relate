@@ -29,14 +29,15 @@ use relate::{Connection, QueryResult, QueryType, Value};
 use serde_json::{Map, Value as Json};
 
 pub(crate) use args::{
-    call_object_parts, optional_integer_arg, optional_parsed_arg, optional_positive_usize_arg,
-    optional_string_arg, optional_string_arg_capped, parse_timeout_seconds,
+    call_object_parts, object_or_empty, optional_integer_arg, optional_parsed_arg,
+    optional_positive_usize_arg, optional_string_arg, optional_string_arg_capped,
+    parse_timeout_seconds,
 };
 pub use args::{call_parts, optional_string_array_arg, required_string_arg};
 use args::{member_or_empty, optional_array_arg, required_array_arg};
 use relate_wire::mcp;
 pub use relate_wire::mcp::{
-    BATCH_CYPHER, GET_SCHEMA, READ_CYPHER, READ_ONLY_REJECTION, REPORT_OUTPUT,
+    BATCH_CYPHER, GET_INFO, GET_SCHEMA, READ_CYPHER, READ_ONLY_REJECTION, REPORT_OUTPUT,
     SCHEMA_ONLY_REJECTION, UPDATE_SCHEMA, WRITE_CYPHER, WRITE_ONLY_REJECTION,
 };
 
@@ -147,6 +148,13 @@ impl ToolError {
     /// errors (`INVALID_PARAMS`).
     pub fn code(&self) -> i64 {
         mcp::INVALID_PARAMS
+    }
+
+    pub(crate) fn into_rpc(self) -> mcp::RpcError {
+        mcp::RpcError {
+            code: self.code(),
+            message: self.to_string(),
+        }
     }
 }
 

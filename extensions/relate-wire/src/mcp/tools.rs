@@ -22,17 +22,18 @@ mod schema;
 
 pub use result::{tool_result, BatchCypherResult, ToolCallResult, ToolContent, WriteCypherResult};
 use schema::{
-    batch_cypher_input_schema, cypher_input_schema, ontology_input_schema, report_input_schema,
-    run_tool_input_schema, schema_input_schema, search_tools_input_schema, statement_only_schema,
+    batch_cypher_input_schema, cypher_input_schema, info_input_schema, ontology_input_schema,
+    report_input_schema, run_tool_input_schema, schema_input_schema, search_tools_input_schema,
+    statement_only_schema,
 };
 pub use schema::{
     InputSchema, ARG_ARGUMENTS, ARG_FORMAT, ARG_LIMIT, ARG_MAX_ROWS, ARG_NAME, ARG_PARAMETERS,
     ARG_QUERY, ARG_ROWS, ARG_SAMPLE_SIZE, ARG_SCOPE, ARG_STARTERS, ARG_STATEMENT, ARG_STATEMENTS,
-    ARG_TEXT, ARG_TIMEOUT_SECONDS, ARG_TYPE,
+    ARG_TEXT, ARG_TIMEOUT_SECONDS, ARG_TYPE, ARG_URI,
 };
 
 pub use relate_model::mcp_tools::{
-    BATCH_CYPHER, GET_ONTOLOGY, GET_SCHEMA, READ_CYPHER, REPORT_OUTPUT, RUN_READ_TOOL,
+    BATCH_CYPHER, GET_INFO, GET_ONTOLOGY, GET_SCHEMA, READ_CYPHER, REPORT_OUTPUT, RUN_READ_TOOL,
     RUN_WRITE_TOOL, SEARCH_TOOLS, UPDATE_SCHEMA, WRITE_CYPHER,
 };
 
@@ -66,6 +67,7 @@ pub enum ProductTool {
     WriteCypher,
     ReadCypher,
     GetSchema,
+    GetInfo,
     GetOntology,
     SearchTools,
     RunReadTool,
@@ -81,6 +83,7 @@ impl ProductTool {
             Self::WriteCypher => WRITE_CYPHER,
             Self::ReadCypher => READ_CYPHER,
             Self::GetSchema => GET_SCHEMA,
+            Self::GetInfo => GET_INFO,
             Self::GetOntology => GET_ONTOLOGY,
             Self::SearchTools => SEARCH_TOOLS,
             Self::RunReadTool => RUN_READ_TOOL,
@@ -93,7 +96,7 @@ impl ProductTool {
     pub const fn caps_rows(self) -> bool {
         match self {
             Self::WriteCypher | Self::ReadCypher | Self::RunReadTool | Self::RunWriteTool => true,
-            Self::GetSchema | Self::GetOntology | Self::SearchTools => false,
+            Self::GetSchema | Self::GetInfo | Self::GetOntology | Self::SearchTools => false,
         }
     }
 
@@ -105,6 +108,7 @@ impl ProductTool {
             Self::WriteCypher | Self::RunWriteTool => ToolHints::DESTRUCTIVE,
             Self::ReadCypher
             | Self::GetSchema
+            | Self::GetInfo
             | Self::GetOntology
             | Self::SearchTools
             | Self::RunReadTool => ToolHints::READ_ONLY,
@@ -320,6 +324,14 @@ pub const TOOL_TABLE: &[ToolSpec] = &[
         schema_input_schema,
     ),
     ToolSpec::row(
+        Served::ProductOnly(ProductTool::GetInfo),
+        "Get Store Info",
+        "Get live metadata for the open graph store: layout, snapshot codec, \
+         checkpoint state, exact live node and relationship counts, indexes, \
+         constraints, active preview features, and configured server bounds.",
+        info_input_schema,
+    ),
+    ToolSpec::row(
         Served::ProductOnly(ProductTool::GetOntology),
         "Get Ontology",
         "Get the stored Ontology Graph Spec document for semantic domain context \
@@ -471,6 +483,7 @@ mod tests {
                 WRITE_CYPHER,
                 READ_CYPHER,
                 GET_SCHEMA,
+                GET_INFO,
                 GET_ONTOLOGY,
                 SEARCH_TOOLS,
                 RUN_READ_TOOL,
@@ -483,6 +496,7 @@ mod tests {
                 "write_cypher",
                 "read_cypher",
                 "get_schema",
+                "get_info",
                 "get_ontology",
                 "search_tools",
                 "run_read_tool",
@@ -499,6 +513,7 @@ mod tests {
                 WRITE_CYPHER,
                 READ_CYPHER,
                 GET_SCHEMA,
+                GET_INFO,
                 GET_ONTOLOGY,
                 SEARCH_TOOLS,
                 RUN_READ_TOOL,
@@ -530,6 +545,7 @@ mod tests {
                 WRITE_CYPHER,
                 READ_CYPHER,
                 GET_SCHEMA,
+                GET_INFO,
                 GET_ONTOLOGY,
                 SEARCH_TOOLS,
                 RUN_READ_TOOL,
@@ -620,6 +636,7 @@ mod tests {
                 "db1-write_cypher",
                 "db1-read_cypher",
                 "db1-get_schema",
+                "db1-get_info",
                 "db1-get_ontology",
                 "db1-search_tools",
                 "db1-run_read_tool",

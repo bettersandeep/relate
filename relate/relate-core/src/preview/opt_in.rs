@@ -275,6 +275,12 @@ impl PreviewFeatures {
         self.0 & Self::bit(feature) != 0
     }
 
+    /// Enabled listed preview features in registry order (ADR-0756: hidden
+    /// rows are never yielded).
+    pub fn listed_enabled(self) -> impl Iterator<Item = PreviewFeature> {
+        PreviewFeature::iter_listed().filter(move |&feature| self.enabled(feature))
+    }
+
     /// Enable `feature` over an existing set.
     pub fn with_feature(self, feature: PreviewFeature) -> Self {
         Self(self.0 | Self::bit(feature))

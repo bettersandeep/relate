@@ -218,14 +218,14 @@ fn assert_phase_split(envelope: &Value, label: &str) {
 }
 
 #[test]
-fn stdio_full_session_covers_all_three_tools() {
+fn stdio_full_session_covers_the_product_tools() {
     let mut session = StdioSession::spawn();
     session.initialize();
 
-    // tools/list advertises the reference server's three tools. The
-    // names stay inline rather than going through `tool_names`: the one
-    // response also feeds the annotations assert below, and the helper's
-    // names-only return would need a second tools/list call to reach it.
+    // tools/list advertises the built-in product tools. The names stay
+    // inline rather than going through `tool_names`: the one response also
+    // feeds the annotations assert below, and the helper's names-only return
+    // would need a second tools/list call to reach it.
     let list = session.call(json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
     }));
@@ -512,13 +512,13 @@ fn stdio_protocol_errors_use_the_json_rpc_error_envelope() {
     session.initialize();
 
     let response = session.call(json!({
-        "jsonrpc": "2.0", "id": 10, "method": "resources/list", "params": {},
+        "jsonrpc": "2.0", "id": 10, "method": "prompts/list", "params": {},
     }));
     assert_eq!(response["error"]["code"], json!(-32601));
     assert!(response["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("resources/list"));
+        .contains("prompts/list"));
 
     let mut line = b"{ not json\n".to_vec();
     session.writer.write_all(&line).unwrap();

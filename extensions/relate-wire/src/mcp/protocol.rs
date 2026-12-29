@@ -24,6 +24,12 @@ pub const METHOD_PING: &str = "ping";
 pub const METHOD_TOOLS_LIST: &str = "tools/list";
 /// The `tools/call` method name.
 pub const METHOD_TOOLS_CALL: &str = "tools/call";
+/// The `resources/list` method name.
+pub const METHOD_RESOURCES_LIST: &str = "resources/list";
+/// The `resources/read` method name.
+pub const METHOD_RESOURCES_READ: &str = "resources/read";
+/// Canonical URI of the product MCP server's read-only store-info resource.
+pub const RESOURCE_STORE_INFO_URI: &str = "relate://info";
 
 /// The MCP revision this mount serves (the `initialize` handshake's
 /// `protocolVersion`): the published MCP specification revision whose

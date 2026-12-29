@@ -38,10 +38,31 @@ spawns):
 Expected output, one response per request (the notification gets none):
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"relate-mcp","version":"…"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"relate-mcp","version":"…"}}}
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"columns\":[],\"columnTypes\":[],\"rows\":[],\"stats\":{\"nodes_created\":1,…},\"notifications\":[],\"elapsed_ms\":0.12,\"parse_ms\":0.03,\"plan_ms\":0.05,\"execute_ms\":0.04,\"error\":null}"}],"isError":false}}
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"columns\":[\"name\"],\"columnTypes\":[\"STRING\"],\"rows\":[{\"name\":\"Ada\"}],\"stats\":{…},\"notifications\":[],\"elapsed_ms\":0.08,\"parse_ms\":0.02,\"plan_ms\":0.03,\"execute_ms\":0.03,\"error\":null}"}],"isError":false}}
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"Person\":{\"type\":\"node\",\"count\":1,…}}"}],"isError":false}}
+```
+
+## Opt-in store metadata (`relate.yaml` `mcp.store_info: true`, ADR-1078)
+
+To expose `get_info` and the `relate://info` MCP resource, commit `mcp.store_info: true` in the store's `relate.yaml`:
+
+```yaml
+version: 1
+mcp:
+  store_info: true
+```
+
+Then `initialize` advertises `capabilities.resources: {}` and both `tools/call` (`get_info`) and `resources/read` (`relate://info`) return the live store-info JSON:
+
+```bash
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"demo","version":"0"}}}'
+  echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_info","arguments":{}}}'
+  echo '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"relate://info"}}'
+} | cargo run -p relate-cli -- serve --mcp stdio --database /tmp/graph.db 2>/dev/null
 ```
 
 The write's `notifications` is the classification's list (ADR-0773), and a

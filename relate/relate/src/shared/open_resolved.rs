@@ -58,6 +58,9 @@ pub(crate) struct OpenResolved {
     /// The load thread count (ADR-0664), resolved once at open; a follower's
     /// gap reload loads on the same cap.
     pub(crate) load_threads: relate_core::LoadThreads,
+    /// Whether `relate.yaml` enables MCP live store-info exposure
+    /// (`mcp.store_info`, ADR-1078), resolved once at open.
+    pub(crate) mcp_store_info: bool,
 }
 
 /// The resolved open-time values `Shared` cannot derive from the loaded

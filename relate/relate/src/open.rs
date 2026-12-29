@@ -679,6 +679,7 @@ impl Database {
             checkpoint_interval,
             follow_gap: opts.follow_gap,
             load_threads,
+            mcp_store_info: config.mcp_store_info(),
         };
         // LABS-903's turn-into, at the seam the memory-first load created:
         // everything above materialized the graph and the replayed WAL into

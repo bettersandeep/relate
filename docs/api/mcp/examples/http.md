@@ -30,6 +30,13 @@ curl -u neo4j:s3cret -X POST localhost:8000 \
 
 curl -u neo4j:s3cret -X POST localhost:8000 \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_schema","arguments":{}}}'
+
+# When /tmp/graph.db/relate.yaml sets `mcp: { store_info: true }` (ADR-1078):
+curl -u neo4j:s3cret -X POST localhost:8000 \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_info","arguments":{}}}'
+
+curl -u neo4j:s3cret -X POST localhost:8000 \
+  -d '{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"relate://info"}}'
 ```
 
 The transport is stateless per request: there is no session header to

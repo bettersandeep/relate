@@ -2,10 +2,13 @@
 //! and per-call `max_rows` attachment), separated from the mount-shared
 //! [`crate::tools::Tools`] execution bodies.
 
+mod info;
 mod ontology;
 #[cfg(test)]
 pub(crate) use ontology::MAX_SEARCH_QUERY_BYTES;
 mod schema;
+
+pub(crate) use info::{read_resource, resources_list};
 
 use std::time::Duration;
 
@@ -55,8 +58,10 @@ fn admitted_builtins(
     server: &McpServer,
 ) -> impl Iterator<Item = (&'static mcp::ToolSpec, ProductTool)> + '_ {
     let exposure = server.ontology_exposure();
+    let store_info = server.store_info_enabled();
     mcp::product_tools().filter(move |(spec, tool)| {
-        exposure.admits_product_tool(*tool) && admits_tool(server, spec.hints().read_only)
+        exposure.admits_product_tool(*tool, store_info)
+            && admits_tool(server, spec.hints().read_only)
     })
 }
 
@@ -148,6 +153,7 @@ fn dispatch_builtin(
 ) -> Result<String, ToolError> {
     match tool {
         ProductTool::GetSchema => call_get_schema(server, arguments),
+        ProductTool::GetInfo => info::call_get_info(server),
         ProductTool::ReadCypher | ProductTool::WriteCypher => {
             call_cypher(server, arguments, Gate::for_tool_hints(tool.hints()))
         }

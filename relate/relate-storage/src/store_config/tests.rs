@@ -31,6 +31,29 @@ fn an_absent_file_is_none_and_a_minimal_file_parses() {
     assert_eq!(config.preview().features(), PreviewFeatures::none());
     assert_eq!(config.ontology(), None);
     assert!(config.exclude().is_empty());
+    assert!(!config.mcp_store_info());
+}
+
+#[test]
+fn mcp_store_info_defaults_false_and_rejects_invalid_keys_or_types() {
+    assert!(!StoreConfig::default().mcp_store_info());
+    let enabled = read_vfs(&root_with("version: 1\nmcp:\n  store_info: true\n"))
+        .unwrap()
+        .expect("mcp.store_info: true parses");
+    assert!(enabled.mcp_store_info());
+    let disabled = read_vfs(&root_with("version: 1\nmcp:\n  store_info: false\n"))
+        .unwrap()
+        .expect("mcp.store_info: false parses");
+    assert!(!disabled.mcp_store_info());
+    let empty_section = read_vfs(&root_with("version: 1\nmcp: {}\n"))
+        .unwrap()
+        .expect("empty mcp section parses");
+    assert!(!empty_section.mcp_store_info());
+    let unknown = refused("version: 1\nmcp:\n  extra: true\n");
+    assert!(unknown.contains("unknown field `extra`"), "{unknown}");
+    assert!(unknown.contains("store_info"), "{unknown}");
+    let bad_type = refused("version: 1\nmcp:\n  store_info: \"yes\"\n");
+    assert!(bad_type.contains("invalid type"), "{bad_type}");
 }
 
 #[test]
@@ -758,6 +781,7 @@ fn check_property(path: &[&str], key: &str, rule: &serde_json::Value) {
                     Some("array") => serde_json::json!("not-a-container"),
                     Some("string") => serde_json::json!(7),
                     Some("integer") => serde_json::json!("seven"),
+                    Some("boolean") => serde_json::json!("not-a-bool"),
                     other => panic!("{path:?}.{key}: type {other:?} is not mirrored"),
                 };
                 assert!(

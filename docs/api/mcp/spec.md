@@ -11,7 +11,7 @@ one store over streamable HTTP (`--mcp PORT`) or stdio (`--mcp stdio`).
 
 | Item | Signature | Contract |
 | --- | --- | --- |
-| `McpServerConfig` | struct | Server configuration: `transport`, `auth`, `namespace`, `read_only`, `schema_sample_size: Option<u64>` (`None` = full scan; the wire/CLI `-1` converts via `sample_size_at_edge`), `max_connections`, `connection_cap: Option<Arc<relate_serve::ConnectionCap>>` (a process-wide cap shared with the other listeners; `None` builds one from `max_connections`), `read_timeout`, `header_deadline`, `body_deadline`, `statement_timeout: relate::TimeoutPolicy` (the statement deadline policy, ADR-0692; default 30 s with no ceiling), `result_cap: ResultCap` (`max_rows` / `max_bytes`, each `Option<usize>`; `None` is unlimited; default 100 rows and 64 KiB, ADR-0880), `ontology_tools: Option<OntologyToolsMode>` (ADR-0912; `None` defaults to `List` when `ontology-tools` preview is enabled and `Off` otherwise; explicit `List`/`Search` fails closed at startup without `ontology-tools` preview). `Default` = stdio, no auth, no namespace, writes enabled, sample size 1000, a 128-connection cap, a 30 s read timeout, a 10 s absolute header deadline, a 60 s absolute body deadline (ADR-0451; `0` / `Duration::ZERO` disables any limit), and `ontology_tools: None`. The HTTP listener enforces the cap accept-then-close and retries accept errors (ADR-0110's policy); a read stalled past `read_timeout` drops the connection, and a header or body unfinished at its deadline is dropped there — the per-read timeout is re-armed to the time remaining, so trickled bytes cannot hold the worker. `relate serve` shares one process-wide cap across its listeners and passes the resolved `--header-deadline-secs` / `--body-deadline-secs` / `--tools` values here. `McpServer::new` / `McpServer::new_shared` (and the `serve*` entry points) enforce both the one-day deadline bound and the `ontology-tools` preview gate, returning `ServeError::InvalidConfig` rather than exiting the embedder's process. |
+| `McpServerConfig` | struct | Server configuration: `transport`, `auth`, `namespace`, `read_only`, `schema_sample_size: Option<u64>` (`None` = full scan; the wire/CLI `-1` converts via `sample_size_at_edge`), `max_connections`, `connection_cap: Option<Arc<relate_serve::ConnectionCap>>` (a process-wide cap shared with the other listeners; `None` builds one from `max_connections`), `read_timeout`, `header_deadline`, `body_deadline`, `statement_timeout: relate::TimeoutPolicy` (the statement deadline policy, ADR-0692; default 30 s with no ceiling), `result_cap: ResultCap` (`max_rows` / `max_bytes`, each `Option<usize>`; `None` is unlimited; default 100 rows and 64 KiB, ADR-0880), `ontology_tools: Option<OntologyToolsMode>` (ADR-0912; `None` defaults to `List` when `ontology-tools` preview is enabled and `Off` otherwise; explicit `List`/`Search` fails closed at startup without `ontology-tools` preview), `store_info: Option<bool>` (ADR-1078; `None` follows `Database::mcp_store_info_enabled()` from `relate.yaml` `mcp.store_info`, default `false`; `Some(bool)` overrides it). `Default` = stdio, no auth, no namespace, writes enabled, sample size 1000, a 128-connection cap, a 30 s read timeout, a 10 s absolute header deadline, a 60 s absolute body deadline (ADR-0451; `0` / `Duration::ZERO` disables any limit), `ontology_tools: None`, and `store_info: None`. The HTTP listener enforces the cap accept-then-close and retries accept errors (ADR-0110's policy); a read stalled past `read_timeout` drops the connection, and a header or body unfinished at its deadline is dropped there — the per-read timeout is re-armed to the time remaining, so trickled bytes cannot hold the worker. `relate serve` shares one process-wide cap across its listeners and passes the resolved `--header-deadline-secs` / `--body-deadline-secs` / `--tools` values here. `McpServer::new` / `McpServer::new_shared` (and the `serve*` entry points) enforce both the one-day deadline bound and the `ontology-tools` preview gate, returning `ServeError::InvalidConfig` rather than exiting the embedder's process. |
 | `OntologyToolsMode` | enum | `Off`, `List`, or `Search` (ADR-0912). Controls how Ontology Graph Spec 2.0.0 tools are exposed when the `ontology-tools` preview feature is enabled (`relate serve --mcp … --tools off\|list\|search`). |
 | `ParseOntologyToolsModeError` | struct (`std::error::Error`) | Typed parse refusal returned by `OntologyToolsMode::from_str`. |
 | `OntologyToolsPreviewError` | struct (`std::error::Error`) | Typed preview-gating refusal returned by `resolve_ontology_tools_mode` carrying the requested `mode`. |
@@ -31,9 +31,10 @@ one store over streamable HTTP (`--mcp PORT`) or stdio (`--mcp stdio`).
 JSON-RPC 2.0, one message per line on stdio; one message per `POST` body
 on HTTP. Implemented methods:
 
-- `initialize` → `{protocolVersion, capabilities: {tools: {}}, serverInfo:
-  {name: "relate-mcp", version}}`. The client's `protocolVersion` is
-  echoed when present; otherwise `2024-11-05`.
+- `initialize` → `{protocolVersion, capabilities: {tools: {listChanged}[, resources: {}]}, serverInfo:
+  {name: "relate-mcp", version}}`. `capabilities.resources` is advertised only
+  when `mcp.store_info` is enabled (ADR-1078) and omitted otherwise. The
+  client's `protocolVersion` is echoed when present; otherwise `2024-11-05`.
 - `notifications/initialized` (and any `notifications/*`) → no response.
 - `ping` → `{}`.
 - `tools/list` → the tool array (below).
@@ -44,9 +45,18 @@ on HTTP. Implemented methods:
   to `Error: internal error`, the engine's one `INTERNAL_MESSAGE`
   (OPLANE_REQ-00340359); it must not reach host tool-call logs.
   Client-facing errors pass through verbatim.
+- `resources/list` → `{resources: [{uri: "relate://info", name: "store_info",
+  description, mimeType: "application/json"}]}` when `mcp.store_info` is
+  enabled (ADR-1078), or `{resources: []}` when disabled (default).
+- `resources/read` → `{contents: [{uri: "relate://info", mimeType:
+  "application/json", text}]}` for `params.uri == "relate://info"` when
+  `mcp.store_info` is enabled, carrying the same JSON payload as `get_info`.
+  Missing or non-string `uri` returns `-32602`; an unknown or disabled URI
+  returns `-32002`; an engine failure returns `-32603` with the ADR-0260
+  sanitized message.
 
-Errors: unknown method → `-32601`; malformed `tools/call` params →
-`-32602`. Request bodies decode through the shared strict decode
+Errors: unknown method → `-32601`; malformed `tools/call` or `resources/read`
+params → `-32602`; unknown resource URI → `-32002`. Request bodies decode through the shared strict decode
 (`relate_wire::mcp::decode_request`, `deny_unknown_fields` plus the
 `2.0` version check) — the one decoder both MCP surfaces run: a body that
 is not JSON, omits a required member (`jsonrpc`, `method`), or carries an
@@ -83,6 +93,7 @@ in the MCP parameter path.
 | Tool | Input | Output (text content, JSON-serialized) |
 | --- | --- | --- |
 | `get_schema` | `{sample_size?: integer}` (default 1000, `-1` = full scan) | Schema map keyed by label: `{"Person": {"type": "node", "count": 2, "properties": {"name": {"type": "String"}}, "relationships": {"KNOWS": {"direction": "out", "labels": ["Person"], "properties": {"since": {"type": "Integer"}}}}}}`. Counts are exact; property types are inferred from the sampled scan and mixed types keep the first type seen. Description notes that `get_ontology` is preferred when available for semantic domain context. |
+| `get_info` | `{}` | Opt-in via `relate.yaml` (`mcp: { store_info: true }`, default `false`) or `McpServerConfig::store_info` (ADR-1078). Hidden from `tools/list` and refused as unknown when disabled. When enabled (including under `--read-only`), returns live store metadata sharing the 12-key `relate info --json` model (`layout`: `"native_dir" \| "bundle" \| "memory" \| "vfs"`, `superblock_version`, `codec`, `format_version`, `checkpoint_lsn`, `commit_ts`, `total_bytes`, `wal_segments`, exact live `node_count`, exact live `rel_count`, live `indexes`, live `constraints`) plus `preview_features` (active listed kebab-case preview names) and `bounds` (`read_only`, `safe_mode`, `max_rows`, `max_output_bytes`, `statement_timeout_secs`, `statement_timeout_max_secs`), mirrored verbatim by the `relate://info` MCP resource. |
 | `get_ontology` | `{format?: "yaml" \| "json"}` (default `"yaml"`) | Preview-gated (`ontology`, ADR-0912). Always listed when `ontology` preview is enabled (across all `--tools` modes, independent of `ontology-tools`, respecting `<namespace>-`). Returns the stored ontology document as YAML or JSON text, or `"null"` when no ontology is stored. |
 | `search_tools` | `{query?: string, scope?: "model" \| "node" \| "relationship", type?: "CANONICAL_READ_QUERY" \| "CANONICAL_WRITE_QUERY", limit?: integer}` | Preview-gated (`ontology-tools`) and exposed only in `--tools search` mode (ADR-0912). Searches `OntologyToolCatalog` across resolved name, title, description, entity id, entity aliases, and parameter names; returns `{"tools": [{name, title, scope, scopeId, type, description, inputSchema}, …]}`. Omits `CANONICAL_WRITE_QUERY` tools under `--read-only`. |
 | `run_read_tool` | `{name: string, arguments?: object, timeout_seconds?: number, max_rows?: integer}` | Preview-gated (`ontology-tools`) and exposed only in `--tools search` mode (ADR-0912). Validates `arguments` against the catalog's closed schema, enforces `Gate::Read` via `Connection::classify`, and returns the canonical MCP wire envelope. |
@@ -172,7 +183,7 @@ Ontology exposure is controlled by two independent preview opt-ins (`RELATE_PREV
 
 - `ontology`: exposes `get_ontology(format?)` across all `--tools` modes (returning `null` when no ontology is stored) alongside `db.ontology.*` procedures.
 - `ontology-tools`: gates Ontology Graph Spec 2.0.0 tool exposure according to `--tools`:
-  - `off`: built-ins only (`get_schema`, `read_cypher`, `write_cypher`, plus `get_ontology` when `ontology` is enabled).
+  - `off`: built-ins only (`get_schema`, `read_cypher`, `write_cypher`, plus `get_info` when `mcp.store_info` is enabled and `get_ontology` when `ontology` is enabled).
   - `list` (default when `ontology-tools` preview is enabled): projects every active tool in `OntologyToolCatalog` directly into `tools/list` under `<namespace>-<resolved_name>` with `[Node: <id>]` / `[Relationship: <id>]` description prefixes for entity-scoped tools, closed JSON Schema (`additionalProperties: false`, all declared parameters required), and `readOnlyHint`/`destructiveHint` annotations. Stateless HTTP reads the live catalog on every request. Stdio advertises `capabilities.tools.listChanged: true` and emits `notifications/tools/list_changed` after any committed `db.ontology.set` or `db.ontology.drop`.
   - `search`: progressive discovery on both stdio and stateless HTTP via `search_tools`, `run_read_tool`, and `run_write_tool` (hidden under `--read-only`).
 

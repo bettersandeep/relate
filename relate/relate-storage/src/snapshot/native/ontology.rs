@@ -82,7 +82,7 @@ pub(super) fn sweep_ontology_orphans(target: &StoreTarget, manifest: &Manifest) 
 /// object family (ADR-0120 §5): the directory must be a real directory and
 /// the object a plain file, never an alias.
 pub(super) fn validate_ontology_object(target: &StoreTarget, name: &str) -> Result<()> {
-    if let Some(root) = &target.native_root {
+    if let Some(root) = target.filesystem_dir() {
         validate_dir(root, ONTOLOGY_DIR, "ontology directory", DirAdmit::Required)
             .map_err(|_| Error::storage(format!("invalid ontology path: {name}")))?;
         validate_native_plain_file(root, name, "ontology")?;

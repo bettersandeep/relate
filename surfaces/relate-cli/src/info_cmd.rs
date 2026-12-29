@@ -5,7 +5,7 @@
 //! snapshot split, the unavailable policy, and the label set live there.
 
 use crate::parse_error::ParseError;
-use crate::store_info_render::InfoReport;
+use crate::store_info_render::{store_info_json, InfoReport};
 
 /// Parsed `info` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,11 +62,10 @@ pub fn run(cmd: InfoCmd) -> i32 {
             return 1;
         }
     };
-    let report = InfoReport::from_store_info(&info);
     if cmd.json {
-        // `json!` builds plain values, so serialization cannot fail.
-        println!("{}", report.to_json());
+        println!("{}", store_info_json(&info));
     } else {
+        let report = InfoReport::from_store_info(&info);
         print_table(&report);
     }
     0

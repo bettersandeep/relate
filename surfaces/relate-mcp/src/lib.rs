@@ -1,11 +1,14 @@
 //! MCP (Model Context Protocol) server surface for Relate (ADR-0232 §4).
 //!
 //! The server speaks **hand-rolled JSON-RPC 2.0 over `serde_json`** — no
-//! `rmcp`/external MCP SDK, per the charter — and exposes the three tools of
-//! the reference `mcp-neo4j-cypher` server, adapted to Relate names:
+//! `rmcp`/external MCP SDK, per the charter — and exposes the reference
+//! `mcp-neo4j-cypher` server's tools, adapted to Relate names, plus store info:
 //!
 //! - `get_schema` — the store's schema (labels, relationship types, property
 //!   keys with inferred types) in the official server's output shape,
+//! - `get_info` (and the `relate://info` MCP resource) — live store metadata
+//!   (layout, snapshot codec, checkpoint state, exact node/rel counts,
+//!   indexes, constraints, active preview features, and configured bounds),
 //! - `read_cypher` — runs a read-only statement; a write statement is
 //!   rejected with `"Only MATCH queries are allowed for read-query"`,
 //! - `write_cypher` — runs a write statement and returns the mutation

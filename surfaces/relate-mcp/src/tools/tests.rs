@@ -260,6 +260,10 @@ fn an_unknown_tool_is_the_pinned_refusal() {
         ToolError::UnknownTool { .. }
     ));
     assert!(matches!(
+        run(GET_INFO, serde_json::json!({})).unwrap_err(),
+        ToolError::UnknownTool { .. }
+    ));
+    assert!(matches!(
         run(REPORT_OUTPUT, serde_json::json!({"text": "x"})).unwrap_err(),
         ToolError::UnknownTool { .. }
     ));
@@ -395,6 +399,7 @@ fn writes_reads_the_one_tool_table() {
     assert!(writes(UPDATE_SCHEMA));
     assert!(!writes(READ_CYPHER));
     assert!(!writes(GET_SCHEMA));
+    assert!(!writes(GET_INFO));
     assert!(!writes(REPORT_OUTPUT));
     // An unserved name is not a write — its dispatch refuses it first.
     assert!(!writes("drop_everything"));

@@ -136,8 +136,8 @@ pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDe
 pub use function_registry::builtin_function_deprecation;
 pub use graph::constraint_keys::admission::{ConstraintAdmission, SlotPosition};
 pub use graph::{
-    AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, DetachedPin, Graph,
-    PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin, TokenSet,
+    AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, DetachedPin,
+    EntityTotals, Graph, PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin, TokenSet,
 };
 pub use graph::{RangeIndexGroup, StringIndex};
 // The experimental property-store seam (ADR-0665): a columnar store installed

@@ -6,12 +6,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use relate_catalog::{ConstraintDef, IndexDef};
 use relate_core::{Error, Result};
+use relate_engine_api::IndexKindSpec;
+use serde::{Deserialize, Serialize};
 
 use crate::vfs::{is_bundle_path, BundleVfs, NativeVfs};
 use crate::{
     codec, filesystem_uri_path, is_memory_uri, reject_remote_scheme, wal, Manifest,
-    SnapshotCodecKind, StoreTarget,
+    SnapshotCodecKind, StoreContainer, StoreTarget,
 };
 
 /// What physical container a store path holds.
@@ -21,6 +24,214 @@ pub enum StoreLayout {
     NativeDir,
     /// A `.rl` single-file bundle (ADR-0074) with its superblock `VERSION`.
     Bundle { superblock_version: u32 },
+}
+
+impl StoreLayout {
+    /// Canonical JSON wire spelling for this physical layout.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeDir => "native_dir",
+            Self::Bundle { .. } => "bundle",
+        }
+    }
+
+    /// Bundle superblock version, or `None` for a native directory.
+    pub const fn superblock_version(self) -> Option<u32> {
+        match self {
+            Self::NativeDir => None,
+            Self::Bundle { superblock_version } => Some(superblock_version),
+        }
+    }
+}
+
+/// One index entry in the shared store-info JSON model (ADR-0165).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreIndexInfo {
+    pub name: String,
+    pub label: String,
+    pub property: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+impl StoreIndexInfo {
+    /// Project a catalog [`IndexDef`], decoding any legacy property encoding.
+    pub fn from_def(index: &IndexDef) -> Self {
+        let (property, kind) = IndexKindSpec::from_legacy_property(&index.property);
+        Self {
+            name: index.name.clone(),
+            label: index.label.clone(),
+            property: property.to_string(),
+            kind: kind.display_name().to_string(),
+        }
+    }
+}
+
+/// One constraint entry in the shared store-info JSON model (ADR-0165).
+/// Separate from [`ConstraintDef`] so `enforced_label` always serializes as
+/// explicit `null` in the fixed 7-key wire sequence rather than being omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreConstraintInfo {
+    pub name: String,
+    pub kind: String,
+    pub label: String,
+    pub relationship: bool,
+    pub properties: Vec<String>,
+    pub property_type: Option<String>,
+    pub enforced_label: Option<String>,
+}
+
+impl StoreConstraintInfo {
+    /// Project a catalog [`ConstraintDef`] into the fixed store-info JSON row.
+    pub fn from_def(constraint: &ConstraintDef) -> Self {
+        Self {
+            name: constraint.name.clone(),
+            kind: constraint.kind.clone(),
+            label: constraint.label.clone(),
+            relationship: constraint.relationship,
+            properties: constraint.properties.clone(),
+            property_type: constraint.property_type.clone(),
+            enforced_label: constraint.enforced_label.clone(),
+        }
+    }
+}
+
+/// Typed container classification returned by [`store_info_target`], keeping
+/// `:memory:` distinct from caller-supplied VFS stores and on-disk containers.
+#[derive(Debug, Clone)]
+pub enum TargetStoreInfo {
+    /// Native directory or `.rl` bundle with cold container metadata and the
+    /// open target's resolved snapshot codec.
+    OnDisk {
+        info: Box<StoreInfo>,
+        codec: SnapshotCodecKind,
+    },
+    /// Engine-owned private `:memory:` store (no on-disk layout or codec).
+    Memory,
+    /// Caller-supplied VFS store (`Database::open_vfs`, ADR-0145) with no
+    /// native directory or `.rl` bundle container.
+    CustomVfs { codec: SnapshotCodecKind },
+}
+
+/// Shared structured store-info model for cold reads (`relate info --json`)
+/// and live open-store inspection (`Database::live_store_info` / MCP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreInfoReport {
+    pub layout: String,
+    pub superblock_version: Option<u32>,
+    pub codec: Option<String>,
+    pub format_version: Option<u32>,
+    pub checkpoint_lsn: Option<u64>,
+    pub commit_ts: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub wal_segments: Option<u32>,
+    pub node_count: Option<u64>,
+    pub rel_count: Option<u64>,
+    pub indexes: Option<Vec<StoreIndexInfo>>,
+    pub constraints: Option<Vec<StoreConstraintInfo>>,
+}
+
+impl StoreInfoReport {
+    /// Project a cold [`StoreInfo`] read into the fixed 12-key wire shape.
+    pub fn from_cold(info: &StoreInfo) -> Self {
+        let base = Self {
+            layout: info.layout.as_str().to_string(),
+            superblock_version: info.layout.superblock_version(),
+            codec: None,
+            format_version: None,
+            checkpoint_lsn: None,
+            commit_ts: None,
+            total_bytes: Some(info.total_bytes),
+            wal_segments: Some(info.wal_segments),
+            node_count: None,
+            rel_count: None,
+            indexes: None,
+            constraints: None,
+        };
+        match &info.snapshot {
+            StoreSnapshot::None => base,
+            StoreSnapshot::Envelope {
+                codec,
+                checkpoint_lsn,
+                commit_ts,
+            } => Self {
+                codec: Some(codec.as_str().to_string()),
+                checkpoint_lsn: Some(*checkpoint_lsn),
+                commit_ts: Some(*commit_ts),
+                ..base
+            },
+            StoreSnapshot::Parquet(manifest) => Self {
+                codec: Some(SnapshotCodecKind::Parquet.as_str().to_string()),
+                format_version: Some(manifest.format_version),
+                checkpoint_lsn: Some(manifest.checkpoint_lsn),
+                commit_ts: Some(manifest.commit_ts),
+                node_count: Some(manifest.node_parts.iter().map(|p| p.rows).sum()),
+                rel_count: Some(manifest.rel_parts.iter().map(|p| p.rows).sum()),
+                indexes: Some(
+                    manifest
+                        .indexes
+                        .iter()
+                        .map(StoreIndexInfo::from_def)
+                        .collect(),
+                ),
+                constraints: Some(
+                    manifest
+                        .constraints
+                        .iter()
+                        .map(StoreConstraintInfo::from_def)
+                        .collect(),
+                ),
+                ..base
+            },
+        }
+    }
+
+    /// Construct the container-level base report for an open store target
+    /// before overlaying live graph counts and catalog via [`Self::with_live`].
+    pub fn from_target_info(target_info: &TargetStoreInfo) -> Self {
+        match target_info {
+            TargetStoreInfo::OnDisk { info, codec } => Self {
+                codec: Some(codec.as_str().to_string()),
+                ..Self::from_cold(info)
+            },
+            TargetStoreInfo::Memory => Self::virtual_base("memory", None),
+            TargetStoreInfo::CustomVfs { codec } => {
+                Self::virtual_base("vfs", Some(codec.as_str().to_string()))
+            }
+        }
+    }
+
+    fn virtual_base(layout: &str, codec: Option<String>) -> Self {
+        Self {
+            layout: layout.to_string(),
+            superblock_version: None,
+            codec,
+            format_version: None,
+            checkpoint_lsn: None,
+            commit_ts: None,
+            total_bytes: None,
+            wal_segments: None,
+            node_count: None,
+            rel_count: None,
+            indexes: None,
+            constraints: None,
+        }
+    }
+
+    /// Overlay authoritative live counts and catalog from an open database.
+    pub fn with_live(
+        mut self,
+        node_count: u64,
+        rel_count: u64,
+        indexes: Vec<StoreIndexInfo>,
+        constraints: Vec<StoreConstraintInfo>,
+    ) -> Self {
+        self.node_count = Some(node_count);
+        self.rel_count = Some(rel_count);
+        self.indexes = Some(indexes);
+        self.constraints = Some(constraints);
+        self
+    }
 }
 
 /// The snapshot metadata a cold read recovers without opening the store.
@@ -134,6 +345,34 @@ pub fn store_info_uri(uri: &str) -> Result<StoreInfo> {
     }
     reject_remote_scheme(uri)?;
     store_info(Path::new(filesystem_uri_path(uri)))
+}
+
+/// Read container and snapshot metadata directly through an already-open
+/// [`StoreTarget`], without re-opening or taking extra locks. Classifies
+/// native directories, `.rl` bundles, engine-private `:memory:` stores, and
+/// caller-supplied VFS stores distinctly.
+pub fn store_info_target(target: &StoreTarget) -> Result<TargetStoreInfo> {
+    let codec = target.snapshot_codec();
+    match target.container() {
+        StoreContainer::NativeDir(dir) => {
+            let total_bytes = crate::snapshot::dir_bytes_live(dir)?;
+            let info = collect(target, StoreLayout::NativeDir, total_bytes)?;
+            Ok(TargetStoreInfo::OnDisk {
+                info: Box::new(info),
+                codec,
+            })
+        }
+        StoreContainer::Bundle(bundle) => {
+            let (superblock_version, host_len) = bundle.info()?;
+            let info = collect(target, StoreLayout::Bundle { superblock_version }, host_len)?;
+            Ok(TargetStoreInfo::OnDisk {
+                info: Box::new(info),
+                codec,
+            })
+        }
+        StoreContainer::Memory => Ok(TargetStoreInfo::Memory),
+        StoreContainer::Vfs => Ok(TargetStoreInfo::CustomVfs { codec }),
+    }
 }
 
 fn native_info(path: &Path) -> Result<StoreInfo> {

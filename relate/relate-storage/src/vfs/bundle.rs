@@ -104,6 +104,8 @@ struct Inode {
 
 struct Bundle {
     access: BundleAccess,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    superblock_version: u32,
     generation: u64,
     next_page: u32,
     next_inode: u32,
@@ -120,6 +122,7 @@ impl Bundle {
     fn blank(access: BundleAccess) -> Bundle {
         Bundle {
             access,
+            superblock_version: VERSION,
             generation: 0,
             next_page: 2,
             next_inode: 1,
@@ -300,6 +303,12 @@ pub struct BundleVfs {
 impl BundleVfs {
     fn lock(&self) -> std::sync::MutexGuard<'_, Bundle> {
         self.inner.lock()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn info(&self) -> Result<(u32, u64)> {
+        let b = self.lock();
+        Ok((b.superblock_version, b.access.len()?))
     }
 
     fn drop_where(&self, removal: Removal<'_>) -> Result<()> {

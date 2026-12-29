@@ -223,7 +223,7 @@ nodes:
 ```
 
 Names are sanitized to `[A-Za-z0-9_-]` (max 64 chars); built-in MCP tool
-names (`read_cypher`, `write_cypher`, `get_schema`, `get_ontology`,
+names (`read_cypher`, `write_cypher`, `get_schema`, `get_info`, `get_ontology`,
 `search_tools`, `run_read_tool`, `run_write_tool`) are reserved and
 rejected at `db.ontology.set`. Parameter types (`STRING`, `INTEGER`,
 `FLOAT`, `BOOLEAN`, and `LIST<…>`) are validated strictly against the

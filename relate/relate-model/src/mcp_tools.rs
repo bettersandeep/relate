@@ -3,6 +3,7 @@
 pub const WRITE_CYPHER: &str = "write_cypher";
 pub const READ_CYPHER: &str = "read_cypher";
 pub const GET_SCHEMA: &str = "get_schema";
+pub const GET_INFO: &str = "get_info";
 pub const GET_ONTOLOGY: &str = "get_ontology";
 pub const SEARCH_TOOLS: &str = "search_tools";
 pub const RUN_READ_TOOL: &str = "run_read_tool";
@@ -19,6 +20,7 @@ pub const REPORT_OUTPUT: &str = "report_output";
 /// against this set.
 pub const RESERVED_PRODUCT_MCP_TOOL_NAMES: &[&str] = &[
     GET_SCHEMA,
+    GET_INFO,
     GET_ONTOLOGY,
     READ_CYPHER,
     WRITE_CYPHER,

@@ -369,7 +369,7 @@ fn referenced(m: &Manifest, path: &str) -> bool {
 /// superseded-object retirement and [`sweep_orphans`] both consult it, and
 /// so do the suites that assert which objects a store keeps.
 fn keeps_superseded(target: &StoreTarget) -> bool {
-    cfg!(windows) && target.native_root.is_some()
+    cfg!(windows) && target.filesystem_dir().is_some()
 }
 
 /// The snapshot answer when `manifest.json` is absent: empty only when no
@@ -466,7 +466,7 @@ fn sweep_dir_orphans(
     if !matches!(target.vfs.exists(dir), Ok(true)) {
         return;
     }
-    if let Some(root) = &target.native_root {
+    if let Some(root) = target.filesystem_dir() {
         if !native_plain_dir(root, dir) {
             return;
         }
@@ -479,7 +479,7 @@ fn sweep_dir_orphans(
         if !is_candidate(&path) || keep(&path) {
             continue;
         }
-        if let Some(root) = &target.native_root {
+        if let Some(root) = target.filesystem_dir() {
             if !native_plain_file(root, &path) {
                 continue;
             }
@@ -524,7 +524,7 @@ fn validate_deletable(target: &StoreTarget, name: &str) -> Result<()> {
 fn validate_shard_name(target: &StoreTarget, name: ShardName) -> Result<()> {
     let path = name.path();
     let invalid = || Error::storage(format!("invalid manifest shard path: {path}"));
-    if let Some(root) = &target.native_root {
+    if let Some(root) = target.filesystem_dir() {
         validate_dir(root, name.kind.dir(), "shard directory", DirAdmit::Required)
             .map_err(|_| invalid())?;
         validate_native_plain_file(root, &path, "shard")?;
@@ -538,11 +538,11 @@ fn validate_shard_name(target: &StoreTarget, name: ShardName) -> Result<()> {
 /// after creating the directory, so a race into the create window is
 /// caught (ADR-0089, ADR-0120 §5).
 fn prepare_object_dir(target: &StoreTarget, dir: &str, what: &str) -> Result<()> {
-    if let Some(root) = &target.native_root {
+    if let Some(root) = target.filesystem_dir() {
         validate_dir(root, dir, what, DirAdmit::Optional)?;
     }
     target.vfs.create_dir_all_for_atomic(dir)?;
-    if let Some(root) = &target.native_root {
+    if let Some(root) = target.filesystem_dir() {
         validate_dir(root, dir, what, DirAdmit::Required)?;
     }
     Ok(())

@@ -38,6 +38,13 @@ pub(crate) struct TokenCounts<K> {
     pub(crate) per_token: Vec<(K, u64)>,
 }
 
+/// Exact whole-population live node and relationship totals.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EntityTotals {
+    pub nodes: u64,
+    pub relationships: u64,
+}
+
 /// The entity-count snapshot, both kinds: nodes and relationships.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct EntityCounts<L = String, T = String> {
@@ -102,22 +109,57 @@ impl super::Graph {
     /// opens its own transaction. Both totals read through the probe
     /// family's whole-population arms, so the snapshot's totals are one
     /// spelling — the counting operator's.
+    fn probe_totals_under(&self, stats: &super::count_state::CountStats) -> EntityTotals {
+        EntityTotals {
+            nodes: self.probe_count_under(CountProbe::AllNodes, stats),
+            relationships: self.probe_count_under(CountProbe::AllRels, stats),
+        }
+    }
+
     fn windowed_entity_counts(&self) -> Option<EntityCounts<LabelId, relate_names::RelTypeId>> {
         self.windowed_read(
             || !self.in_write_window(),
             |stats| {
+                let totals = self.probe_totals_under(stats);
                 Some(EntityCounts {
-                    nodes: token_counts_from(
-                        self.probe_count_under(CountProbe::AllNodes, stats),
-                        &stats.label_counts,
-                    ),
+                    nodes: token_counts_from(totals.nodes, &stats.label_counts),
                     relationships: token_counts_from(
-                        self.probe_count_under(CountProbe::AllRels, stats),
+                        totals.relationships,
                         &stats.rel.rel_type_counts,
                     ),
                 })
             },
         )
+    }
+
+    fn retry_count_read<T>(
+        &self,
+        cancel: Option<&relate_core::CancelToken>,
+        mut attempt: impl FnMut() -> Option<T>,
+    ) -> relate_core::Result<T> {
+        let mut backoff = ENTITY_COUNTS_BACKOFF_START;
+        for _ in 0..ENTITY_COUNTS_READ_ATTEMPTS {
+            relate_core::check_cancelled(cancel)?;
+            if let Some(value) = attempt() {
+                return Ok(value);
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(ENTITY_COUNTS_BACKOFF_CAP);
+        }
+        Err(relate_core::Error::execution(
+            "graph counts: the count state stayed mid-commit for the whole read window",
+        ))
+    }
+
+    /// Exact live node and relationship totals from the maintained count state,
+    /// retried across the bounded window if a commit is mid-apply.
+    pub fn live_entity_totals(&self) -> relate_core::Result<EntityTotals> {
+        self.retry_count_read(None, || {
+            self.windowed_read(
+                || !self.in_write_window(),
+                |stats| Some(self.probe_totals_under(stats)),
+            )
+        })
     }
 
     /// The whole-population entity counts one GRAPH COUNTS call serves:
@@ -137,20 +179,10 @@ impl super::Graph {
         &self,
         cancel: Option<&relate_core::CancelToken>,
     ) -> relate_core::Result<EntityCounts<String, String>> {
-        let mut backoff = ENTITY_COUNTS_BACKOFF_START;
-        for _ in 0..ENTITY_COUNTS_READ_ATTEMPTS {
-            relate_core::check_cancelled(cancel)?;
-            if let Some(raw) = self.windowed_entity_counts() {
-                return Ok(raw.named(
-                    |id| self.interner.label_name(id).to_string(),
-                    |id| self.interner.rel_type_name(id).to_string(),
-                ));
-            }
-            std::thread::sleep(backoff);
-            backoff = (backoff * 2).min(ENTITY_COUNTS_BACKOFF_CAP);
-        }
-        Err(relate_core::Error::execution(
-            "graph counts: the count state stayed mid-commit for the whole read window",
+        let raw = self.retry_count_read(cancel, || self.windowed_entity_counts())?;
+        Ok(raw.named(
+            |id| self.interner.label_name(id).to_string(),
+            |id| self.interner.rel_type_name(id).to_string(),
         ))
     }
 }
