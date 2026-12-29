@@ -345,15 +345,9 @@ fn stream_plan(
                     continue;
                 };
                 count_hop_expands(1);
-                let pairs: &[(relate_core::NodeId, relate_core::NodeId)] = match plan.rp.direction {
-                    Direction::Outgoing => &[(rel.start, rel.end)],
-                    Direction::Incoming => &[(rel.end, rel.start)],
-                    Direction::Both if rel.start != rel.end => {
-                        &[(rel.start, rel.end), (rel.end, rel.start)]
-                    }
-                    Direction::Both => &[(rel.start, rel.end)],
-                };
-                for &(left_id, right_id) in pairs {
+                for (left_id, right_id) in
+                    super::rel_seek::oriented_pairs(plan.rp.direction, rel.start, rel.end).iter()
+                {
                     if left_same_as_right && left_id != right_id {
                         continue;
                     }

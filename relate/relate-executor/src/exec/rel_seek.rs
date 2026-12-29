@@ -8,16 +8,89 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::{RelId, Value};
-use relate_ir::PathPattern;
+use relate_core::{NodeId, RelId, Value};
+use relate_ir::{Direction, PathPattern, RelPattern};
 
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{binding, Binding};
 use crate::row::Row;
 use crate::store::RelTypes;
 
-use super::candidates::{oriented_starts, resolve_rel_seek, RelAnchors, SeekedRel};
+use super::candidates::{resolve_rel_seek, SeekedRel};
 use super::pushdown::Residual;
+
+/// Oriented `(from, to)` endpoint pair(s) for a single physical relationship
+/// under `direction`. Directed hops and undirected self-loops yield one pair;
+/// undirected non-loops yield both orientations. Shared by [`oriented_starts`]
+/// and `exec::rel_id_scan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrientedPairs {
+    One((NodeId, NodeId)),
+    Two((NodeId, NodeId), (NodeId, NodeId)),
+}
+
+impl OrientedPairs {
+    pub(crate) fn iter(self) -> impl Iterator<Item = (NodeId, NodeId)> {
+        let (buf, len) = match self {
+            Self::One(a) => ([a, a], 1),
+            Self::Two(a, b) => ([a, b], 2),
+        };
+        buf.into_iter().take(len)
+    }
+}
+
+pub(crate) fn oriented_pairs(direction: Direction, start: NodeId, end: NodeId) -> OrientedPairs {
+    match direction {
+        Direction::Outgoing => OrientedPairs::One((start, end)),
+        Direction::Incoming => OrientedPairs::One((end, start)),
+        Direction::Both if start != end => OrientedPairs::Two((start, end), (end, start)),
+        Direction::Both => OrientedPairs::One((start, end)),
+    }
+}
+
+/// Start-node anchor(s) for a resolved relationship seek. Directed hops and
+/// undirected self-loops seed one endpoint; an undirected non-loop hop seeds
+/// both endpoints so both valid orientations are emitted from one lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelAnchors {
+    One(NodeId),
+    Two(NodeId, NodeId),
+}
+
+impl RelAnchors {
+    pub(crate) fn to_vec(self) -> Vec<NodeId> {
+        self.filter_to_vec(|_| true)
+    }
+
+    /// Filter anchors into an exact-capacity `Vec` (zero allocation when empty,
+    /// capacity 1 for a single survivor).
+    pub(crate) fn filter_to_vec(self, mut keep: impl FnMut(NodeId) -> bool) -> Vec<NodeId> {
+        match self {
+            Self::One(a) => {
+                if keep(a) {
+                    vec![a]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::Two(a, b) => match (keep(a), keep(b)) {
+                (true, true) => vec![a, b],
+                (true, false) => vec![a],
+                (false, true) => vec![b],
+                (false, false) => Vec::new(),
+            },
+        }
+    }
+}
+
+/// The direction-oriented start anchor(s) of a resolved seek rel, derived from
+/// [`oriented_pairs`] so the orientation policy lives in one place.
+pub(crate) fn oriented_starts(rp: &RelPattern, start: NodeId, end: NodeId) -> RelAnchors {
+    match oriented_pairs(rp.direction, start, end) {
+        OrientedPairs::One((from, _)) => RelAnchors::One(from),
+        OrientedPairs::Two((from1, _), (from2, _)) => RelAnchors::Two(from1, from2),
+    }
+}
 
 /// The outcome of the LABS-161 first-hop relationship seek: how an
 /// `elementId(r) = …` / `id(r) = …` equality (or a row-bound `r`) on the

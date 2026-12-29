@@ -36,7 +36,7 @@ use super::far_probe::FarProbe;
 use super::pivot::{self, cheapest_start_expansion, choose_start, walk_from_pivot};
 use super::predicate_spec;
 use super::pushdown::Residual;
-use super::rel_seek::{first_rel_seek, RelSeek};
+use super::rel_seek::{first_rel_seek, RelAnchors, RelSeek};
 use super::rider::BindingSink;
 use super::walk_plans::WalkPlans;
 
@@ -208,24 +208,12 @@ pub(crate) fn match_resolved_path(
     match selection {
         Some(Selection::Pivot(pivot)) => walk_from_pivot(&pm, pivot, row, used, sink),
         Some(Selection::Cheapest(k)) => cheapest_start_expansion(&pm, k, row, used, sink),
-        None => match forced {
-            None => match_node(&pm, 0, row, used, None, 0, sink),
-            Some(super::candidates::RelAnchors::One(anchor)) => {
-                match_node(&pm, 0, row, used, Some(anchor), 0, sink)
-            }
-            Some(super::candidates::RelAnchors::Two(a, b)) => {
-                match_node(&pm, 0, row.clone(), used.clone(), Some(a), 0, sink)?;
-                if !sink.halted() {
-                    match_node(&pm, 0, row, used, Some(b), 0, sink)?;
-                }
-                Ok(())
-            }
-        },
+        None => match_node_with_anchors(&pm, 0, row, used, forced, 0, sink),
     }
 }
 
-/// `None` means the forced id is outside the far-node index prefilter.
-fn forced_candidate(np: &NodePattern, probe: &FarProbe, id: NodeId) -> Option<Vec<NodeId>> {
+/// `false` means the forced id is outside the far-node index prefilter.
+fn forced_candidate_ok(np: &NodePattern, probe: &FarProbe, id: NodeId) -> bool {
     if np
         .variable
         .as_ref()
@@ -233,9 +221,9 @@ fn forced_candidate(np: &NodePattern, probe: &FarProbe, id: NodeId) -> Option<Ve
     {
         #[cfg(test)]
         super::far_probe::count_far_node_reject();
-        return None;
+        return false;
     }
-    Some(vec![id])
+    true
 }
 
 /// Arm the forward hop's destination prefilter (`node rel_idx + 1`).
@@ -304,6 +292,26 @@ pub(crate) fn match_node(
     path_len: u32,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
+    match_node_with_anchors(
+        pm,
+        idx,
+        row,
+        used,
+        forced.map(RelAnchors::One),
+        path_len,
+        sink,
+    )
+}
+
+fn match_node_with_anchors(
+    pm: &PathMatch<'_, '_>,
+    idx: usize,
+    row: Row,
+    used: UsedRels,
+    forced: Option<RelAnchors>,
+    path_len: u32,
+    sink: &mut dyn BindingSink,
+) -> Result<()> {
     let PathMatch {
         graph,
         path,
@@ -369,7 +377,7 @@ fn resolve_start_source(
     params: &BTreeMap<String, Value>,
     residual: &Residual<'_>,
     probe: &FarProbe,
-    forced: Option<NodeId>,
+    forced: Option<RelAnchors>,
     start_scan: bool,
     sink: &dyn BindingSink,
 ) -> Result<Option<(StartSource, Option<OrderBasis>)>> {
@@ -381,11 +389,12 @@ fn resolve_start_source(
         ordered_start_source(graph, np, row, params, residual, &caps, window.as_ref())?
     {
         source
-    } else if let Some(id) = forced {
-        match forced_candidate(np, probe, id) {
-            Some(ids) => StartSource::Ids(ids),
-            None => return Ok(None),
+    } else if let Some(anchors) = forced {
+        let ids = anchors.filter_to_vec(|id| forced_candidate_ok(np, probe, id));
+        if ids.is_empty() {
+            return Ok(None);
         }
+        StartSource::Ids(ids)
     } else {
         let plain_want = start_scan.then_some(caps.plain_want).flatten();
         StartSource::Ids(node_candidates_for_want(

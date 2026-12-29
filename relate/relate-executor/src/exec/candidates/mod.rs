@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use relate_core::{Error, Node, NodeId, PropertyMap, RelId, Relationship, Result, Value};
-use relate_ir::{BinaryOp, Direction, Expr, IdentityForm, NodePattern, RelPattern};
+use relate_ir::{BinaryOp, Expr, IdentityForm, NodePattern, RelPattern};
 use relate_model::EntityKind;
 use relate_names::SmallName;
 
@@ -122,36 +122,6 @@ pub(crate) fn resolve_rel_seek(
         return SeekedRel::Gone;
     }
     SeekedRel::Resolved { start, end, rid }
-}
-
-/// Start-node anchor(s) for a resolved relationship seek. Directed hops and
-/// undirected self-loops seed a single endpoint; an undirected non-loop hop
-/// seeds both endpoints so both orientations are emitted from the one lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RelAnchors {
-    One(NodeId),
-    Two(NodeId, NodeId),
-}
-
-impl RelAnchors {
-    pub(crate) fn to_vec(self) -> Vec<NodeId> {
-        match self {
-            Self::One(a) => vec![a],
-            Self::Two(a, b) => vec![a, b],
-        }
-    }
-}
-
-/// The direction-oriented start anchor(s) of a resolved seek rel.
-/// `Direction::Both` seeds both endpoints when `start != end`, and a single
-/// endpoint on a self-loop (`start == end`) so a loop emits once.
-pub(crate) fn oriented_starts(rp: &RelPattern, start: NodeId, end: NodeId) -> RelAnchors {
-    match rp.direction {
-        Direction::Outgoing => RelAnchors::One(start),
-        Direction::Incoming => RelAnchors::One(end),
-        Direction::Both if start == end => RelAnchors::One(start),
-        Direction::Both => RelAnchors::Two(start, end),
-    }
 }
 
 /// Fetch a candidate the enumeration claimed is present; a miss is an
