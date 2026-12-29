@@ -261,12 +261,14 @@ impl Drop for Unlock<'_> {
 const ROWS: usize = 15;
 const CELLS: usize = ROWS * 6;
 
-/// Runs every table row against each of `faults` under `scratch`; the cells
-/// run are counted against the pinned size, mismatches are listed.
-fn run_cells(scratch: &Path, faults: &[Fault]) {
+type Row = (&'static str, Probe, [&'static str; 6]);
+
+/// Runs each of `rows` against each of `faults` under `scratch`: the number
+/// of cells run, and a line per cell whose outcome differs from the row.
+fn differing_cells(scratch: &Path, faults: &[Fault], rows: Vec<Row>) -> (usize, Vec<String>) {
     let mut ran = 0;
     let mut wrong = Vec::new();
-    for (op, probe, expected) in table() {
+    for (op, probe, expected) in rows {
         for &f in faults {
             let dir = tempfile::tempdir_in(scratch).unwrap();
             let _unlock = Unlock(dir.path());
@@ -283,6 +285,13 @@ fn run_cells(scratch: &Path, faults: &[Fault]) {
             }
         }
     }
+    (ran, wrong)
+}
+
+/// Runs every table row against each of `faults` under `scratch`; the cells
+/// run are counted against the pinned size, mismatches are listed.
+fn run_cells(scratch: &Path, faults: &[Fault]) {
+    let (ran, wrong) = differing_cells(scratch, faults, table());
     assert_eq!(
         ran,
         ROWS * faults.len(),
@@ -387,6 +396,40 @@ fn the_table_is_not_shrunk() {
             "{op}: one outcome per fault"
         );
     }
+}
+
+/// The table can fail: a `list_dir` that folds an error into an empty
+/// listing (the shape of the defect the contract names) turns the cell of a
+/// path that is a regular file red, and only that cell.
+#[test]
+fn a_vfs_that_folds_a_fault_into_an_empty_listing_turns_its_cell_red() {
+    let scratch = tempfile::tempdir().unwrap();
+    let faults: Vec<Fault> = Fault::ALL
+        .into_iter()
+        .filter(|f| *f != Fault::Eacces)
+        .collect();
+    let mutant: Probe = |v, p| {
+        cell(v.list_dir(p).or_else(|_| Ok(Vec::new())), |n| {
+            (if n.is_empty() { "[]" } else { "[names]" }).to_string()
+        })
+    };
+    let rows: Vec<Row> = table()
+        .into_iter()
+        .map(|(op, probe, expected)| {
+            if op == "list_dir" {
+                (op, mutant, expected)
+            } else {
+                (op, probe, expected)
+            }
+        })
+        .collect();
+    let (ran, wrong) = differing_cells(scratch.path(), &faults, rows);
+    assert_eq!(ran, ROWS * faults.len(), "every cell ran");
+    assert_eq!(
+        wrong,
+        ["  list_dir x regular file: expected Io, got []".to_string()],
+        "exactly the folded cell is red"
+    );
 }
 
 #[test]
