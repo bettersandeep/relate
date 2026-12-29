@@ -649,12 +649,7 @@ pub(crate) fn is_ordered_node_scan(
         } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             extra_vars.is_empty()
-                && !id_walk::contains_small_id_in_list(
-                    &var,
-                    &conjuncts,
-                    node.where_clause.as_ref(),
-                    params,
-                )
+                && !id_walk::has_selective_seek(graph, node, row, &conjuncts, params, &var)
         }
         OrderBasis::Id {
             var,
@@ -664,12 +659,7 @@ pub(crate) fn is_ordered_node_scan(
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             extra_vars.is_empty()
                 && id_walk::id_walk_eligible(graph, node, row, &var)
-                && !id_walk::contains_small_id_in_list(
-                    &var,
-                    &conjuncts,
-                    node.where_clause.as_ref(),
-                    params,
-                )
+                && !id_walk::has_selective_seek(graph, node, row, &conjuncts, params, &var)
         }
         OrderBasis::Nearest { .. } => nearest_target(graph, node, row, params, &basis).is_some(),
         OrderBasis::Property { .. } => {

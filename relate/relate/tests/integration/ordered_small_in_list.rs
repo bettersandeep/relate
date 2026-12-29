@@ -197,3 +197,81 @@ fn small_in_lists_decline_ordered_walk_and_seek_directly() {
         "high-frequency control: {r_dense} node reads, wanted <= 128 (ordered walk reads key 0 bucket, not all 256)"
     );
 }
+
+#[test]
+fn selective_property_seeks_beat_id_walk_while_dense_ranges_keep_early_stop() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE RANGE INDEX idx_k FOR (n:N) ON (n.k)");
+    run(&mut c, "CREATE RANGE INDEX idx_s FOR (n:N) ON (n.s)");
+    run(
+        &mut c,
+        "UNWIND range(0, 511) AS i CREATE (:N:Tag {k: 511 - i, s: CASE WHEN i >= 510 THEN 'zz_' + toString(i) ELSE 'aa_' + toString(i) END})",
+    );
+
+    // Selective comparison, mirrored comparison, empty range, equality, small IN,
+    // prefix STARTS WITH, compound WHERE, inline WHERE, multi-label, and DESC order
+    // all seek directly instead of walking all 512 nodes in ID order.
+    for (q, expected, max_reads) in [
+        (
+            "PROFILE MATCH (n:N) WHERE n.k < 2 RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE 2 > n.k RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE n.k < 2 RETURN n.k AS x ORDER BY id(n) DESC LIMIT 2",
+            vec![0, 1],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE n.k < 0 RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![],
+            0,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE n.k = 0 RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![0],
+            1,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE n.k IN [0, 1] RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE n.s STARTS WITH 'zz_' RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N) WHERE n.k < 2 AND n.k >= 0 RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N WHERE n.k < 2) RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        (
+            "PROFILE MATCH (n:N:Tag) WHERE n.k < 2 RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![1, 0],
+            2,
+        ),
+        // Dense range (> 64 matches): stays on the ID walk and stops within the first 64-node chunk.
+        (
+            "PROFILE MATCH (n:N) WHERE n.k >= 0 RETURN n.k AS x ORDER BY id(n) LIMIT 2",
+            vec![511, 510],
+            64,
+        ),
+    ] {
+        let r = run(&mut c, q);
+        assert_eq!(common::rows::first_column_ints(&r), expected, "{q}");
+        let reads = tree_metric(plan(&r), |m| m.reads.node_reads);
+        assert!(reads <= max_reads, "{q}: {reads} reads (max {max_reads})");
+    }
+}

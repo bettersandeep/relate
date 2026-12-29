@@ -439,46 +439,59 @@ pub(super) fn unbound_scan_eligible(
         && graph.sees_exact_base_stats()
 }
 
-fn is_small_int_list(expr: &Expr, params: &BTreeMap<String, Value>, max_len: usize) -> bool {
-    match expr {
-        Expr::List(xs) => xs.len() <= max_len && xs.iter().all(|v| matches!(v, Expr::Int(_))),
-        Expr::Parameter(name) => match params.get(name) {
-            Some(Value::List(xs)) => {
-                xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_)))
-            }
-            _ => false,
-        },
-        Expr::RuntimeValue(Value::List(xs)) => {
-            xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_)))
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn contains_small_id_in_list(
-    var: &relate_names::SmallName,
+/// True when any conjunct offers an id or declared-index seek whose bounded
+/// candidate count fits within one ID-walk chunk (`ID_WALK_CHUNK`). Declining
+/// the ID walk lets the candidate funnel seek those few candidates directly
+/// while the sink still owns direction and paging, and dense ranges bail out
+/// after `ID_WALK_CHUNK` postings so the ID walk keeps early-stopping them.
+pub(super) fn has_selective_seek(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
     conjuncts: &[Expr],
-    inline_where: Option<&Expr>,
     params: &BTreeMap<String, Value>,
+    var: &relate_names::SmallName,
 ) -> bool {
     let mut all: Vec<&Expr> = Vec::with_capacity(conjuncts.len() + 1);
     for c in conjuncts {
         super::super::pushdown::and_conjuncts(c, &mut all);
     }
-    if let Some(w) = inline_where {
+    if let Some(w) = np.where_clause.as_ref() {
         super::super::pushdown::and_conjuncts(w, &mut all);
     }
+    let can_prop_seek = graph.sees_exact_base_stats()
+        && !np.force_scan
+        && !graph.has_property_defaults()
+        && !np.labels.is_empty();
+    let labels: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
+    let get_labels = || {
+        labels.get_or_init(|| {
+            np.labels
+                .iter()
+                .map(|(l, _)| l.with_str(str::to_owned))
+                .collect()
+        })
+    };
     all.into_iter().any(|expr| {
-        let Expr::Binary {
-            op: relate_ir::BinaryOp::In,
-            left,
-            right,
-        } = expr
-        else {
+        let Some(seek) = crate::pattern_walk::leaf_seek(var, expr, graph, row, params) else {
             return false;
         };
-        relate_ir::id_call_variable(left) == Some(var)
-            && is_small_int_list(right, params, ID_WALK_CHUNK)
+        match seek {
+            crate::pattern_walk::Seek::Ids(ids) => ids.len() <= ID_WALK_CHUNK,
+            crate::pattern_walk::Seek::Range(key, range_seek) if can_prop_seek => graph
+                .base()
+                .range_seek_cardinality_capped(get_labels(), &key, &range_seek, ID_WALK_CHUNK)
+                .is_some(),
+            crate::pattern_walk::Seek::Text(key, crate::graph::StringSeek::Prefix(prefix))
+                if can_prop_seek =>
+            {
+                graph
+                    .base()
+                    .text_prefix_cardinality_capped(get_labels(), &key, &prefix, ID_WALK_CHUNK)
+                    .is_some()
+            }
+            _ => false,
+        }
     })
 }
 
@@ -501,10 +514,9 @@ pub(crate) fn ordered_node_id_arm(
     if !extra_vars.is_empty() || !id_walk_eligible(graph, np, row, var) {
         return None;
     }
-    // A short literal or parameter id list fits in one walk chunk even when its
-    // members span the label. Let the existing candidate funnel seek and
-    // deduplicate them; the sink still owns direction and paging.
-    if contains_small_id_in_list(var, conjuncts, np.where_clause.as_ref(), params) {
+    // Any id or declared-index seek whose bounded candidate count fits in one
+    // walk chunk is cheaper to seek and sort than walking the label in ID order.
+    if has_selective_seek(graph, np, row, conjuncts, params, var) {
         return None;
     }
     let bounds = extract_id_bounds(var, conjuncts, np.where_clause.as_ref(), graph, row, params);

@@ -172,6 +172,68 @@ impl Graph {
         }
     }
 
+    /// Bounded variant of [`Self::range_seek_cardinality`]: returns `Some(n)`
+    /// only when the declared range index serves `seek` and its posting-length
+    /// upper bound is `<= cap`, stopping early as soon as `cap` is exceeded so
+    /// a dense range is never counted to completion.
+    pub(crate) fn range_seek_cardinality_capped(
+        &self,
+        labels: &[String],
+        key: &str,
+        seek: &RangeSeek,
+        cap: usize,
+    ) -> Option<usize> {
+        match seek {
+            RangeSeek::Equals(values) => {
+                if !matches!(
+                    self.values_equality_route(labels, key, values.as_slice()),
+                    EqualityRoute::Declared
+                ) {
+                    return None;
+                }
+                let mut total = 0usize;
+                for value in values.indexable_values() {
+                    let n = self.range_pair_cost(labels, key, |st| {
+                        let c = order::equality_count(st, value);
+                        (c <= cap).then_some(c)
+                    })?;
+                    total = total.saturating_add(n);
+                    if total > cap {
+                        return None;
+                    }
+                }
+                Some(total)
+            }
+            RangeSeek::Cmp { op, bound } => {
+                let cmp = ComparisonSeek::new(*op, bound)?;
+                let total = self.range_pair_cost(labels, key, |st| {
+                    if !st.serves_comparison() {
+                        return None;
+                    }
+                    order::range_count_capped(&st.order, cmp.bin, cmp.bound, cap)
+                })?;
+                (total <= cap).then_some(total)
+            }
+        }
+    }
+
+    /// Bounded prefix-posting count over a declared RANGE index (see
+    /// `order::prefix_count`): returns `Some(n)` only when a declared range
+    /// index serves `prefix` and its posting-length upper bound is `<= cap`,
+    /// stopping early on dense prefixes.
+    pub(crate) fn text_prefix_cardinality_capped(
+        &self,
+        labels: &[String],
+        key: &str,
+        prefix: &str,
+        cap: usize,
+    ) -> Option<usize> {
+        let total = self.range_pair_cost(labels, key, |st| {
+            order::prefix_count_capped(&st.order, prefix, cap)
+        })?;
+        (total <= cap).then_some(total)
+    }
+
     /// Work upper bound for one range seek across the indexed labels. `Some(0)`
     /// when any label posts nothing, because the label intersection is empty.
     fn range_pair_cost(
