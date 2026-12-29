@@ -218,6 +218,40 @@ impl<'a> ExecGraph<'a> {
         self.base.range_seek_cardinality(labels, key, seek)
     }
 
+    /// Bounded variant of [`Self::lookup_range_cardinality`]: declines when
+    /// the write overlay changed node membership or the posting upper bound
+    /// exceeds `cap` (stopping early on dense intervals).
+    pub(crate) fn lookup_range_cardinality_capped(
+        &self,
+        labels: &[String],
+        key: &str,
+        seek: &RangeSeek,
+        cap: usize,
+    ) -> Option<usize> {
+        if self.overlay_changes_node_membership() {
+            return None;
+        }
+        self.base
+            .range_seek_cardinality_capped(labels, key, seek, cap)
+    }
+
+    /// Bounded prefix-posting upper bound over a declared RANGE index,
+    /// declining when the write overlay changed node membership or the bound
+    /// exceeds `cap`.
+    pub(crate) fn lookup_text_prefix_cardinality_capped(
+        &self,
+        labels: &[String],
+        key: &str,
+        prefix: &str,
+        cap: usize,
+    ) -> Option<usize> {
+        if self.overlay_changes_node_membership() {
+            return None;
+        }
+        self.base
+            .text_prefix_cardinality_capped(labels, key, prefix, cap)
+    }
+
     /// Count distinct visible nodes across `arms` whose `key` satisfies a
     /// comparison `seek`, declining (`Ok(None)`) whenever the write overlay
     /// changed node membership or `seek` is not a comparison.

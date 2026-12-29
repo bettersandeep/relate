@@ -56,18 +56,22 @@ fn is_small_range_in_list(expr: &Expr, params: &BTreeMap<String, Value>) -> bool
     }
 }
 
-fn declines_small_range_in_list(
+/// True when an ordered walk (`OrderBasis::Property` or `OrderBasis::Id`)
+/// should decline in favor of a selective seek whose bounded candidate count
+/// fits within `cap`. Overlay safety and index eligibility live in
+/// [`Seek::cardinality_capped`] / [`ExecGraph`], and label names are
+/// materialized lazily only when a property seek is actually inspected.
+pub(super) fn ordered_walk_declines_to_seek(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
     row: &Row,
     conjuncts: &[Expr],
     params: &BTreeMap<String, Value>,
     basis: &OrderBasis,
-    label: &str,
+    cap: usize,
 ) -> bool {
-    let Some(basis_key) = basis_property_key(basis) else {
-        return false;
-    };
+    let var = basis.var();
+    let basis_key = basis_property_key(basis);
     let mut all: Vec<&Expr> = Vec::with_capacity(conjuncts.len() + 1);
     for c in conjuncts {
         super::pushdown::and_conjuncts(c, &mut all);
@@ -75,32 +79,40 @@ fn declines_small_range_in_list(
     if let Some(w) = np.where_clause.as_ref() {
         super::pushdown::and_conjuncts(w, &mut all);
     }
-    all.into_iter().any(|expr| {
-        let Expr::Binary {
-            op: BinaryOp::In,
-            left,
-            right,
-        } = expr
-        else {
-            return false;
-        };
-        if !is_key(left, basis.var(), basis_key) {
-            return false;
+    let prop_labels_allowed = !np.force_scan && !graph.has_property_defaults();
+    let labels: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
+    let get_labels = || -> &[String] {
+        if !prop_labels_allowed {
+            return &[];
         }
-        if !is_small_range_in_list(right, params) {
-            return false;
-        }
-        let Some(crate::pattern_walk::Seek::Range(_, seek)) =
-            crate::pattern_walk::leaf_seek(basis.var(), expr, graph, row, params)
-        else {
-            return false;
-        };
-        basis_key.with_str(|key| {
-            graph
-                .base()
-                .range_seek_cardinality(&[label.to_owned()], key, &seek)
-                .is_some_and(|n| n <= SMALL_IN_LIST_CROSSOVER)
+        labels.get_or_init(|| {
+            np.labels
+                .iter()
+                .map(|(l, _)| l.with_str(str::to_owned))
+                .collect()
         })
+    };
+    all.into_iter().any(|expr| {
+        if let Some(key) = basis_key {
+            let Expr::Binary {
+                op: BinaryOp::In,
+                left,
+                right,
+            } = expr
+            else {
+                return false;
+            };
+            if !is_key(left, var, key) || !is_small_range_in_list(right, params) {
+                return false;
+            }
+        }
+        let Some(seek) = crate::pattern_walk::leaf_seek(var, expr, graph, row, params) else {
+            return false;
+        };
+        if basis_key.is_some() && !matches!(seek, crate::pattern_walk::Seek::Range(..)) {
+            return false;
+        }
+        seek.cardinality_capped(graph, get_labels(), cap).is_some()
     })
 }
 
@@ -271,7 +283,15 @@ pub(super) fn with_ordered_target<R>(
         return None;
     }
     label.with_str(|label| {
-        if declines_small_range_in_list(graph, np, row, conjuncts, params, basis, label) {
+        if ordered_walk_declines_to_seek(
+            graph,
+            np,
+            row,
+            conjuncts,
+            params,
+            basis,
+            SMALL_IN_LIST_CROSSOVER,
+        ) {
             return None;
         }
         key.with_str(|key| serve(label, key, *direction))
@@ -684,23 +704,39 @@ pub(crate) fn is_ordered_node_scan(
     }
     match basis {
         OrderBasis::Id {
-            var,
             direction: Extremum::Min,
-            extra_vars,
+            ref extra_vars,
+            ..
         } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             extra_vars.is_empty()
-                && !id_walk::has_selective_seek(graph, node, row, &conjuncts, params, &var)
+                && !ordered_walk_declines_to_seek(
+                    graph,
+                    node,
+                    row,
+                    &conjuncts,
+                    params,
+                    &basis,
+                    id_walk::ID_WALK_CHUNK,
+                )
         }
         OrderBasis::Id {
-            var,
+            ref var,
             direction: Extremum::Max,
-            extra_vars,
+            ref extra_vars,
         } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
             extra_vars.is_empty()
-                && id_walk::id_walk_eligible(graph, node, row, &var)
-                && !id_walk::has_selective_seek(graph, node, row, &conjuncts, params, &var)
+                && id_walk::id_walk_eligible(graph, node, row, var)
+                && !ordered_walk_declines_to_seek(
+                    graph,
+                    node,
+                    row,
+                    &conjuncts,
+                    params,
+                    &basis,
+                    id_walk::ID_WALK_CHUNK,
+                )
         }
         OrderBasis::Nearest { .. } => nearest_target(graph, node, row, params, &basis).is_some(),
         OrderBasis::Property { .. } => {

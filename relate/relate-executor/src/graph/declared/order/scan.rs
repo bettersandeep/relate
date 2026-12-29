@@ -183,3 +183,21 @@ pub(super) fn visit_range_postings(
         ControlFlow::Continue::<()>(())
     });
 }
+
+/// Sum posting lengths emitted by `visit`, stopping early and returning `None`
+/// when `cap` is `Some(limit)` and the running total exceeds `limit`.
+pub(super) fn count_until(
+    cap: Option<usize>,
+    visit: impl FnOnce(&mut dyn FnMut(&Postings) -> ControlFlow<()>) -> ControlFlow<()>,
+) -> Option<usize> {
+    let mut count = 0usize;
+    let mut acc = |ids: &Postings| {
+        count = count.saturating_add(ids.len());
+        if cap.is_some_and(|limit| count > limit) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    visit(&mut acc).continue_value().map(|()| count)
+}

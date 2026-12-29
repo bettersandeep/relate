@@ -167,7 +167,7 @@ fn range_count_sums_posting_lengths() {
     // while the id set holds it once — the distinction the docs claim.
     insert_order(&mut st, &Value::Int(250), 2);
     let bound = Value::Int(100);
-    let count = range_count(&st.order, BinaryOp::Gt, &bound);
+    let count = range_count_capped(&st.order, BinaryOp::Gt, &bound, None).unwrap_or(0);
     // The reference walk takes the seek's own boundary, so a change to the
     // rule cannot leave the two spellings disagreeing.
     let seek = scan::seek_ranges(BinaryOp::Gt, &bound).expect("a comparison");

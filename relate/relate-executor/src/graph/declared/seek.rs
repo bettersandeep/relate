@@ -163,13 +163,7 @@ impl Graph {
         key: &str,
         seek: &RangeSeek,
     ) -> Option<usize> {
-        match seek {
-            RangeSeek::Equals(values) => self.eq_cardinality(labels, key, values),
-            RangeSeek::Cmp { op, bound } => {
-                let cmp = ComparisonSeek::new(*op, bound)?;
-                self.range_pair_cost(labels, key, |st| cmp.count(st))
-            }
-        }
+        self.range_seek_cardinality_opt(labels, key, seek, None)
     }
 
     /// Bounded variant of [`Self::range_seek_cardinality`]: returns `Some(n)`
@@ -183,38 +177,24 @@ impl Graph {
         seek: &RangeSeek,
         cap: usize,
     ) -> Option<usize> {
-        match seek {
-            RangeSeek::Equals(values) => {
-                if !matches!(
-                    self.values_equality_route(labels, key, values.as_slice()),
-                    EqualityRoute::Declared
-                ) {
-                    return None;
-                }
-                let mut total = 0usize;
-                for value in values.indexable_values() {
-                    let n = self.range_pair_cost(labels, key, |st| {
-                        let c = order::equality_count(st, value);
-                        (c <= cap).then_some(c)
-                    })?;
-                    total = total.saturating_add(n);
-                    if total > cap {
-                        return None;
-                    }
-                }
-                Some(total)
-            }
+        self.range_seek_cardinality_opt(labels, key, seek, Some(cap))
+    }
+
+    fn range_seek_cardinality_opt(
+        &self,
+        labels: &[String],
+        key: &str,
+        seek: &RangeSeek,
+        cap: Option<usize>,
+    ) -> Option<usize> {
+        let total = match seek {
+            RangeSeek::Equals(values) => self.eq_cardinality_opt(labels, key, values, cap)?,
             RangeSeek::Cmp { op, bound } => {
                 let cmp = ComparisonSeek::new(*op, bound)?;
-                let total = self.range_pair_cost(labels, key, |st| {
-                    if !st.serves_comparison() {
-                        return None;
-                    }
-                    order::range_count_capped(&st.order, cmp.bin, cmp.bound, cap)
-                })?;
-                (total <= cap).then_some(total)
+                self.range_pair_cost(labels, key, |st| cmp.count_capped(st, cap))?
             }
-        }
+        };
+        cap.map_or(Some(total), |limit| (total <= limit).then_some(total))
     }
 
     /// Bounded prefix-posting count over a declared RANGE index (see
@@ -229,7 +209,7 @@ impl Graph {
         cap: usize,
     ) -> Option<usize> {
         let total = self.range_pair_cost(labels, key, |st| {
-            order::prefix_count_capped(&st.order, prefix, cap)
+            order::prefix_count_capped(&st.order, prefix, Some(cap))
         })?;
         (total <= cap).then_some(total)
     }
@@ -260,14 +240,15 @@ impl Graph {
     /// postings route has no count-without-build (ADR-0614 §6), so it
     /// answers `None` exactly as the scan route does and the caller
     /// keeps the eager probe.
-    fn eq_cardinality(
+    fn eq_cardinality_opt(
         &self,
         labels: &[String],
         key: &str,
         values: &EqualityValues,
+        cap: Option<usize>,
     ) -> Option<usize> {
         match self.values_equality_route(labels, key, values.as_slice()) {
-            EqualityRoute::Declared => self.range_values_cardinality(labels, key, values),
+            EqualityRoute::Declared => self.range_values_cardinality(labels, key, values, cap),
             EqualityRoute::Postings | EqualityRoute::Scan => None,
         }
     }
@@ -295,15 +276,21 @@ impl Graph {
         labels: &[String],
         key: &str,
         values: &EqualityValues,
+        cap: Option<usize>,
     ) -> Option<usize> {
         // A value that equals nothing (`null`, `NaN`, or a container holding
         // one) has no posting to count: the declared index still answers, and
         // its answer is zero ids.
         let mut total = 0usize;
         for value in values.indexable_values() {
-            let n =
-                self.range_pair_cost(labels, key, |st| Some(order::equality_count(st, value)))?;
+            let n = self.range_pair_cost(labels, key, |st| {
+                let c = order::equality_count(st, value);
+                cap.map_or(Some(c), |limit| (c <= limit).then_some(c))
+            })?;
             total = total.saturating_add(n);
+            if cap.is_some_and(|limit| total > limit) {
+                return None;
+            }
         }
         Some(total)
     }
@@ -617,8 +604,13 @@ impl<'a> ComparisonSeek<'a> {
     }
 
     fn count(&self, st: &order::RangeIndex) -> Option<usize> {
+        self.count_capped(st, None)
+    }
+
+    fn count_capped(&self, st: &order::RangeIndex, cap: Option<usize>) -> Option<usize> {
         st.serves_comparison()
-            .then(|| order::range_count(&st.order, self.bin, self.bound))
+            .then(|| order::range_count_capped(&st.order, self.bin, self.bound, cap))
+            .flatten()
     }
 
     fn each(

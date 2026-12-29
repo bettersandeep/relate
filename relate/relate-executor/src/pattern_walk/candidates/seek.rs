@@ -373,6 +373,29 @@ impl Seek {
         }
     }
 
+    /// Bounded variant of [`Self::cardinality`]: returns `Some(n)` only when
+    /// this seek can answer within `cap` candidates (stopping early on dense
+    /// intervals without counting them to completion). Index-backed arms
+    /// require [`Self::labels_key_population`] and delegate overlay gating to
+    /// [`ExecGraph`].
+    pub(crate) fn cardinality_capped(
+        &self,
+        graph: &ExecGraph<'_>,
+        labels: &[String],
+        cap: usize,
+    ) -> Option<usize> {
+        match self {
+            Seek::Ids(ids) => (ids.len() <= cap).then_some(ids.len()),
+            Seek::Range(key, seek) => Self::labels_key_population(labels)
+                .then(|| graph.lookup_range_cardinality_capped(labels, key, seek, cap))
+                .flatten(),
+            Seek::Text(key, StringSeek::Prefix(prefix)) => Self::labels_key_population(labels)
+                .then(|| graph.lookup_text_prefix_cardinality_capped(labels, key, prefix, cap))
+                .flatten(),
+            Seek::Text(..) | Seek::Spatial(..) | Seek::Keyed(_) => None,
+        }
+    }
+
     /// Count distinct visible nodes matching this range comparison seek across
     /// static label-conjunction `arms`, declining (`Ok(None)`) when this seek
     /// is not a range comparison, when every arm exceeds ADR-0493's crossover

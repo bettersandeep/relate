@@ -727,40 +727,20 @@ pub(super) fn try_each_range_id(
     }
 }
 
-/// Upper bound on [`range_ids`], summed from posting lengths. A node posted
-/// under more than one visited key is counted once per key. No id set is built.
-pub(super) fn range_count(
-    order: &BTreeMap<OrderKey, Postings>,
-    op: BinaryOp,
-    bound: &Value,
-) -> usize {
-    let mut count = 0usize;
-    scan::visit_range_postings(order, op, bound, |ids| {
-        count = count.saturating_add(ids.len());
-    });
-    count
-}
-
-/// Bounded variant of [`range_count`]: stops visiting postings as soon as the
-/// running upper bound exceeds `cap`, returning `None` without counting the
-/// rest of a dense interval.
+/// Upper bound on [`range_ids`], summed from posting lengths. When `cap` is
+/// `Some(limit)`, stops visiting postings as soon as the running upper bound
+/// exceeds `limit` and returns `None` without counting the rest of a dense
+/// interval. A node posted under more than one visited key is counted once per
+/// key. No id set is built.
 pub(super) fn range_count_capped(
     order: &BTreeMap<OrderKey, Postings>,
     op: BinaryOp,
     bound: &Value,
-    cap: usize,
+    cap: Option<usize>,
 ) -> Option<usize> {
-    let mut count = 0usize;
-    scan::try_visit_range_postings(order, op, bound, |ids| {
-        count = count.saturating_add(ids.len());
-        if count > cap {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+    scan::count_until(cap, |acc| {
+        scan::try_visit_range_postings(order, op, bound, acc)
     })
-    .continue_value()
-    .map(|()| count)
 }
 
 /// The key window `prefix` spans in the ordered postings: from the prefix
@@ -787,33 +767,19 @@ pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> 
 /// id set is built (a node posted under more than one visited key counts
 /// once per key, the [`range_count`] upper bound).
 pub(super) fn prefix_count(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> usize {
-    let (start, end) = prefix_window(prefix);
-    let mut count = 0usize;
-    scan::visit_range(order, start, end, |ids| {
-        count = count.saturating_add(ids.len());
-    });
-    count
+    prefix_count_capped(order, prefix, None).unwrap_or(0)
 }
 
-/// Bounded variant of [`prefix_count`]: stops visiting postings as soon as the
-/// running upper bound exceeds `cap`, returning `None` for dense prefixes.
+/// Bounded variant of [`prefix_count`]: when `cap` is `Some(limit)`, stops
+/// visiting postings as soon as the running upper bound exceeds `limit` and
+/// returns `None` for dense prefixes.
 pub(super) fn prefix_count_capped(
     order: &BTreeMap<OrderKey, Postings>,
     prefix: &str,
-    cap: usize,
+    cap: Option<usize>,
 ) -> Option<usize> {
     let (start, end) = prefix_window(prefix);
-    let mut count = 0usize;
-    scan::try_visit_range(order, start, end, |ids| {
-        count = count.saturating_add(ids.len());
-        if count > cap {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-    .continue_value()
-    .map(|()| count)
+    scan::count_until(cap, |acc| scan::try_visit_range(order, start, end, acc))
 }
 
 impl crate::graph::index_reads::CountedIndex for RangeIndex {
