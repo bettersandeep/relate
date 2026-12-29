@@ -232,17 +232,17 @@ impl Database {
         let ticket = shared.commit_gate.enter(&CancelToken::new())?;
         let txn_id = shared.next_txn_id.fetch_add(1, Ordering::SeqCst);
         // The commit timestamp and the gate's view under the publication
-        // read guard the `GraphCell` deref contract requires (ADR-0137),
+        // read guard the `GraphCell` read contract requires (ADR-0137),
         // scoped to the admission and released before `try_wal_commit`
         // (whose flush takes the publication WRITE lock; the
         // `commit_optimistic` scoped-guard rule, commit.rs). Every graph
-        // deref inside the commit pipeline itself runs under that
+        // read inside the commit pipeline itself runs under that
         // write-side publication boundary.
         let (snapshot_ts, redo) = {
-            let _read = shared.read_guard()?;
-            let pin = shared.graph.pin_now()?;
+            let read = shared.read_guard()?;
+            let pin = shared.graph.pin_now(&read)?;
             let snapshot_ts = pin.ts();
-            let view = ExecGraph::read_at(&shared.graph, snapshot_ts);
+            let view = ExecGraph::read_at(shared.graph.get(&pin), snapshot_ts);
             (
                 snapshot_ts,
                 ticket.admit(shared, &pin, &view, snapshot_ts, vec![op])?,

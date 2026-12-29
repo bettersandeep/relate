@@ -93,10 +93,10 @@ fn a_failed_dump_keeps_its_dirty_ids_and_fences_nothing() {
     // Marked, then taken by a dump the graph's own validation rejects
     // before it writes.
     db.connect().unwrap().query("CREATE (:Second)").unwrap();
-    let next = shared.graph.next_node_id();
-    shared.graph.set_next_node_id(-1);
+    let next = shared.graph_read().next_node_id();
+    shared.graph_read().set_next_node_id(-1);
     assert!(db.checkpoint().is_err());
-    shared.graph.set_next_node_id(next);
+    shared.graph_read().set_next_node_id(next);
     // Nothing is fenced: a commit still lands.
     db.connect().unwrap().query("CREATE (:Third)").unwrap();
     db.checkpoint().unwrap();
@@ -121,10 +121,10 @@ fn a_failed_timed_dump_fences_nothing() {
     let shared = db.shared();
     db.connect().unwrap().query("CREATE (:Second)").unwrap();
     let published = manifest_checkpoint_lsn(dir.path());
-    let next = shared.graph.next_node_id();
-    shared.graph.set_next_node_id(-1);
+    let next = shared.graph_read().next_node_id();
+    shared.graph_read().set_next_node_id(-1);
     timed_checkpoint(&shared);
-    shared.graph.set_next_node_id(next);
+    shared.graph_read().set_next_node_id(next);
     assert_eq!(
         manifest_checkpoint_lsn(dir.path()),
         published,
@@ -186,7 +186,8 @@ fn commit_group_does_not_wait_out_an_in_flight_checkpoint_dump() {
 fn close_segments(db: &Database, count: usize) {
     let shared = db.shared();
     for _ in 0..count {
-        advance_wal(db, shared.graph.commit_ts() + 1);
+        let next_ts = shared.graph_read().commit_ts() + 1;
+        advance_wal(db, next_ts);
         shared.wal.lock().unwrap().rotate().unwrap();
     }
 }

@@ -34,12 +34,23 @@ pub(crate) struct CheckpointState {
 /// the dump itself (ADR-0643).
 pub(crate) struct Publication<'a> {
     _write: RwLockWriteGuard<'a, ()>,
+    cell: crate::shared::CellId,
+}
+
+impl Publication<'_> {
+    /// The id of the cell whose publication lock this holds.
+    pub(crate) fn cell(&self) -> crate::shared::CellId {
+        self.cell
+    }
 }
 
 pub(crate) fn begin_publication(shared: &Shared) -> Result<Publication<'_>> {
     let write = shared.publication.write()?;
     shared.check_healthy()?;
-    Ok(Publication { _write: write })
+    Ok(Publication {
+        _write: write,
+        cell: shared.graph.id(),
+    })
 }
 
 /// Exclusive publication lock for a follow batch apply and data-state publish.
@@ -48,7 +59,10 @@ pub(crate) fn begin_publication(shared: &Shared) -> Result<Publication<'_>> {
 pub(crate) fn begin_follow_apply(shared: &Shared) -> Result<Publication<'_>> {
     let write = shared.publication.write()?;
     shared.check_poisoned()?;
-    Ok(Publication { _write: write })
+    Ok(Publication {
+        _write: write,
+        cell: shared.graph.id(),
+    })
 }
 
 /// Publication lock for a follow reload. The reload thread may already have
@@ -463,22 +477,28 @@ fn pin_dump_and_recycle(shared: &Shared, trigger: Trigger) -> Result<()> {
             rotate_for_mode(&mut wal, shared.resolved.durability_mode)?;
         }
         let (lsn, pin_ts) = wal.checkpoint_pin();
-        (lsn, pin_ts.max(shared.graph.commit_ts()))
+        (lsn, pin_ts.max(shared.graph.get(&publication).commit_ts()))
     };
-    let cut = if dumping {
+    // The pin keeps the engine installed past `publication`'s drop; the cut
+    // borrows the engine from the pin's owner, so it cannot outlive it.
+    let pinned = if dumping {
+        Some(shared.graph.pin_engine(&publication)?)
+    } else {
+        None
+    };
+    let cut = if let Some(pinned) = &pinned {
         // ADR-0120 §5/§6: the checkpoint publishes the store's current
         // ontology document (v4 manifest + object, or the JSON inline field
         // at the ontology encoding); `None` keeps the previous format. It is
         // frozen into the cut with the image, under the same guard, so the
         // dump serves the document of its own cut.
         let ontology = shared.ontology.get();
-        Some((
-            shared.graph.pin_now()?,
+        Some(
             // The rewrite (copy-on-write vs ADR-0183's coalescing) is the
             // trigger's one classification — frozen into the cut with the
             // image, so the dump's whole argument is the cut.
             CheckpointCut::take(
-                &**shared.graph,
+                &**pinned.engine(),
                 lsn,
                 snapshot_ts,
                 ontology.as_deref(),
@@ -489,14 +509,14 @@ fn pin_dump_and_recycle(shared: &Shared, trigger: Trigger) -> Result<()> {
                 // checkpoint can never act on files its admission
                 // never read, whatever a concurrently republished
                 // sidecar records.
-                shared.graph.markdown_exclude().to_vec(),
+                pinned.engine().markdown_exclude().to_vec(),
             )?,
-        ))
+        )
     } else {
         None
     };
     drop(publication);
-    let dumped = if let Some((_pin, cut)) = cut {
+    let dumped = if let Some(cut) = cut {
         // The dump reads rows at the cut's snapshot timestamp from the
         // pinned graph and everything else from its image — the ontology
         // document and the rewrite policy included, frozen in the cut. A
@@ -507,6 +527,9 @@ fn pin_dump_and_recycle(shared: &Shared, trigger: Trigger) -> Result<()> {
     } else {
         false
     };
+    // The dump is done: release the pin before the GC below, which must not
+    // see it as a reader.
+    drop(pinned);
     recycle_and_gc(shared, lsn, dumped)
 }
 
@@ -527,9 +550,15 @@ fn recycle_and_gc(shared: &Shared, lsn: u64, dumped: bool) -> Result<()> {
         let mut wal = shared.wal.lock()?;
         wal.recycle(lsn)?;
     }
+    // The graph is read under the publication read guard (the cell has no
+    // other proof a follower reload cannot replace the engine mid-walk). No
+    // health check: this tail ran unguarded before and must not turn a
+    // published checkpoint into an error.
+    let read = shared.lock_read()?;
+    let graph = shared.graph.get(&read);
     if dumped {
-        shared.graph.note_checkpoint_id_floor();
-        shared.graph.gc_versions();
+        graph.note_checkpoint_id_floor();
+        graph.gc_versions();
     } else {
         // Recycle-only checkpoint on a private `:memory:` store: unpinned commits
         // already reclaimed their own MVCC versions at commit time, so only
@@ -537,10 +566,10 @@ fn recycle_and_gc(shared: &Shared, lsn: u64, dumped: bool) -> Result<()> {
         // garbage. Clear dirty marks when no published snapshot exists so
         // they cannot accumulate across repeated writes.
         if !relate_storage::has_published_snapshot(&shared.store)? {
-            shared.graph.clear_dirty_ids();
+            graph.clear_dirty_ids();
         }
-        if shared.graph.has_pinned_garbage() {
-            shared.graph.gc_versions();
+        if graph.has_pinned_garbage() {
+            graph.gc_versions();
         }
     }
     Ok(())

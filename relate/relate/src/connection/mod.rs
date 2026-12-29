@@ -60,7 +60,16 @@ fn log_logical_bytes(shared: &Shared) {
     if !log_logical_bytes_enabled() {
         return;
     }
-    eprintln!("logical-bytes {}", shared.total_used_bytes());
+    // A diagnostic hook: a handle that refuses a read guard says why on
+    // stderr instead of logging the meter.
+    let read = match shared.read_guard() {
+        Ok(read) => read,
+        Err(error) => {
+            eprintln!("logical-bytes unavailable: {error}");
+            return;
+        }
+    };
+    eprintln!("logical-bytes {}", shared.total_used_bytes(&read));
 }
 
 /// A connection's access mode (ADR-0742): what the plan gate refuses.
@@ -624,11 +633,12 @@ impl Connection {
         kind: PullKind,
         remote_id: &str,
     ) -> Result<Option<i64>> {
-        let _read = self.inner.read_guard()?;
-        let Some(local) = self.inner.graph.pull_identity_get(source, kind, remote_id) else {
+        let read = self.inner.read_guard()?;
+        let graph = self.inner.graph.get(&read);
+        let Some(local) = graph.pull_identity_get(source, kind, remote_id) else {
             return Ok(None);
         };
-        Ok(self.pull_local_alive(kind, local).then_some(local))
+        Ok(self.pull_local_alive(graph, kind, local).then_some(local))
     }
 
     pub(super) fn overlay_scratch(
@@ -637,8 +647,8 @@ impl Connection {
         self.txn.open().map(|txn| &txn.scratch)
     }
 
-    fn pull_local_alive(&self, kind: PullKind, id: i64) -> bool {
-        let view = self.statement_view(&self.inner.graph, self.overlay_scratch());
+    fn pull_local_alive(&self, graph: &crate::engines::LiveQuery, kind: PullKind, id: i64) -> bool {
+        let view = self.statement_view(graph, self.overlay_scratch());
         match kind {
             PullKind::Node => view.node_exists(id),
             PullKind::Rel => view.rel_exists(id),
@@ -654,17 +664,17 @@ impl Connection {
         remote_id: String,
         local_id: i64,
     ) -> Result<()> {
-        // The `GraphCell` deref contract: every read of the cell is under
-        // `read_guard` (or a pin taken while it was held), so a Follow-mode
-        // reload's `replace` cannot swap the graph out from under this
-        // deref.
-        let _read = self.inner.read_guard()?;
+        // Every read of the cell takes a witness: the read guard keeps a
+        // Follow-mode reload's `replace` from swapping the graph out from
+        // under this access.
+        let read = self.inner.read_guard()?;
         // Writes the shared in-memory index outside any transaction: the
         // map is load-scoped metadata (ADR-0158), and pull_lookup filters
         // dead local ids on read (pull_local_alive), so a rolled-back
         // transaction can never be aliased through it.
         self.inner
             .graph
+            .get(&read)
             .pull_identity_put(source, kind, remote_id, local_id);
         Ok(())
     }

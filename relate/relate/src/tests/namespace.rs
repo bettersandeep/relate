@@ -10,7 +10,7 @@ use crate::{Database, Value};
 fn namespace_slots_have_their_namespace_identity() {
     let db = Database::open(":memory:").unwrap();
     let shared = db.shared();
-    assert_eq!(shared.graph.namespace(), Namespace::Neo4j);
+    assert_eq!(shared.graph_read().namespace(), Namespace::Neo4j);
     assert_eq!(shared.system.namespace(), Namespace::System);
 }
 
@@ -64,7 +64,7 @@ fn registered_procedures_are_shared_with_the_system_graph() {
     })
     .unwrap();
     let shared = db.shared();
-    for graph in [&shared.graph, &shared.system] {
+    for graph in [&*shared.graph_read(), &shared.system] {
         assert!(graph.has_procedure("custom.ping"));
     }
 }

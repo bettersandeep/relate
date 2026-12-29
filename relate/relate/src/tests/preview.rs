@@ -30,7 +30,7 @@ fn gate_fails_closed_without_the_opt_in() {
     // `CALL` gate read; open installs it before the bundle is shared, so
     // there is no second copy to compare against.
     let read = db.inner.read_guard().unwrap();
-    let preview = db.inner.graph.preview();
+    let preview = db.inner.graph.get(&read).preview();
     drop(read);
     assert_eq!(preview, PreviewFeatures::none());
     for feature in PREVIEW_FEATURES {

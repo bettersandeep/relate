@@ -98,7 +98,7 @@ impl Connection {
         // the plan's own admission above.
         let _read = self.inner.read_guard()?;
         let view = self.notification_view(&_read, facts);
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, params);
+        let stats = crate::stats::GraphPatternStats::new(self.inner.graph.get(&_read), params);
         let timing = || {
             // LABS-1120: the EXPLAIN path carves nothing out of its
             // execute-equivalent stage — the render IS the result
@@ -236,7 +236,7 @@ impl Connection {
             Ok(statement) => statement,
             Err(_) => return result,
         };
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, params);
+        let stats = crate::stats::GraphPatternStats::new(self.inner.graph.get(&_read), params);
         explain::profile_result(
             facts.logical,
             metrics,

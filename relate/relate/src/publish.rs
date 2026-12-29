@@ -283,9 +283,10 @@ fn fail_after_create(
 /// was created with (ADR-0163) — the requested override or, absent one, the
 /// source's codec.
 pub(crate) fn publish_cut(source: &Database, dest: &relate_storage::StoreTarget) -> Result<()> {
-    let _guard = source.inner.read_guard()?;
+    let guard = source.inner.read_guard()?;
+    let graph = source.inner.graph.get(&guard);
     let lsn = source.inner.wal.lock()?.lsn;
-    let snapshot_ts = source.inner.graph.commit_ts();
+    let snapshot_ts = graph.commit_ts();
     // ADR-0719: the clone carries the source's committed files — the
     // config file's exact bytes, read once here at the cut and validated
     // (an invalid edit refuses the clone).
@@ -306,7 +307,7 @@ pub(crate) fn publish_cut(source: &Database, dest: &relate_storage::StoreTarget)
     // document; the destination checkpoint publishes it in `dest`'s codec.
     checkpoint_at(
         dest,
-        &**source.inner.graph,
+        &**graph,
         lsn,
         snapshot_ts,
         source.inner.ontology.get().as_deref(),

@@ -45,28 +45,26 @@ impl Connection {
         // when no consult asked for statistics.
         let admit = || -> crate::Result<_> {
             let _read = self.inner.read_guard()?;
-            let target: &crate::engines::LiveQuery = &self.inner.graph;
-            let graph: &relate_executor::Graph = target;
+            let graph: &relate_executor::Graph = self.inner.graph.get(&_read);
             if !graph.has_pending_key_stats() {
                 self.inner
                     .has_pending_key_stats
                     .store(false, Ordering::Release);
                 return Ok(None);
             }
-            let pin = target.pin_now()?;
-            Ok(Some((target, pin)))
+            Ok(Some(self.inner.graph.pin_engine(&_read)?))
         };
-        let Ok(Some((target, pin))) = admit() else {
+        let Ok(Some(pinned)) = admit() else {
             return;
         };
-        let graph: &relate_executor::Graph = target;
+        let graph: &relate_executor::Graph = pinned.engine();
         graph.build_pending_key_stats(LABELS_PER_STATEMENT, || !token.is_cancelled());
         if !graph.has_pending_key_stats() {
             self.inner
                 .has_pending_key_stats
                 .store(false, Ordering::Release);
         }
-        drop(pin);
+        drop(pinned);
     }
 }
 
@@ -88,7 +86,7 @@ mod tests {
     /// an unmeasured label records the build request, as the planner's does.
     fn measured(conn: &Connection, label: &str) -> bool {
         let _read = conn.inner.read_guard().unwrap();
-        let target: &crate::engines::LiveQuery = &conn.inner.graph;
+        let target: &crate::engines::LiveQuery = &conn.inner.graph_read();
         let graph: &relate_executor::Graph = target;
         let params = BTreeMap::new();
         let stats = crate::stats::GraphPatternStats::new(graph, &params);

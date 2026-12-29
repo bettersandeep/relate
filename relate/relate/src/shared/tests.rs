@@ -215,11 +215,62 @@ fn a_negative_graph_counter_refuses_the_allocator_advance() {
     let db = Database::open(":memory:").unwrap();
     let shared = db.shared();
     let next_node_id = shared.next_node_id.load(Ordering::Relaxed);
-    let next = shared.graph.next_node_id();
-    shared.graph.set_next_node_id(-1);
-    let err = shared.advance_allocators().unwrap_err();
-    shared.graph.set_next_node_id(next);
+    let next = shared.graph_read().next_node_id();
+    shared.graph_read().set_next_node_id(-1);
+    let err = shared
+        .advance_allocators(&shared.diagnostic_read_guard())
+        .unwrap_err();
+    shared.graph_read().set_next_node_id(next);
     assert!(matches!(err, Error::Internal(_)), "{err}");
     assert_eq!(shared.next_node_id.load(Ordering::Relaxed), next_node_id);
-    assert!(shared.advance_allocators().is_ok());
+    assert!(shared
+        .advance_allocators(&shared.diagnostic_read_guard())
+        .is_ok());
+}
+
+/// A snapshot pin of the `system` slot is not a witness for the `neo4j`
+/// cell: the cell refuses it instead of trusting the type.
+#[test]
+#[should_panic(expected = "snapshot pin of another graph")]
+fn a_system_slot_pin_is_refused_as_a_witness_for_the_cell() {
+    let db = Database::open(":memory:").unwrap();
+    let shared = db.shared();
+    let pin = shared.system.pin_now().unwrap();
+    let _ = shared.graph.get(&pin);
+}
+
+/// A detached pin of the `system` slot cannot be released or reattached
+/// through the `neo4j` cell.
+#[test]
+#[should_panic(expected = "snapshot pin of another graph")]
+fn a_system_slot_detached_pin_is_refused_by_the_cell() {
+    let db = Database::open(":memory:").unwrap();
+    let shared = db.shared();
+    let detached = shared.system.pin_now().unwrap().detach();
+    shared.graph.release_pin(detached);
+}
+
+/// A publication guard of one cell does not witness another cell.
+#[test]
+#[should_panic(expected = "publication guard of another cell")]
+fn a_publication_guard_of_another_cell_is_refused() {
+    let db = Database::open(":memory:").unwrap();
+    let shared = db.shared();
+    let other = super::GraphCell::new(relate_executor::Graph::default());
+    let read = shared.diagnostic_read_guard();
+    let _ = other.get(&read);
+}
+
+/// The witnesses of the cell's own store are accepted: its read guard, its
+/// pin, and the detached token of that pin.
+#[test]
+fn the_cells_own_witnesses_are_accepted() {
+    let db = Database::open(":memory:").unwrap();
+    let shared = db.shared();
+    let read = shared.diagnostic_read_guard();
+    let pin = shared.graph.pin_now(&read).unwrap();
+    let _ = shared.graph.get(&pin).commit_ts();
+    let detached = pin.detach();
+    let _ = shared.graph.get(&detached).commit_ts();
+    drop(shared.graph.reattach_pin(detached));
 }

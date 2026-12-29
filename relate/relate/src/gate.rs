@@ -179,6 +179,7 @@ impl Connection {
         let read = self.inner.read_guard()?;
         let stamps = crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read);
         let (logical, _, stamp, _) = self.plan_and_classify_under_guard(
+            &read,
             query,
             params,
             crate::stats::ValuePricing::FromValues,
@@ -199,6 +200,7 @@ impl Connection {
     /// both phases.
     pub(crate) fn plan_and_classify_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         query: Query,
         params: &BTreeMap<String, Value>,
         pricing: crate::stats::ValuePricing,
@@ -206,9 +208,9 @@ impl Connection {
     ) -> Result<(LogicalPlan, Option<u64>, ResultStamp, CachedGateFacts)> {
         let _auto = relate_core::AutoLiteralGuard::install(params);
         let (logical, key_stats_epoch) =
-            self.plan_stamped_with_active_auto_literals(query, params, pricing, safe_mode)?;
+            self.plan_stamped_with_active_auto_literals(read, query, params, pricing, safe_mode)?;
         let (stamp, facts) =
-            self.gates_classify_compiling_with_active_auto_literals(&logical, params)?;
+            self.gates_classify_compiling_with_active_auto_literals(read, &logical, params)?;
         Ok((logical, key_stats_epoch, stamp, facts))
     }
 
@@ -220,10 +222,11 @@ impl Connection {
     /// (ADR-0218) every plan read site builds — see GraphPatternStats::new.
     pub(crate) fn plan_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         query: Query,
         params: &BTreeMap<String, Value>,
     ) -> Result<LogicalPlan> {
-        self.plan_stamped_under_guard(query, params, crate::stats::ValuePricing::FromValues)
+        self.plan_stamped_under_guard(read, query, params, crate::stats::ValuePricing::FromValues)
             .map(|(plan, _)| plan)
     }
 
@@ -236,6 +239,7 @@ impl Connection {
     /// epoch past the stamp, so the entry replans once, never the reverse.
     pub(crate) fn plan_stamped_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         query: Query,
         params: &BTreeMap<String, Value>,
         pricing: crate::stats::ValuePricing,
@@ -243,21 +247,22 @@ impl Connection {
         // Same bound-literal window the parameterized parse uses, so a
         // float slice bound fails here the way the original literal does.
         let _auto = relate_core::AutoLiteralGuard::install(params);
-        self.plan_stamped_with_active_auto_literals(query, params, pricing, false)
+        self.plan_stamped_with_active_auto_literals(read, query, params, pricing, false)
     }
 
     fn plan_stamped_with_active_auto_literals(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         query: Query,
         params: &BTreeMap<String, Value>,
         pricing: crate::stats::ValuePricing,
         safe_mode: bool,
     ) -> Result<(LogicalPlan, Option<u64>)> {
-        let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
-        let stats =
-            crate::stats::GraphPatternStats::new(&self.inner.graph, params).with_pricing(pricing);
-        // Deref-coerced down to the store's `Graph`, the token resolver.
-        let graph: &relate_executor::Graph = &self.inner.graph;
+        let mut is_write_proc = |name: &str| call_is_write(self.inner.graph.get(read), name);
+        let stats = crate::stats::GraphPatternStats::new(self.inner.graph.get(read), params)
+            .with_pricing(pricing);
+        // The store's `Graph`, the token resolver.
+        let graph: &relate_executor::Graph = self.inner.graph.get(read);
         let epoch = graph.key_stats_epoch();
         #[cfg(test)]
         self.consult_key_stats_for_test(&stats);
@@ -289,12 +294,13 @@ impl Connection {
     /// capture, so no commit can publish between them.
     pub(crate) fn footprint_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         plan: &LogicalPlan,
         params: &BTreeMap<String, Value>,
         pricing: crate::stats::ValuePricing,
     ) -> crate::plan_footprint::PlanFootprint {
-        let stats =
-            crate::stats::GraphPatternStats::new(&self.inner.graph, params).with_pricing(pricing);
+        let stats = crate::stats::GraphPatternStats::new(self.inner.graph.get(read), params)
+            .with_pricing(pricing);
         crate::plan_footprint::plan_footprint(plan, &stats)
     }
 
@@ -306,10 +312,11 @@ impl Connection {
     /// extracted `$__AUTO_*__` values.
     pub(crate) fn gates_classify_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         logical: &LogicalPlan,
         params: &BTreeMap<String, Value>,
     ) -> Result<ResultStamp> {
-        self.gates_classify_compiling_under_guard(logical, params)
+        self.gates_classify_compiling_under_guard(read, logical, params)
             .map(|(stamp, _)| stamp)
     }
 
@@ -317,15 +324,17 @@ impl Connection {
     /// the [`ResultStamp`] and the plan-intrinsic [`CachedGateFacts`].
     pub(crate) fn gates_classify_compiling_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         logical: &LogicalPlan,
         params: &BTreeMap<String, Value>,
     ) -> Result<(ResultStamp, CachedGateFacts)> {
         let _auto = relate_core::AutoLiteralGuard::install(params);
-        self.gates_classify_compiling_with_active_auto_literals(logical, params)
+        self.gates_classify_compiling_with_active_auto_literals(read, logical, params)
     }
 
     fn gates_classify_compiling_with_active_auto_literals(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         logical: &LogicalPlan,
         params: &BTreeMap<String, Value>,
     ) -> Result<(ResultStamp, CachedGateFacts)> {
@@ -337,14 +346,14 @@ impl Connection {
         // validation and every later gate (see `preview_gate_error`), so a
         // disabled `db.ontology.*` call reports the authored preview error
         // even when it is also malformed.
-        passes(self.preview_gate_error(&call_names))?;
+        passes(self.preview_gate_error(read, &call_names))?;
         // ADR-0116 §3: `USE` routes the statement; the planner resolved
         // the target eagerly, so the resolved target picks the graph and
         // the namespace rules it runs under. Derived once here — the one
         // spelling every namespace-consuming gate below takes as input
         // (the §4 gates, the ontology gates and the stamp).
         let namespace = self.routed_namespace(logical);
-        validate_calls(&self.inner.graph, logical, params)?;
+        validate_calls(self.inner.graph.get(read), logical, params)?;
         // Every builtin call resolves against the executor's registry
         // here, not first when a row evaluates it: a call the statement
         // never evaluates is refused like one it does.
@@ -361,14 +370,14 @@ impl Connection {
         self.run_namespace_gates(logical, namespace)?;
         // ADR-0121/ADR-0227: the ontology-procedure gates run after the §4
         // namespace gates; the ontology target text fires on `system`.
-        passes(self.ontology_gate_error(logical, namespace, &call_names))?;
+        passes(self.ontology_gate_error(read, logical, namespace, &call_names))?;
         // ADR-0162: the query type is plan-based and total, classified
         // under the same read guard, so EXPLAIN/PROFILE report the
         // wrapped statement's type without executing it. The predicate
         // reads the store's live procedure registry, so a re-registered
         // procedure re-classifies a cached plan's statement on its next
         // run — the metadata is per statement, never cached.
-        let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
+        let mut is_write_proc = |name: &str| call_is_write(self.inner.graph.get(read), name);
         let qtype = query_type_under_guard(logical, &mut is_write_proc);
         let ontology_schema_update = call_names
             .ontology
@@ -406,6 +415,7 @@ impl Connection {
     /// always run live.
     pub(crate) fn gates_classify_cached_under_guard(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         logical: &LogicalPlan,
         params: &BTreeMap<String, Value>,
         facts: CachedGateFacts,
@@ -415,7 +425,7 @@ impl Connection {
             statement_writes,
         } = facts
         else {
-            return self.gates_classify_under_guard(logical, params);
+            return self.gates_classify_under_guard(read, logical, params);
         };
         let namespace = self.routed_namespace(logical);
         if self.in_transaction() && has_in_transactions {
@@ -428,7 +438,7 @@ impl Connection {
         // callers and any future write caching: a literal-dependent dead
         // write is typed from this run's params, never its template's.
         let qtype = if statement_writes {
-            let mut is_write_proc = |name: &str| call_is_write(&self.inner.graph, name);
+            let mut is_write_proc = |name: &str| call_is_write(self.inner.graph.get(read), name);
             query_type(logical, params, &mut is_write_proc)
         } else {
             QueryType::Read
@@ -576,8 +586,8 @@ impl Connection {
         query: Query,
         params: &BTreeMap<String, Value>,
     ) -> Option<Error> {
-        let _read = self.inner.read_guard().ok()?;
-        let logical = self.plan_under_guard(query, params).ok()?;
+        let read = self.inner.read_guard().ok()?;
+        let logical = self.plan_under_guard(&read, query, params).ok()?;
         let namespace = self.routed_namespace(&logical);
         if !plan_mutates_store(&logical) {
             return None;
@@ -620,8 +630,12 @@ impl Connection {
     /// namespace/ontology gates, the ADR-0378 position: a disabled
     /// `db.ontology.*` call reports the authored preview error even when it
     /// is also malformed.
-    fn preview_gate_error(&self, calls: &PlanCallNames) -> Option<Error> {
-        let preview = self.inner.graph.preview();
+    fn preview_gate_error(
+        &self,
+        read: &crate::shared::ReadGuard<'_>,
+        calls: &PlanCallNames,
+    ) -> Option<Error> {
+        let preview = self.inner.graph.get(read).preview();
         calls.all.iter().find_map(|name| {
             relate_executor::procedure_preview_feature(name)
                 .and_then(|feature| preview.require(feature).err())
@@ -679,10 +693,10 @@ mod tests {
         params: &BTreeMap<String, Value>,
     ) -> (LogicalPlan, ResultStamp, CachedGateFacts) {
         let query = relate_front::parse_and_lower(cypher).unwrap();
-        let _read = conn.inner.read_guard().unwrap();
-        let plan = conn.plan_under_guard(query, params).unwrap();
+        let read = conn.inner.read_guard().unwrap();
+        let plan = conn.plan_under_guard(&read, query, params).unwrap();
         let (stamp, facts) = conn
-            .gates_classify_compiling_under_guard(&plan, params)
+            .gates_classify_compiling_under_guard(&read, &plan, params)
             .unwrap();
         (plan, stamp, facts)
     }
@@ -707,7 +721,12 @@ mod tests {
             (3, 3, QueryType::Write),
         ] {
             let stamp = conn
-                .gates_classify_cached_under_guard(&plan, &literals(a, b), facts)
+                .gates_classify_cached_under_guard(
+                    &conn.inner.read_guard().unwrap(),
+                    &plan,
+                    &literals(a, b),
+                    facts,
+                )
                 .unwrap();
             assert_eq!(stamp.qtype, want, "{a} = {b}");
         }
@@ -729,7 +748,12 @@ mod tests {
             }
         );
         let cached_read_stamp = conn
-            .gates_classify_cached_under_guard(&read_plan, &params, read_facts)
+            .gates_classify_cached_under_guard(
+                &conn.inner.read_guard().unwrap(),
+                &read_plan,
+                &params,
+                read_facts,
+            )
             .unwrap();
         assert_eq!(cached_read_stamp, read_stamp);
         assert_eq!(cached_read_stamp.qtype, QueryType::Read);
@@ -747,7 +771,12 @@ mod tests {
             }
         );
         let cached_write_stamp = conn
-            .gates_classify_cached_under_guard(&write_plan, &params, write_facts)
+            .gates_classify_cached_under_guard(
+                &conn.inner.read_guard().unwrap(),
+                &write_plan,
+                &params,
+                write_facts,
+            )
             .unwrap();
         assert_eq!(cached_write_stamp, write_stamp);
         assert_eq!(cached_write_stamp.qtype, QueryType::Write);
@@ -759,7 +788,12 @@ mod tests {
             compile_plan(&conn, "USE system SHOW DATABASES", &BTreeMap::new());
         assert!(matches!(use_facts, CachedGateFacts::CallFree { .. }));
         let cached_use_stamp = conn
-            .gates_classify_cached_under_guard(&use_plan, &params, use_facts)
+            .gates_classify_cached_under_guard(
+                &conn.inner.read_guard().unwrap(),
+                &use_plan,
+                &params,
+                use_facts,
+            )
             .unwrap();
         assert_eq!(cached_use_stamp, use_stamp);
         assert_eq!(cached_use_stamp.namespace, ListedNamespace::System);
@@ -767,10 +801,15 @@ mod tests {
         // 4. ReadOnly access mode refusal
         conn.set_access_mode(AccessMode::Read);
         let uncached_err = conn
-            .gates_classify_under_guard(&write_plan, &params)
+            .gates_classify_under_guard(&conn.inner.read_guard().unwrap(), &write_plan, &params)
             .unwrap_err();
         let cached_err = conn
-            .gates_classify_cached_under_guard(&write_plan, &params, write_facts)
+            .gates_classify_cached_under_guard(
+                &conn.inner.read_guard().unwrap(),
+                &write_plan,
+                &params,
+                write_facts,
+            )
             .unwrap_err();
         assert_eq!(uncached_err.to_string(), cached_err.to_string());
         conn.set_access_mode(AccessMode::Write);
@@ -782,10 +821,15 @@ mod tests {
             .unwrap()
             .record_statement_class(MixClass::OntologySchema);
         let uncached_mix_err = conn
-            .gates_classify_under_guard(&write_plan, &params)
+            .gates_classify_under_guard(&conn.inner.read_guard().unwrap(), &write_plan, &params)
             .unwrap_err();
         let cached_mix_err = conn
-            .gates_classify_cached_under_guard(&write_plan, &params, write_facts)
+            .gates_classify_cached_under_guard(
+                &conn.inner.read_guard().unwrap(),
+                &write_plan,
+                &params,
+                write_facts,
+            )
             .unwrap_err();
         assert_eq!(uncached_mix_err.to_string(), cached_mix_err.to_string());
         assert_eq!(
@@ -821,7 +865,12 @@ mod tests {
         // and delegates live to `gates_classify_under_guard`, reflecting the new procedure
         // classification (ADR-0162).
         let stamp2 = conn
-            .gates_classify_cached_under_guard(&plan, &params, facts)
+            .gates_classify_cached_under_guard(
+                &conn.inner.read_guard().unwrap(),
+                &plan,
+                &params,
+                facts,
+            )
             .unwrap();
         assert_eq!(stamp2.qtype, QueryType::ReadWrite);
         assert_ne!(stamp1.qtype, stamp2.qtype);

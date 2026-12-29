@@ -32,7 +32,7 @@ fn admitted_read_does_not_block_wal_barrier_and_keeps_its_snapshot() {
     let written = rx.recv_timeout(Duration::from_secs(30));
     if written.is_ok() {
         // Force version reclamation while the admitted read still owns its pin.
-        db.inner.graph.gc_versions();
+        db.inner.graph_read().gc_versions();
     }
     // Release even when the assertion below fails, so a broken lock scope
     // cannot strand the query worker while the test is unwinding.
@@ -83,7 +83,7 @@ fn admitted_show_uses_schema_before_concurrent_commit() {
         let commit = std::thread::spawn(move || tx.send(writer.query(new_ddl)).unwrap());
         let written = rx.recv_timeout(Duration::from_secs(30));
         if written.is_ok() {
-            db.inner.graph.gc_versions();
+            db.inner.graph_read().gc_versions();
         }
         pause.release.wait();
         written

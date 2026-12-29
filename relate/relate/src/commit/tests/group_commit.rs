@@ -118,7 +118,7 @@ fn applicability_preflight_completes_all_waiters_in_batch() {
     let res = flush_group(&shared, batch);
     assert!(res.is_err(), "the bad CreateRel must fail preflight");
     assert_eq!(shared.wal.lock().unwrap().lsn, 0);
-    assert!(shared.graph.all_node_ids().is_empty());
+    assert!(shared.graph_read().all_node_ids().is_empty());
 
     // Every waiter's result slot must be filled (no hang on `wait()`).
     for (i, w) in waiters.iter().enumerate() {
@@ -192,11 +192,11 @@ fn oversized_commit_is_refused_at_admission_and_leaves_wal_and_graph_intact_afte
     assert!(error.to_string().contains("1 MB"), "{error}");
     assert_eq!(shared.wal.lock().unwrap().lsn, 1);
     assert_eq!(std::fs::read(&wal_file).unwrap(), before);
-    assert_eq!(shared.graph.all_node_ids().len(), 1);
+    assert_eq!(shared.graph_read().all_node_ids().len(), 1);
     drop(shared);
     db.leak_without_checkpoint();
     let reopened = Database::open(path.to_str().unwrap()).unwrap();
-    assert_eq!(reopened.inner.graph.all_node_ids().len(), 1);
+    assert_eq!(reopened.inner.graph_read().all_node_ids().len(), 1);
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn two_valid_candidates_share_exactly_one_barrier_and_keep_order() {
             .collect::<Vec<_>>(),
         [1, 2]
     );
-    assert_eq!(shared.graph.all_node_ids(), [0, 1]);
+    assert_eq!(shared.graph_read().all_node_ids(), [0, 1]);
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn group_and_replica_share_safe_horizon_allocators_and_checkpoint_pin() {
         }
         assert_eq!(shared.safe_lsn.load(Ordering::Acquire), 1);
         assert_eq!(shared.safe_ts.load(Ordering::Acquire), 7);
-        assert_eq!(shared.graph.commit_ts(), 7);
+        assert_eq!(shared.graph_read().commit_ts(), 7);
         assert!(shared.next_node_id.load(Ordering::Relaxed) >= 2);
         assert!(shared.next_rel_id.load(Ordering::Relaxed) >= 1);
         assert!(shared.next_txn_id.load(Ordering::Relaxed) >= 8);
@@ -298,12 +298,15 @@ fn batch_commit_returns_its_own_assigned_commit_ts() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path().to_str().unwrap()).unwrap();
     let shared = db.shared();
-    let pin = shared.graph.pin_now().unwrap();
+    let pin = shared
+        .graph
+        .pin_now(&shared.diagnostic_read_guard())
+        .unwrap();
     let sink = GroupBatchCommit::new(Arc::clone(&shared), pin.handle());
     let ts1 = sink
         .commit(AdmittedRedo::unchecked(vec![node_op(0)]), 0)
         .unwrap();
-    assert_eq!(ts1, shared.graph.commit_ts());
+    assert_eq!(ts1, shared.graph_read().commit_ts());
     // A foreign commit in between must not leak into the next batch's
     // returned timestamp base: the sink returns what ITS slot was
     // assigned, whatever the clock reads afterwards.
@@ -311,8 +314,8 @@ fn batch_commit_returns_its_own_assigned_commit_ts() {
         .commit(AdmittedRedo::unchecked(vec![node_op(1)]), ts1)
         .unwrap();
     assert_eq!(ts2, ts1 + 1);
-    assert_eq!(ts2, shared.graph.commit_ts());
-    assert_eq!(shared.graph.all_node_ids(), [0, 1]);
+    assert_eq!(ts2, shared.graph_read().commit_ts());
+    assert_eq!(shared.graph_read().all_node_ids(), [0, 1]);
 }
 
 /// ADR-0439's group overlay is wired where the commit loop merges a checked
@@ -338,7 +341,7 @@ fn group_overlay_hold_from_an_earlier_slot_rejects_a_later_duplicate() {
     // Both statements pin before either commits: the shared snapshot is the
     // state the constraint was installed at, so only the group admission can
     // separate the two introductions.
-    let snapshot_ts = shared.graph.commit_ts();
+    let snapshot_ts = shared.graph_read().commit_ts();
     // The constraint's own DDL record already owns an LSN; the group adds at
     // most one more.
     let lsn_before = shared.wal.lock().unwrap().lsn;
@@ -372,7 +375,7 @@ fn group_overlay_hold_from_an_earlier_slot_rejects_a_later_duplicate() {
     );
     // Only the accepted record reached the WAL and the graph.
     assert_eq!(shared.wal.lock().unwrap().lsn, lsn_before + 1);
-    assert_eq!(shared.graph.all_node_ids(), [0]);
+    assert_eq!(shared.graph_read().all_node_ids(), [0]);
     assert_eq!(count(&db, "MATCH (n:Person) RETURN count(n)"), 1);
 }
 
@@ -400,7 +403,7 @@ fn group_charges_a_span_rung_once_not_once_per_mate() {
         properties: relate_core::PropertyMap::share(BTreeMap::new()),
     };
     let (db, shared) = bounded_crossing_store(vec![node_op(0), node_op(1)], rel(60_000));
-    let snapshot = shared.graph.commit_ts();
+    let snapshot = shared.graph_read().commit_ts();
     let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
     let batch: Vec<_> = [rel(60_000), rel(60_001)]
         .into_iter()
@@ -422,7 +425,7 @@ fn group_charges_a_span_rung_once_not_once_per_mate() {
     // placing inside the rung that refused write would have reserved is
     // refused too, because it re-charges from the committed span instead
     // of riding a phantom reservation.
-    let snapshot = shared.graph.commit_ts();
+    let snapshot = shared.graph_read().commit_ts();
     let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
     let batch: Vec<_> = [rel(200_000), rel(190_000)]
         .into_iter()
@@ -470,7 +473,7 @@ fn group_charges_an_adjacency_rung_once_not_once_per_mate() {
         node_op(200_000),
     ];
     let (db, shared) = bounded_crossing_store(base_ops, rel(0, 60_000));
-    let snapshot = shared.graph.commit_ts();
+    let snapshot = shared.graph_read().commit_ts();
     let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
     let batch: Vec<_> = [rel(0, 60_000), rel(1, 60_001)]
         .into_iter()
@@ -490,7 +493,7 @@ fn group_charges_an_adjacency_rung_once_not_once_per_mate() {
     // leaves no phantom rung: the mate re-charges from the committed span
     // instead of riding the refused write's reservation, so it is refused
     // too.
-    let snapshot = shared.graph.commit_ts();
+    let snapshot = shared.graph_read().commit_ts();
     let waiters: Vec<_> = (0..2).map(|_| CommitWaiter::new()).collect();
     let batch: Vec<_> = [rel(2, 200_000), rel(3, 190_000)]
         .into_iter()
@@ -515,7 +518,7 @@ fn call_in_transactions_reclaims_removed_labels_and_deletes_between_batches() {
     let mut conn = db.connect().unwrap();
     conn.query("UNWIND range(1, 200) AS i CREATE (:S:Open {i: i})")
         .unwrap();
-    assert_eq!(db.shared().graph.label_count("Open"), 200);
+    assert_eq!(db.shared().graph_read().label_count("Open"), 200);
 
     let res = conn
         .query(
@@ -530,9 +533,9 @@ fn call_in_transactions_reclaims_removed_labels_and_deletes_between_batches() {
     assert_eq!(res.rows.len(), 1);
     assert_eq!(res.rows[0][0], Value::Int(20));
     assert_eq!(res.rows[0][1], Value::Int(19));
-    assert_eq!(db.shared().graph.label_count("Open"), 0);
+    assert_eq!(db.shared().graph_read().label_count("Open"), 0);
 
-    assert_eq!(db.shared().graph.label_count("S"), 200);
+    assert_eq!(db.shared().graph_read().label_count("S"), 200);
     let del = conn
         .query(
             "UNWIND range(1, 10) AS round CALL (round) { \
@@ -543,7 +546,7 @@ fn call_in_transactions_reclaims_removed_labels_and_deletes_between_batches() {
         )
         .unwrap();
     assert_eq!(del.rows[0][0], Value::Int(10));
-    assert_eq!(db.shared().graph.label_count("S"), 0);
+    assert_eq!(db.shared().graph_read().label_count("S"), 0);
 }
 
 #[test]
@@ -580,9 +583,9 @@ fn call_in_transactions_respects_concurrent_explicit_txn_pin() {
             .rows[0][0],
         Value::Int(50)
     );
-    assert_eq!(db.shared().graph.label_count("Open"), 50);
+    assert_eq!(db.shared().graph_read().label_count("Open"), 50);
 
     reader.rollback().unwrap();
     writer.query("CREATE (:After)").unwrap();
-    assert_eq!(db.shared().graph.label_count("Open"), 0);
+    assert_eq!(db.shared().graph_read().label_count("Open"), 0);
 }

@@ -29,7 +29,7 @@ enum FaultPoint {
 }
 
 #[cfg(test)]
-fn inject_fault(shared: &Shared, point: FaultPoint) -> Result<()> {
+fn inject_fault(shared: &Shared, publication: &Publication<'_>, point: FaultPoint) -> Result<()> {
     use std::sync::atomic::Ordering;
     match point {
         FaultPoint::AfterAppend => {
@@ -42,7 +42,7 @@ fn inject_fault(shared: &Shared, point: FaultPoint) -> Result<()> {
                 // Simulate an unexpected graph change after validation: the
                 // actual apply_redo call below must fail and take the real
                 // poison branch.
-                shared.graph.apply_redo(vec![], first_ts)?;
+                shared.graph.get(publication).apply_redo(vec![], first_ts)?;
             }
         }
     }
@@ -50,7 +50,11 @@ fn inject_fault(shared: &Shared, point: FaultPoint) -> Result<()> {
 }
 
 #[cfg(not(test))]
-fn inject_fault(_shared: &Shared, _point: FaultPoint) -> Result<()> {
+fn inject_fault(
+    _shared: &Shared,
+    _publication: &Publication<'_>,
+    _point: FaultPoint,
+) -> Result<()> {
     Ok(())
 }
 
@@ -86,9 +90,12 @@ pub(super) fn commit_preflighted(
         });
         accepted.push(record);
     }
-    shared.graph.validate_redo_group_applicability(
-        accepted.iter().map(|a| (a.ops.as_slice(), a.commit_ts)),
-    )?;
+    shared
+        .graph
+        .get(&publication)
+        .validate_redo_group_applicability(
+            accepted.iter().map(|a| (a.ops.as_slice(), a.commit_ts)),
+        )?;
 
     // ADR-0120 §2/§3: the group's store-level ontology outcome (the last
     // ontology op wins), scanned BEFORE the first append. Nothing is
@@ -114,7 +121,7 @@ pub(super) fn commit_preflighted(
     for (record, written) in accepted.iter_mut().zip(appended) {
         record.timing.encode_write_ns = written.encode_write_ns;
     }
-    inject_fault(shared, FaultPoint::AfterAppend)?;
+    inject_fault(shared, &publication, FaultPoint::AfterAppend)?;
 
     // Full durability barriers once for the accepted group. Relaxed modes
     // acknowledge after apply: EverySecond's worker barriers the dirty WAL,
@@ -127,7 +134,7 @@ pub(super) fn commit_preflighted(
     } else {
         0
     };
-    inject_fault(shared, FaultPoint::AfterSync(first_ts))?;
+    inject_fault(shared, &publication, FaultPoint::AfterSync(first_ts))?;
     for a in accepted.iter_mut() {
         let t_apply = timing.mark();
         // `apply_redo_preflighted` consumes the ops: the WAL already encoded
@@ -137,6 +144,7 @@ pub(super) fn commit_preflighted(
         let ops = std::mem::take(&mut a.ops);
         shared
             .graph
+            .get(&publication)
             .apply_redo_preflighted(ops, a.commit_ts, a.pin)
             .map_err(|cause| shared.poison(&cause))?;
         timing.record(a.timing, sync_ns, t_apply);

@@ -261,7 +261,8 @@ pub(super) fn flush_group(shared: &Arc<Shared>, batch: Vec<CommitSlot>) -> Resul
         let publication = begin_commit_publication(shared)?;
         let wal = lock_wal_checked(shared)?;
         let batch_start = Instant::now();
-        let records = admission::admit_group(shared, batch, &mut waiters, batch_start);
+        let records =
+            admission::admit_group(shared, &publication, batch, &mut waiters, batch_start);
         let timing = TimingSink::new(shared.timing_on.load(Ordering::Relaxed), records.len());
         commit_preflighted(shared, wal, records, publication, timing)
             .map(|committed| committed.timing)

@@ -5,7 +5,7 @@ use relate_core::atomic64::AtomicU64;
 #[cfg(not(target_arch = "wasm32"))]
 use relate_storage::WriterLease;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 
 use relate_core::{ce_messages, Namespace};
@@ -22,62 +22,9 @@ use crate::plan_cache;
 use crate::token_changes;
 use crate::{ontology, Error, Result};
 
-/// The publication guard `Shared::read_guard` hands out — named so a
-/// caller can take it as a parameter (the ADR-0137 guard-or-live-pin
-/// precondition, made structural at the call sites that need it).
-pub(crate) type ReadGuard<'a> = RwLockReadGuard<'a, ()>;
-
-/// A live snapshot pin paired with the publication read guard and target
-/// graph it was derived under (ADR-0137).
-pub(crate) struct Pinned<'a> {
-    pub(crate) guard: ReadGuard<'a>,
-    pub(crate) target: &'a crate::engines::LiveQuery,
-    pub(crate) pin: relate_executor::SnapshotPin<'a>,
-}
-
-/// The query engine behind a cell so a follower can replace it while
-/// holding the exclusive publication lock (ADR-0137). Reads use
-/// [`std::ops::Deref`] to the engine, which itself derefs to the graph.
-///
-/// `deref` is only used under `read_guard` or a snapshot pin taken while
-/// that guard was held. A pin outlives `read_guard`, and the reference from
-/// `deref` may outlive the guard for as long as the pin keeps this cell
-/// from being replaced.
-pub(crate) struct GraphCell(std::cell::UnsafeCell<LiveQuery>);
-
-impl GraphCell {
-    pub(crate) fn new(graph: Graph) -> Self {
-        Self(std::cell::UnsafeCell::new(engines::in_memory(graph)))
-    }
-
-    /// Replace the live engine. Caller holds the exclusive publication lock
-    /// and `snapshot_pinned()` is false: the write lock alone is not
-    /// enough, because a pin outlives `read_guard`.
-    fn replace(&self, graph: Graph) {
-        // SAFETY: the exclusive publication lock is held and
-        // `snapshot_pinned()` is false, so no `read_guard`, live pin, or
-        // `apply_redo` can observe this write.
-        unsafe { *self.0.get() = engines::in_memory(graph) };
-    }
-}
-
-impl std::ops::Deref for GraphCell {
-    type Target = LiveQuery;
-
-    fn deref(&self) -> &LiveQuery {
-        // SAFETY: callers use `deref` only under `read_guard` or a live
-        // snapshot pin. `replace` waits until `snapshot_pinned()` is false
-        // and holds the publication write lock, which excludes both, so
-        // this reference stays on the installed engine.
-        unsafe { &*self.0.get() }
-    }
-}
-
-// SAFETY: the engine is Sync (it holds a `Graph`, which is Sync). The cell
-// is written only by `replace`, which requires the exclusive publication
-// lock and `snapshot_pinned() == false`. That excludes every `deref` under
-// `read_guard` or a live pin.
-unsafe impl Sync for GraphCell {}
+#[cfg(test)]
+pub(crate) use cell::GraphRead;
+pub(crate) use cell::{CellId, CellWitness, GraphCell, PinTarget, Pinned, PinnedEngine, ReadGuard};
 
 pub(crate) struct Shared {
     /// The `neo4j` namespace: the live graph the WAL and snapshots persist
@@ -378,9 +325,10 @@ impl Shared {
     /// other writers' commits becomes the writer (ADR-0440) — and answer
     /// the graph's commit timestamp. A negative graph counter refuses
     /// ([`loaded_graph_counters`]), never wrapping into the allocator.
-    pub(crate) fn advance_allocators(&self) -> Result<u64> {
-        let commit_ts = self.graph.commit_ts();
-        let (next_node_id, next_rel_id) = loaded_graph_counters(&self.graph)?;
+    pub(crate) fn advance_allocators(&self, witness: &impl CellWitness) -> Result<u64> {
+        let graph = self.graph.get(witness);
+        let commit_ts = graph.commit_ts();
+        let (next_node_id, next_rel_id) = loaded_graph_counters(graph)?;
         self.next_node_id.fetch_max(next_node_id, Ordering::Relaxed);
         self.next_rel_id.fetch_max(next_rel_id, Ordering::Relaxed);
         self.next_txn_id
@@ -397,7 +345,7 @@ impl Shared {
         mut wal: MutexGuard<'_, Wal>,
         publication: checkpoint::Publication<'_>,
     ) -> Result<()> {
-        let commit_ts = self.advance_allocators()?;
+        let commit_ts = self.advance_allocators(&publication)?;
 
         let due = checkpoint::rotate_if_due(
             &mut wal,
@@ -405,7 +353,7 @@ impl Shared {
             self.store.is_private_memory(),
         )
         .map_err(|cause| self.poison(&cause))?;
-        self.publish_data_state(wal.lsn, commit_ts);
+        self.publish_data_state(&publication, wal.lsn, commit_ts);
         drop(wal);
         drop(publication);
         // The checkpoint freezes its own cut; this commit only says one is
@@ -416,7 +364,12 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn publish_data_state(&self, lsn: u64, ts: u64) {
+    pub(crate) fn publish_data_state(
+        &self,
+        publication: &checkpoint::Publication<'_>,
+        lsn: u64,
+        ts: u64,
+    ) {
         self.safe_lsn.store(lsn, Ordering::Release);
         self.safe_ts.store(ts, Ordering::Release);
         // ADR-0503: a published data state is a new one, so the generation
@@ -432,7 +385,7 @@ impl Shared {
         // generation just advanced to, so a plan compiled before this publish
         // reads the change. The table owns the schema-versus-token decision
         // (`TokenChanges::record`), beside its replacement rule.
-        let changes = self.graph.take_applied_token_changes();
+        let changes = self.graph.get(publication).take_applied_token_changes();
         self.lock_token_changes()
             .record(&changes, self.stats_generation.current());
         self.has_pending_key_stats.store(true, Ordering::Release);
@@ -474,18 +427,20 @@ impl Shared {
     /// Acquire the publication read guard, derive the target graph under it,
     /// and pin a snapshot before releasing the guard.
     ///
-    /// The `pick` closure runs inside the guard so the `GraphCell` deref does
-    /// too, and the pin is taken while the guard is held so it cannot
+    /// The `pick` closure names the engine; a `GraphCell` is read only under
+    /// the guard, and the pin is taken while the guard is held so it cannot
     /// interleave with a follower reload swap between `snapshot_pinned()` and
     /// `replace` (ADR-0137).
     pub(crate) fn acquire_guarded_pin<'a>(
         &'a self,
-        pick: impl FnOnce(&'a Self) -> &'a crate::engines::LiveQuery,
+        pick: impl FnOnce(&'a Self) -> PinTarget<'a>,
     ) -> Result<Pinned<'a>> {
         let guard = self.read_guard()?;
-        let target = pick(self);
-        let pin = target.pin_now()?;
-        Ok(Pinned { guard, target, pin })
+        let engine = match pick(self) {
+            PinTarget::Graph(cell) => cell.pin_engine(&guard)?,
+            PinTarget::System(system) => PinnedEngine::system(system)?,
+        };
+        Ok(Pinned { guard, engine })
     }
 
     /// Acquire a guarded snapshot pin and verify `plan`'s coherence under the
@@ -498,7 +453,7 @@ impl Shared {
     pub(crate) fn acquire_coherent_pin<'a>(
         &'a self,
         plan: &crate::plan_coherence::AdmittedPlan,
-        pick: impl FnOnce(&'a Self) -> &'a crate::engines::LiveQuery,
+        pick: impl FnOnce(&'a Self) -> PinTarget<'a>,
     ) -> Result<crate::plan_coherence::Coherent<Pinned<'a>>> {
         let pinned = self.acquire_guarded_pin(pick)?;
         if plan.is_stale_under_guard(self, &pinned.guard) {
@@ -529,7 +484,7 @@ impl Shared {
     /// false` half of the contract stays the caller's loop).
     pub(crate) fn install_reloaded(
         &self,
-        _publication: &checkpoint::Publication<'_>,
+        publication: &checkpoint::Publication<'_>,
         mut graph: Graph,
         mut wal: Wal,
         ontology: Option<String>,
@@ -567,7 +522,7 @@ impl Shared {
         self.next_rel_id.store(next_rel_id, Ordering::Relaxed);
         self.next_txn_id
             .store(commit_ts.saturating_add(1), Ordering::Relaxed);
-        self.publish_data_state(lsn, commit_ts);
+        self.publish_data_state(publication, lsn, commit_ts);
         // ADR-0687: the replacement graph's interner ids are unrelated to
         // the installed graph's, so no footprint check may cross the swap —
         // the epoch moves past every entry and the table starts empty. The
@@ -575,14 +530,46 @@ impl Shared {
         // its baseline, drained and discarded here rather than read as fresh
         // DDL by the next publish.
         self.lock_token_changes().on_graph_replacement();
-        self.graph.replace(graph);
-        drop(self.graph.take_applied_token_changes());
+        self.graph.replace(publication, graph);
+        drop(self.graph.get(publication).take_applied_token_changes());
         *slot = wal;
         Ok(())
     }
 
+    /// The publication read guard for a diagnostic probe that cannot return
+    /// an error (`Database::vortex_store_attached` and the like): no health
+    /// check, so a failed or recovering handle answers exactly as before.
+    /// A poisoned lock is recovered, because the lock guards `()` — a
+    /// panicking holder can leave no torn state behind it, and the guard
+    /// still excludes a reload's `replace`.
+    pub(crate) fn diagnostic_read_guard(&self) -> ReadGuard<'_> {
+        ReadGuard::new(
+            self.publication
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            self.graph.id(),
+        )
+    }
+
+    /// Tests only: the live engine read under a fresh publication read
+    /// guard that lives as long as the returned value. Never call it while
+    /// this thread holds the publication write lock.
+    #[cfg(test)]
+    pub(crate) fn graph_read(&self) -> GraphRead<'_> {
+        GraphRead {
+            guard: self.diagnostic_read_guard(),
+            cell: &self.graph,
+        }
+    }
+
+    /// The publication read lock alone, branded with the cell it guards: no
+    /// health check, for callers that apply their own.
+    pub(crate) fn lock_read(&self) -> Result<ReadGuard<'_>> {
+        Ok(ReadGuard::new(self.publication.read()?, self.graph.id()))
+    }
+
     pub(crate) fn read_guard(&self) -> Result<ReadGuard<'_>> {
-        let guard = self.publication.read()?;
+        let guard = self.lock_read()?;
         self.check_healthy()?;
         Ok(guard)
     }
@@ -598,8 +585,8 @@ impl Shared {
     /// which a held read guard would deadlock on the same thread (the
     /// `commit_optimistic` scoped-guard rule, commit.rs).
     pub(crate) fn commit_ts(&self) -> Result<u64> {
-        let _read = self.read_guard()?;
-        Ok(self.graph.commit_ts())
+        let read = self.read_guard()?;
+        Ok(self.graph.get(&read).commit_ts())
     }
     #[cfg(test)]
     pub(crate) fn pause_admitted_read(&self) {
@@ -614,7 +601,7 @@ impl Shared {
     /// error, and the reload that clears it must not be refused because of
     /// it. WAL poisoning still refuses the guard.
     pub(crate) fn follow_apply_guard(&self) -> Result<ReadGuard<'_>> {
-        let guard = self.publication.read()?;
+        let guard = self.lock_read()?;
         self.check_poisoned()?;
         Ok(guard)
     }
@@ -701,8 +688,9 @@ impl Shared {
 
     /// Live graph + index logical bytes across every namespace; the memory
     /// limit covers them all (ADR-0042, ADR-0116 §10).
-    pub(crate) fn total_used_bytes(&self) -> u64 {
+    pub(crate) fn total_used_bytes(&self, witness: &impl CellWitness) -> u64 {
         self.graph
+            .get(witness)
             .used_bytes()
             .saturating_add(self.system.used_bytes())
     }
@@ -778,6 +766,7 @@ impl Shared {
 
 mod background;
 pub(crate) mod capacity;
+mod cell;
 mod follow_health;
 mod load;
 mod open_resolved;

@@ -30,8 +30,8 @@ fn consult(db: &Database, label: &str, property: &str) {
 /// `(statistics epoch, a build is requested)`, read under the publication
 /// guard the graph cell requires.
 fn state(db: &Database) -> (u64, bool) {
-    let _read = db.inner.read_guard().unwrap();
-    let graph: &relate_executor::Graph = &db.inner.graph;
+    let read = db.inner.read_guard().unwrap();
+    let graph: &relate_executor::Graph = db.inner.graph.get(&read);
     (graph.key_stats_epoch(), graph.has_pending_key_stats())
 }
 

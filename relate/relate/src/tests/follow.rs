@@ -693,3 +693,62 @@ fn follow_gap_reload_between_admission_and_pin_replans_against_new_graph() {
         ]
     );
 }
+
+/// The doc-hidden diagnostic probes (`vortex_store_attached`,
+/// `declared_reverse_map_entries`) read the live engine through the
+/// `GraphCell`; a follower reload replaces that engine under the exclusive
+/// publication lock. Hammering both probes from reader threads across
+/// several gap reloads must neither panic nor ever answer with anything but
+/// the one value both engines agree on.
+#[test]
+fn diagnostic_probes_stay_consistent_across_follower_gap_reloads() {
+    use relate_core::atomic64::AtomicU64;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    const READERS: usize = 3;
+    const RELOADS: u64 = 3;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let uri = path.to_str().unwrap();
+    let writer = Database::open_with(uri, writable()).unwrap();
+    writer.connect().unwrap().execute("CREATE (:Seed)").unwrap();
+    writer.checkpoint().unwrap();
+    let follower = Database::open_with(uri, following()).unwrap();
+    wait_count(&follower, "Seed", 1);
+    let entries = follower.declared_reverse_map_entries();
+    let attached = follower.vortex_store_attached();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let probes = Arc::new(AtomicU64::new(0));
+    let start = Arc::new(Barrier::new(READERS + 1));
+    thread::scope(|scope| {
+        for _ in 0..READERS {
+            let (follower, done, probes, start) = (&follower, &done, &probes, &start);
+            scope.spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    assert_eq!(follower.vortex_store_attached(), attached);
+                    assert_eq!(follower.declared_reverse_map_entries(), entries);
+                    probes.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        start.wait();
+        for round in 1..=RELOADS {
+            follower.park_follow();
+            writer
+                .connect()
+                .unwrap()
+                .execute("CREATE (:Missed)")
+                .unwrap();
+            writer.checkpoint().unwrap();
+            follower.resume_follow();
+            wait_count(&follower, "Missed", round as i64);
+            assert!(follower.follow_reloads() >= round);
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert!(probes.load(Ordering::Relaxed) > 0, "the probes never ran");
+}

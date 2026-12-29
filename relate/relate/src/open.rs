@@ -761,8 +761,12 @@ fn finish_open(
     // comparison would read a file edit as drift. The document half
     // arrives already decided; the committed-source flag mirrors the store's
     // schema once it applied (the reload's own call, same shape).
+    // No other thread reaches the store before this open returns (the
+    // follow thread and timers start below); the read guard is the cell's
+    // witness all the same, so the cell has one access rule.
+    let read = shared.lock_read()?;
     crate::committed::apply_store_schema(
-        &shared.graph,
+        shared.graph.get(&read),
         &shared.store,
         committed.as_ref(),
         folder_keys,
@@ -773,7 +777,8 @@ fn finish_open(
     // no plan can predate the open, so the mutation sites' reports are
     // drained and discarded rather than read as fresh DDL by the first
     // commit's publish.
-    drop(shared.graph.take_applied_token_changes());
+    drop(shared.graph.get(&read).take_applied_token_changes());
+    drop(read);
     // Each start_* helper is the same gate `Database::promote` / `demote`
     // later reuse (ADR-0440): a writable open starts the timers, a follow
     // open starts the follow thread, and a `ReadOnly` open — writable nor

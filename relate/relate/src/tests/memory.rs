@@ -555,8 +555,8 @@ fn durable_rolling_window_churn_and_reopen_stay_bounded() {
                 "node-only rolling-window bytes grew from {baseline} to {live_after} across {ROUNDS} checkpoints"
             );
             assert_eq!(
-                db.shared().graph.used_bytes(),
-                db.shared().graph.accounted_bytes(),
+                db.shared().graph_read().used_bytes(),
+                db.shared().graph_read().accounted_bytes(),
                 "live graph accounting must stay exact after empty-page drops"
             );
 
@@ -571,8 +571,8 @@ fn durable_rolling_window_churn_and_reopen_stay_bounded() {
             "reopened sparse node store allocated {reopened} B vs {baseline} B rolling baseline"
         );
         assert_eq!(
-            db.shared().graph.used_bytes(),
-            db.shared().graph.accounted_bytes(),
+            db.shared().graph_read().used_bytes(),
+            db.shared().graph_read().accounted_bytes(),
             "reopened graph accounting must stay exact"
         );
         let mut c = db.connect().unwrap();
@@ -642,8 +642,8 @@ fn durable_rolling_window_churn_and_reopen_stay_bounded() {
                 "rel rolling-window bytes grew from {baseline} to {live_after} across {ROUNDS} checkpoints"
             );
             assert_eq!(
-                db.shared().graph.used_bytes(),
-                db.shared().graph.accounted_bytes(),
+                db.shared().graph_read().used_bytes(),
+                db.shared().graph_read().accounted_bytes(),
                 "live rel graph accounting must stay exact after empty-page drops"
             );
 
@@ -658,8 +658,8 @@ fn durable_rolling_window_churn_and_reopen_stay_bounded() {
             "reopened sparse rel store allocated {reopened} B vs {baseline} B rolling baseline"
         );
         assert_eq!(
-            db.shared().graph.used_bytes(),
-            db.shared().graph.accounted_bytes(),
+            db.shared().graph_read().used_bytes(),
+            db.shared().graph_read().accounted_bytes(),
             "reopened rel graph accounting must stay exact"
         );
         let mut c = db.connect().unwrap();
@@ -708,12 +708,12 @@ fn on_disk_rolling_window_and_sparse_reopen_stay_proportional_to_live_nodes() {
         }
         let used_after_last = db.memory_usage().unwrap().0;
         assert_eq!(
-            db.shared().graph.used_bytes(),
-            db.shared().graph.accounted_bytes()
+            db.shared().graph_read().used_bytes(),
+            db.shared().graph_read().accounted_bytes()
         );
         // All 12,000 IDs were minted monotonically (no reuse past checkpoint floor).
         assert!(
-            db.shared().graph.next_node_id() >= WINDOWS * WINDOW_SIZE,
+            db.shared().graph_read().next_node_id() >= WINDOWS * WINDOW_SIZE,
             "IDs must stay monotonic across checkpointed windows"
         );
         (used_after_second, used_after_last)
@@ -733,8 +733,8 @@ fn on_disk_rolling_window_and_sparse_reopen_stay_proportional_to_live_nodes() {
     let reopened = Database::open(path).unwrap();
     let used_reopened = reopened.memory_usage().unwrap().0;
     assert_eq!(
-        reopened.shared().graph.used_bytes(),
-        reopened.shared().graph.accounted_bytes()
+        reopened.shared().graph_read().used_bytes(),
+        reopened.shared().graph_read().accounted_bytes()
     );
     assert!(
         used_reopened <= used_after_last + 16 * 1024,

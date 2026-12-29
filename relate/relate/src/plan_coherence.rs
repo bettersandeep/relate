@@ -167,8 +167,8 @@ impl AdmittedPlan {
             StampDiff::EpochChanged => true,
             StampDiff::GenerationOnly => {
                 // `guard` proves the publication read lock is held, making
-                // the `GraphCell` deref sound.
-                let graph: &relate_executor::Graph = &shared.graph;
+                // the `GraphCell` read sound.
+                let graph: &relate_executor::Graph = shared.graph.get(guard);
                 self.coherence.has_absent_tokens
                     && crate::plan_footprint::any_absent_token_now_interned(&self.logical, graph)
             }

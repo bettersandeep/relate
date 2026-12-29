@@ -40,22 +40,22 @@ impl BulkBatchPlan {
         };
         let Coherent::Ready(crate::shared::Pinned {
             guard: _read,
-            target,
-            pin,
-        }) = shared.acquire_coherent_pin(admitted, |s| &s.graph)?
+            engine: pinned,
+        }) =
+            shared.acquire_coherent_pin(admitted, |s| crate::shared::PinTarget::Graph(&s.graph))?
         else {
             return Ok(Coherent::StalePlan);
         };
         if bulk
-            .estimate_upper_bound(target)
+            .estimate_upper_bound(pinned.engine())
             .is_some_and(|ub| ub < shared.resolved.bulk_batch_threshold)
         {
             return Ok(Coherent::Ready(None));
         }
-        let Some(targets) = bulk.collect_targets(target, pin.ts())? else {
+        let Some(targets) = bulk.collect_targets(pinned.engine(), pinned.pin.ts())? else {
             return Ok(Coherent::Ready(None));
         };
-        drop(pin);
+        drop(pinned);
         if targets.total_work() < shared.resolved.bulk_batch_threshold {
             return Ok(Coherent::Ready(None));
         }
@@ -181,9 +181,10 @@ fn run_on_pinned_scratch<'t, T>(
     relate_core::tokens::WorkspaceCharge,
 )> {
     let crate::shared::Pinned {
-        guard: _read, pin, ..
-    } = shared.acquire_guarded_pin(|s| &s.graph)?;
-    let out = run_on_scratch(shared, &pin, cancel, ontology_document, ticket, f)?;
-    drop(pin);
+        guard: _read,
+        engine: pinned,
+    } = shared.acquire_guarded_pin(|s| crate::shared::PinTarget::Graph(&s.graph))?;
+    let out = run_on_scratch(shared, &pinned.pin, cancel, ontology_document, ticket, f)?;
+    drop(pinned);
     Ok(out)
 }

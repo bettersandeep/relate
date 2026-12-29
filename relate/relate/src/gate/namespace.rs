@@ -31,6 +31,7 @@ impl Connection {
     /// [`Self::gates_classify_under_guard`].
     pub(super) fn ontology_gate_error(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         logical: &LogicalPlan,
         namespace: ListedNamespace,
         calls: &PlanCallNames,
@@ -64,8 +65,9 @@ impl Connection {
         // but counts the in-overlay `apply` (it writes `neo4j`). It runs
         // per name over the collected list rather than a precomputed bool
         // list: `call_is_write` reads the store's live procedure registry.
-        let other_write_procedure =
-            |name: &str| !is_ontology_store_op(name) && call_is_write(&self.inner.graph, name);
+        let other_write_procedure = |name: &str| {
+            !is_ontology_store_op(name) && call_is_write(self.inner.graph.get(read), name)
+        };
         if is_write(logical)
             || calls
                 .all

@@ -150,7 +150,7 @@ fn park_while_paused(shared: &Shared) {
 
 fn apply_record(
     shared: &Shared,
-    _publication: &checkpoint::Publication<'_>,
+    publication: &checkpoint::Publication<'_>,
     record: relate_storage::WalRecord,
 ) -> std::result::Result<(), ApplyFailure> {
     #[cfg(test)]
@@ -159,15 +159,14 @@ fn apply_record(
             "injected follow apply failure",
         )));
     }
-    // `_publication` proves the exclusive publication write lock is held,
-    // making both the `GraphCell` deref and in-place redo apply sound.
-    let graph: &relate_executor::Graph = &shared.graph;
+    // `publication` proves the exclusive publication write lock is held,
+    // making both the `GraphCell` read and in-place redo apply sound.
+    let graph: &relate_executor::Graph = shared.graph.get(publication);
     shared
         .store
         .record_replayed(&record.ops, record.commit_ts, graph)
         .map_err(ApplyFailure::Record)?;
-    shared
-        .graph
+    graph
         .apply_redo(record.ops, record.commit_ts)
         .map_err(ApplyFailure::Apply)
 }
@@ -217,7 +216,11 @@ fn catch_up(shared: &Shared) -> Result<CatchUp> {
                     return Ok(CatchUp::Done);
                 }
             };
-            shared.publish_data_state(lsn, shared.graph.commit_ts());
+            shared.publish_data_state(
+                &publication,
+                lsn,
+                shared.graph.get(&publication).commit_ts(),
+            );
             drop(publication);
             Ok(CatchUp::Applied)
         }
@@ -370,8 +373,11 @@ pub(crate) fn reload(shared: &Shared) -> Result<()> {
     // since this reload is what clears it.
     let committed = match committed {
         Some(committed) => {
-            let _read = shared.follow_apply_guard()?;
-            Some(crate::committed::resolve(committed, shared.graph.preview()))
+            let read = shared.follow_apply_guard()?;
+            Some(crate::committed::resolve(
+                committed,
+                shared.graph.get(&read).preview(),
+            ))
         }
         None => None,
     };
@@ -425,7 +431,7 @@ pub(crate) fn wait_for_unpinned_publication<'a>(
     let mut waits = 0u32;
     loop {
         let publication = begin_reload_swap(shared)?;
-        if !shared.graph.snapshot_pinned() {
+        if !shared.graph.get(&publication).snapshot_pinned() {
             return Ok(publication);
         }
         drop(publication);

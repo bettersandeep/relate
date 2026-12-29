@@ -10,8 +10,8 @@ use crate::Database;
 
 /// The counts the engine keeps, for both kinds.
 fn counts(db: &Database) -> (GlobalCounts, GlobalCounts) {
-    let _read = db.inner.read_guard().unwrap();
-    let graph: &relate_executor::Graph = &db.inner.graph;
+    let read = db.inner.read_guard().unwrap();
+    let graph: &relate_executor::Graph = db.inner.graph.get(&read);
     (
         graph.property_counts(EntityKind::Node),
         graph.property_counts(EntityKind::Relationship),
@@ -20,8 +20,8 @@ fn counts(db: &Database) -> (GlobalCounts, GlobalCounts) {
 
 /// The reference walk over every live row at the commit timestamp.
 fn walked(db: &Database) -> (GlobalCounts, GlobalCounts) {
-    let _read = db.inner.read_guard().unwrap();
-    let graph: &relate_executor::Graph = &db.inner.graph;
+    let read = db.inner.read_guard().unwrap();
+    let graph: &relate_executor::Graph = db.inner.graph.get(&read);
     let ts = graph.commit_ts();
     let (mut nodes, mut rels) = (GlobalCounts::default(), GlobalCounts::default());
     for id in graph.all_node_ids_at(ts) {

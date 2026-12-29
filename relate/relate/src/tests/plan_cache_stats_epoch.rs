@@ -37,8 +37,8 @@ fn consult_city_country(db: &Database, on: bool) {
 /// The store's per-key statistics epoch, read under the publication guard
 /// the graph cell requires.
 fn epoch(db: &Database) -> u64 {
-    let _read = db.inner.read_guard().unwrap();
-    let graph: &relate_executor::Graph = &db.inner.graph;
+    let read = db.inner.read_guard().unwrap();
+    let graph: &relate_executor::Graph = db.inner.graph.get(&read);
     graph.key_stats_epoch()
 }
 

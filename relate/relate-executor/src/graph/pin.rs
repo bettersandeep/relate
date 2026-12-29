@@ -128,9 +128,18 @@ pub struct PinHandle {
 pub struct DetachedPin {
     handle: PinHandle,
     ts: u64,
+    /// Address of the graph the pin was taken on: identity only, never
+    /// dereferenced.
+    graph: usize,
 }
 
 impl DetachedPin {
+    /// Address of the graph this pin was taken on, for a plain identity
+    /// compare against a candidate owner; never dereferenced.
+    pub fn graph_addr(&self) -> usize {
+        self.graph
+    }
+
     /// The snapshot timestamp the pin was acquired at.
     pub fn ts(&self) -> u64 {
         self.ts
@@ -145,6 +154,12 @@ pub struct SnapshotPin<'a> {
 }
 
 impl SnapshotPin<'_> {
+    /// Address of the graph this pin was taken on, for a plain identity
+    /// compare against a candidate owner; never dereferenced.
+    pub fn graph_addr(&self) -> usize {
+        std::ptr::from_ref(self.graph) as usize
+    }
+
     /// The snapshot timestamp captured when this pin was acquired (unchanged
     /// if the slot is later advanced via [`Self::handle`]).
     pub fn ts(&self) -> u64 {
@@ -160,6 +175,7 @@ impl SnapshotPin<'_> {
         let pin = DetachedPin {
             handle: self.handle,
             ts: self.ts,
+            graph: self.graph_addr(),
         };
         std::mem::forget(self);
         pin

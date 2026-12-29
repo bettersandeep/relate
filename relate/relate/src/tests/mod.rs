@@ -41,10 +41,10 @@ mod txn;
 pub(crate) fn key_id(shared: &crate::Shared, name: &str) -> relate_names::PropKeyId {
     use relate_names::TokenResolver;
 
-    let _read = shared
+    let read = shared
         .read_guard()
         .expect("a fixture's store is healthy and its publication unlocked");
-    match shared.graph.resolve_key(name) {
+    match shared.graph.get(&read).resolve_key(name) {
         relate_names::Token::Id(id) => id,
         other => panic!("`{name}` must be interned by now, resolved as {other:?}"),
     }
@@ -55,10 +55,10 @@ pub(crate) fn key_id(shared: &crate::Shared, name: &str) -> relate_names::PropKe
 pub(crate) fn label_id(shared: &crate::Shared, name: &str) -> relate_names::LabelId {
     use relate_names::TokenResolver;
 
-    let _read = shared
+    let read = shared
         .read_guard()
         .expect("a fixture's store is healthy and its publication unlocked");
-    match shared.graph.resolve_label(name) {
+    match shared.graph.get(&read).resolve_label(name) {
         relate_names::Token::Id(id) => id,
         other => panic!("`{name}` must be interned by now, resolved as {other:?}"),
     }
@@ -70,10 +70,10 @@ pub(crate) fn label_id(shared: &crate::Shared, name: &str) -> relate_names::Labe
 pub(crate) fn rel_type_id(shared: &crate::Shared, name: &str) -> relate_names::RelTypeId {
     use relate_names::TokenResolver;
 
-    let _read = shared
+    let read = shared
         .read_guard()
         .expect("a fixture's store is healthy and its publication unlocked");
-    match shared.graph.resolve_rel_type(name) {
+    match shared.graph.get(&read).resolve_rel_type(name) {
         relate_names::Token::Id(id) => id,
         other => panic!("`{name}` must be interned by now, resolved as {other:?}"),
     }

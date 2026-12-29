@@ -593,7 +593,7 @@ impl Connection {
             .txn
             .reserve_install(mode)
             .ok_or_else(|| Error::semantic("already in a transaction"))?;
-        let pin = self.inner.graph.pin_now()?;
+        let pin = self.inner.graph.pin_now(&_read)?;
         let snapshot_ts = pin.ts();
         let pin = pin.detach();
         let txn_id = self.inner.next_txn_id.fetch_add(1, Ordering::SeqCst);

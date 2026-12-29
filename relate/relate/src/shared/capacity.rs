@@ -8,6 +8,7 @@
 use relate_executor::{DenseSpans, RedoDelta, RedoOp};
 
 use super::Shared;
+use crate::checkpoint::Publication;
 use crate::{Error, Result};
 
 impl Shared {
@@ -22,16 +23,21 @@ impl Shared {
     /// forward and seeds from the committed spans — the group walk carries
     /// its own reservation and calls
     /// [`Shared::admit_redo_capacity_with`] directly.
-    pub(crate) fn admit_redo_capacity(&self, ops: &[RedoOp]) -> Result<()> {
+    pub(crate) fn admit_redo_capacity(
+        &self,
+        publication: &Publication<'_>,
+        ops: &[RedoOp],
+    ) -> Result<()> {
+        let graph = self.graph.get(publication);
         // ADR-0599's structural limits hold with no size limit configured
         // too: the adjacency tier's field-width walls are refused here,
         // before the redo is logged, whatever `limit` says.
-        self.graph.enforce_adjacency_limits(ops, &[])?;
+        graph.enforce_adjacency_limits(ops, &[])?;
         let Some(limit) = self.size_limit() else {
             return Ok(());
         };
-        let estimate = self.graph.estimate_redo_delta(ops);
-        self.check_capacity(0, limit, &estimate)?;
+        let estimate = graph.estimate_redo_delta(ops);
+        self.check_capacity(publication, 0, limit, &estimate)?;
         Ok(())
     }
 
@@ -48,21 +54,23 @@ impl Shared {
     /// refused here leaves no phantom rung behind for the next mate.
     pub(crate) fn admit_redo_capacity_with(
         &self,
+        publication: &Publication<'_>,
         ops: &[RedoOp],
         reserved: Reserved,
         constraint_growth: i64,
         earlier: &[&[RedoOp]],
     ) -> Result<Reserved> {
-        self.graph.enforce_adjacency_limits(ops, earlier)?;
+        let graph = self.graph.get(publication);
+        graph.enforce_adjacency_limits(ops, earlier)?;
         let Some(limit) = self.size_limit() else {
             return Ok(reserved);
         };
-        let (estimate, advanced) = self.graph.estimate_redo_delta_with_constraint_growth(
+        let (estimate, advanced) = graph.estimate_redo_delta_with_constraint_growth(
             ops,
             constraint_growth,
             reserved.spans,
         );
-        let growth = self.check_capacity(reserved.bytes, limit, &estimate)?;
+        let growth = self.check_capacity(publication, reserved.bytes, limit, &estimate)?;
         // The advance is kept only for a slot that actually reserved bytes
         // (`growth > 0`, decided once in `check_capacity`): a net-freeing
         // slot reserves nothing, so the rung it crossed was netted against
@@ -99,8 +107,14 @@ impl Shared {
     /// construction. Returns the slot's own reservation — the bytes it adds
     /// on top of `reserved`, `0` for a net-freeing slot — the one place the
     /// slot-reserved fact is decided.
-    fn check_capacity(&self, reserved: u64, limit: u64, estimate: &RedoDelta) -> Result<u64> {
-        let used = self.total_used_bytes().saturating_add(reserved);
+    fn check_capacity(
+        &self,
+        publication: &Publication<'_>,
+        reserved: u64,
+        limit: u64,
+        estimate: &RedoDelta,
+    ) -> Result<u64> {
+        let used = self.total_used_bytes(publication).saturating_add(reserved);
         let requested = estimate.refusable();
         if requested > 0 && used.saturating_add(requested) > limit {
             return Err(Error::capacity(used, limit, requested));

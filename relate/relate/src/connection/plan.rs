@@ -180,8 +180,8 @@ impl Connection {
             web_time::Instant::now(),
             token,
         )?;
-        let _read = self.inner.read_guard()?;
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &params);
+        let read = self.inner.read_guard()?;
+        let stats = crate::stats::GraphPatternStats::new(self.inner.graph.get(&read), &params);
         Ok(crate::plan_node::plan_tree(&admission.facts.plan.logical, &stats).root)
     }
 

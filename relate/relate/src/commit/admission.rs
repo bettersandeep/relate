@@ -9,6 +9,8 @@ use std::sync::Arc;
 use relate_executor::{Graph, RedoOp, SlotPosition};
 use web_time::Instant;
 
+use crate::checkpoint::Publication;
+
 use super::records::{Accepted, Admitted, CommitSlot, Waiters};
 use crate::shared::capacity::Reserved;
 use crate::{Error, Result, Shared};
@@ -18,24 +20,26 @@ use relate_executor::ConstraintAdmission;
 /// assigned commit timestamp on `waiters` and returning the admitted records.
 /// A refused slot is rejected through `waiters` and leaves no reservation
 /// behind; the rest of the group still commits.
-pub(super) fn admit_group(
-    shared: &Arc<Shared>,
+pub(super) fn admit_group<'p>(
+    shared: &'p Arc<Shared>,
+    publication: &'p Publication<'_>,
     batch: Vec<CommitSlot>,
     waiters: &mut Waiters,
     batch_start: Instant,
 ) -> Vec<Admitted> {
+    let graph = shared.graph.get(publication);
     let mut walk = AdmissionWalk {
         accepted: Vec::new(),
         reserved: Reserved {
             bytes: 0,
-            spans: shared.graph.dense_spans(),
+            spans: graph.dense_spans(),
         },
-        constraint_admission: shared.graph.begin_constraint_admission(),
+        constraint_admission: graph.begin_constraint_admission(),
     };
     let batch_len = batch.len();
     for (index, slot) in batch.into_iter().enumerate() {
         let position = SlotPosition::of(index, batch_len);
-        match admit_slot(shared, &mut walk, slot, position, batch_start) {
+        match admit_slot(shared, publication, &mut walk, slot, position, batch_start) {
             Ok(admitted) => {
                 waiters.accept(index, admitted.record.commit_ts);
                 walk.accepted.push(admitted);
@@ -81,6 +85,7 @@ struct AdmissionWalk<'a> {
 /// commits.
 fn admit_slot(
     shared: &Shared,
+    publication: &Publication<'_>,
     walk: &mut AdmissionWalk<'_>,
     slot: CommitSlot,
     position: SlotPosition,
@@ -96,9 +101,8 @@ fn admit_slot(
     let wal_lock_ns = batch_start
         .saturating_duration_since(slot.enqueued)
         .as_nanos() as u64;
-    let conflict = shared
-        .graph
-        .write_set_conflicts(slot.snapshot_ts, &slot.ops)
+    let graph = shared.graph.get(publication);
+    let conflict = graph.write_set_conflicts(slot.snapshot_ts, &slot.ops)
         || accepted
             .iter()
             .any(|a| Graph::redo_conflicts_with_later(&slot.ops, &a.record.ops));
@@ -115,12 +119,17 @@ fn admit_slot(
     // a slot rejected here leaves no reserved bytes behind.
     let commit_ts = accepted
         .last()
-        .map_or_else(|| shared.graph.commit_ts(), |a| a.record.commit_ts)
+        .map_or_else(|| graph.commit_ts(), |a| a.record.commit_ts)
         .checked_add(1)
         .map(|next| next.max(slot.txn_id))
         .ok_or_else(|| Error::storage("commit timestamp overflow"))?;
-    *reserved =
-        shared.admit_redo_capacity_with(&slot.ops, *reserved, constraint_growth, &earlier)?;
+    *reserved = shared.admit_redo_capacity_with(
+        publication,
+        &slot.ops,
+        *reserved,
+        constraint_growth,
+        &earlier,
+    )?;
     constraint_admission.accept(pending);
     let mut timing = slot.timing;
     timing.wal_lock_ns = wal_lock_ns;

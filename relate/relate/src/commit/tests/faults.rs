@@ -63,7 +63,7 @@ fn uncertain_sync_apply_or_rotate_freezes_both_paths_before_checkpoint() {
             assert!(!dir.path().join("manifest.json").exists());
             let reopened = untimed_file_db(path);
             assert_eq!(
-                reopened.inner.graph.all_node_ids().len(),
+                reopened.inner.graph_read().all_node_ids().len(),
                 if replica { 2 } else { 3 },
                 "replica={replica}, phase={phase:?}"
             );
@@ -173,7 +173,7 @@ fn physical_uncertainty_fences_waiters_reads_checkpoint_and_drop() {
         assert!(!path.join("manifest.json").exists());
         let reopened = Database::open(path.to_str().unwrap()).unwrap();
         assert_eq!(
-            reopened.inner.graph.all_node_ids().len(),
+            reopened.inner.graph_read().all_node_ids().len(),
             if after_sync { 3 } else { 1 }
         );
     }

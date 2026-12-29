@@ -316,9 +316,10 @@ impl Connection {
         let current = stamps.generation;
         // The per-key statistics epoch (ADR-0700), read under the same
         // publication read guard the stamps were taken under.
-        let key_stats_epoch_now = self.inner.graph.key_stats_epoch();
+        let key_stats_epoch_now = self.inner.graph.get(&read).key_stats_epoch();
         let stats_fresh = handles.stamp.key_stats_fresh(key_stats_epoch_now);
-        let admission = self.decide_hit_admission(&handles, stamps, stats_fresh, effective_ref);
+        let admission =
+            self.decide_hit_admission(&read, &handles, stamps, stats_fresh, effective_ref);
         let EntryHandles {
             template,
             hop_bounds,
@@ -345,21 +346,21 @@ impl Connection {
                 return Ok(None);
             }
             HitAdmission::Serve => {
-                self.gates_classify_cached_under_guard(&plan, effective_ref, gate_facts)?
+                self.gates_classify_cached_under_guard(&read, &plan, effective_ref, gate_facts)?
             }
             HitAdmission::Restamp => {
                 // The plan still serves and is clean: re-stamp the entry
                 // at the current generation. The recorded numbers stay the
                 // plan-time ones, so gradual drift accumulates.
                 crate::plan_cache::lock(&self.inner).restamp(&template, &hop_bounds, current);
-                self.gates_classify_cached_under_guard(&plan, effective_ref, gate_facts)?
+                self.gates_classify_cached_under_guard(&read, &plan, effective_ref, gate_facts)?
             }
             HitAdmission::MarkDirty => {
                 // The drift reached the threshold: the plan still serves,
                 // and the dirty mark is what the plan grade re-plans on
                 // (ADR-0687 decisions 5-6).
                 crate::plan_cache::lock(&self.inner).mark_dirty(&template, &hop_bounds, current);
-                self.gates_classify_cached_under_guard(&plan, effective_ref, gate_facts)?
+                self.gates_classify_cached_under_guard(&read, &plan, effective_ref, gate_facts)?
             }
             HitAdmission::Replan { values_moved } => {
                 // Rebuild from the carried AST against fresh stats; the
@@ -385,6 +386,7 @@ impl Connection {
                 };
                 let (replanned, key_stats_epoch, stamp, gate_facts) = self
                     .plan_and_classify_under_guard(
+                        &read,
                         (*query).clone(),
                         effective_ref,
                         pricing,
@@ -392,9 +394,9 @@ impl Connection {
                     )?;
                 let replanned = Arc::new(replanned);
                 let footprint =
-                    Arc::new(self.footprint_under_guard(&replanned, effective_ref, pricing));
+                    Arc::new(self.footprint_under_guard(&read, &replanned, effective_ref, pricing));
                 has_absent_tokens = footprint.absent;
-                let replanned_physical = self.compile_physical(&replanned);
+                let replanned_physical = self.compile_physical(&read, &replanned);
                 plan_facts = crate::plan_cache::lock(&self.inner)
                     .update_plan(
                         &template,
@@ -444,9 +446,10 @@ impl Connection {
     /// committed schema snapshot for the fresh-compile and re-plan paths.
     fn compile_physical(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         plan: &relate_planner::LogicalPlan,
     ) -> Option<Arc<relate_executor::PhysicalPlan>> {
-        let graph: &relate_executor::Graph = &self.inner.graph;
+        let graph: &relate_executor::Graph = self.inner.graph.get(read);
         let schema = graph.schema_snapshot_arc();
         relate_executor::try_compile_physical(plan, graph, &schema).map(Arc::new)
     }
@@ -458,6 +461,7 @@ impl Connection {
     /// commits, and token-change drift.
     fn decide_hit_admission(
         &self,
+        read: &crate::shared::ReadGuard<'_>,
         handles: &EntryHandles,
         current_stamps: crate::plan_coherence::PlanStamps,
         stats_fresh: bool,
@@ -482,7 +486,7 @@ impl Connection {
         {
             return HitAdmission::Serve;
         }
-        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, effective_ref);
+        let stats = crate::stats::GraphPatternStats::new(self.inner.graph.get(read), effective_ref);
         if !handles.churn.volatile() && handles.footprint.values_moved(&handles.plan, &stats) {
             return HitAdmission::Replan { values_moved: true };
         }
@@ -553,6 +557,7 @@ impl Connection {
         let stamps = crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read);
         let plan_safe_mode = policy_safe_mode && parsed.preamble != PreambleMode::Explain;
         let Ok((plan, key_stats_epoch, stamp, gate_facts)) = self.plan_and_classify_under_guard(
+            &read,
             parsed.query.clone(),
             effective_ref,
             crate::stats::ValuePricing::FromValues,
@@ -563,6 +568,7 @@ impl Connection {
         // ADR-0687: the footprint is captured under the same guard the
         // plan was compiled under, so its counts are the plan's own.
         let footprint = Arc::new(self.footprint_under_guard(
+            &read,
             &plan,
             effective_ref,
             crate::stats::ValuePricing::FromValues,
@@ -572,7 +578,7 @@ impl Connection {
             has_absent_tokens: footprint.absent,
         };
         let plan_dur = plan_started.elapsed();
-        let physical = self.compile_physical(&plan);
+        let physical = self.compile_physical(&read, &plan);
         // The entry's handles, built once here: the template converted, a
         // fresh plan's dirty/grade defaults set (a re-plan or an insert
         // starts the grade over — ADR-0687 decision 6: the first graded

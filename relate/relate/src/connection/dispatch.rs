@@ -214,18 +214,17 @@ impl Connection {
         // would otherwise run as a no-op and answer success.
         crate::shared::ensure_plan_writable(&self.inner, facts.plan.logical.as_ref())?;
         let (admin, namespace) = (facts.admin, facts.stamp.namespace);
-        let (target, ontology_document, pin, schema) = match self
+        let (pinned, ontology_document, schema) = match self
             .inner
             .acquire_coherent_pin(&facts.plan, |_| self.dispatch_target(admin, namespace))?
         {
             Coherent::Ready(crate::shared::Pinned {
                 guard: _read,
-                target,
-                pin,
+                engine,
             }) => {
                 let ontology_document = self.inner.ontology.get();
-                let schema = target.schema_snapshot_arc();
-                (target, ontology_document, pin, schema)
+                let schema = engine.engine().schema_snapshot_arc();
+                (engine, ontology_document, schema)
             }
             Coherent::StalePlan => return Ok(Coherent::StalePlan),
         };
@@ -242,8 +241,8 @@ impl Connection {
             request.physical = facts.plan.physical.as_deref();
         }
         let admission = ReadAdmission {
-            graph: target,
-            snapshot_ts: pin.ts(),
+            graph: pinned.engine(),
+            snapshot_ts: pinned.pin.ts(),
             schema: &schema,
             request,
             cancel: Some(run.token),
@@ -267,15 +266,17 @@ impl Connection {
         let logical = facts.plan.logical.as_ref();
         let shared = &self.inner;
         crate::shared::ensure_plan_writable(shared, logical)?;
-        let (target, schema) = {
+        // The transaction's `begin` snapshot pin is the witness for `target`
+        // (the installed graph) past the read guard's drop (ADR-0137).
+        let target = self
+            .dispatch_target(facts.admin, facts.stamp.namespace)
+            .engine(&txn.pin);
+        let schema = {
             let _read = shared.read_guard()?;
-            let target = self.dispatch_target(facts.admin, facts.stamp.namespace);
-            (target, target.schema_snapshot_arc())
+            target.schema_snapshot_arc()
         };
         #[cfg(test)]
         shared.pause_admitted_read();
-        // The transaction's `begin` snapshot pin keeps `target` (the installed
-        // graph) alive past `_read`'s drop (ADR-0137).
         Ok(ArmRun::Admitted(
             self.query_in_txn(
                 TxnRun {
@@ -312,7 +313,9 @@ impl Connection {
         _read: &'a crate::shared::ReadGuard<'_>,
         facts: &RenderFacts<'_>,
     ) -> ExecGraph<'a> {
-        let target = self.dispatch_target(facts.admin, facts.namespace);
+        let target = self
+            .dispatch_target(facts.admin, facts.namespace)
+            .engine(_read);
         self.statement_view(target, self.overlay_scratch())
     }
 
@@ -320,10 +323,14 @@ impl Connection {
         &self,
         admin: bool,
         namespace: ListedNamespace,
-    ) -> &crate::engines::LiveQuery {
+    ) -> crate::shared::PinTarget<'_> {
         match (admin, namespace) {
-            (true, _) | (false, ListedNamespace::Neo4j) => &self.inner.graph,
-            (false, ListedNamespace::System) => &self.inner.system,
+            (true, _) | (false, ListedNamespace::Neo4j) => {
+                crate::shared::PinTarget::Graph(&self.inner.graph)
+            }
+            (false, ListedNamespace::System) => {
+                crate::shared::PinTarget::System(&self.inner.system)
+            }
         }
     }
 }

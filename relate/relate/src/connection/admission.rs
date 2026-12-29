@@ -503,6 +503,7 @@ impl Connection {
             let keys: Vec<relate_front::validate::UniqueNodeKey> = self
                 .inner
                 .graph
+                .get(&read)
                 .named_constraints()
                 .into_iter()
                 .filter(|c| !c.relationship && !c.properties.is_empty() && c.enforces_uniqueness())
@@ -663,12 +664,12 @@ impl Connection {
         params: &BTreeMap<String, Value>,
     ) -> Result<relate_front::LoweredStatement> {
         let snapshot = {
-            let _read = self.inner.read_guard()?;
+            let read = self.inner.read_guard()?;
             // The guard-held facade exposes the registry probe directly
             // (GraphCell -> LiveQuery -> the engine -> Graph), so the
             // helper reads it without the explicit `graph()` accessor.
             relate_front::compat_callables::registration_snapshot(&|name| {
-                self.inner.graph.has_procedure(name)
+                self.inner.graph.get(&read).has_procedure(name)
             })
         };
         parse_and_lower_statement_with_policy_and_params(cypher, preview, policy, params, &|name| {

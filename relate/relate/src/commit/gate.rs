@@ -119,11 +119,12 @@ impl CommitGate {
             _held: CancellableLock::acquire(Arc::clone(turn), None)?,
         };
         // The ends the record's relationship writes touch, read over the
-        // live graph under the publication read guard its deref requires
+        // live graph under the publication read guard the cell requires
         // (ADR-0137) — taken after the turn, as a local commit's pin is.
         let touch = {
-            let _read = shared.read_guard()?;
-            let base = ExecGraph::read_at(&shared.graph, shared.graph.commit_ts());
+            let read = shared.read_guard()?;
+            let graph = shared.graph.get(&read);
+            let base = ExecGraph::read_at(graph, graph.commit_ts());
             FolderTouch::of(ops, |id| base.rel_ends(id))?
         };
         Ok(Some(ReplicaLanding {
@@ -220,7 +221,7 @@ impl CommitTicket {
     pub(crate) fn admit(
         &self,
         shared: &Shared,
-        _pinned: &SnapshotPin<'_>,
+        pinned: &SnapshotPin<'_>,
         view: &ExecGraph<'_>,
         snapshot_ts: u64,
         ops: Vec<RedoOp>,
@@ -228,7 +229,8 @@ impl CommitTicket {
         let Self::Folder { turn, cancel, open } = self else {
             return Ok(AdmittedRedo::ungated(ops));
         };
-        let base = ExecGraph::read_at(&shared.graph, snapshot_ts);
+        let graph = shared.graph.get(pinned);
+        let base = ExecGraph::read_at(graph, snapshot_ts);
         let touch = FolderTouch::of(&ops, |id| base.rel_ends(id))?;
         if touch.nodes().next().is_none() {
             return Ok(AdmittedRedo::ungated(ops));
@@ -237,7 +239,7 @@ impl CommitTicket {
         // whose durable source was released) refuses the write before
         // running the folder check against it.
         crate::ensure_writable(shared)?;
-        if shared.graph.commit_ts() != snapshot_ts {
+        if graph.commit_ts() != snapshot_ts {
             return Err(Error::conflict());
         }
         let pending = open.pending_with(&touch);

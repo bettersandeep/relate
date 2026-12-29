@@ -115,7 +115,7 @@ fn run_on_scratch<'t, T>(
         Arc::clone(&shared.next_node_id),
         Arc::clone(&shared.next_rel_id),
     ));
-    let view = ExecGraph::write(&shared.graph, &scratch)
+    let view = ExecGraph::write(shared.graph.get(pin), &scratch)
         .with_cancel(Some(cancel))
         .with_ontology_document(ontology_document)
         .with_tx_registry(Some(shared.tx_registry.as_ref()));
@@ -154,13 +154,12 @@ fn run_pinned<'t>(
     let batched = relate_planner::plan_contains_in_transactions(request.plan);
     let crate::plan_coherence::Coherent::Ready(crate::shared::Pinned {
         guard: read_guard,
-        pin,
-        ..
-    }) = shared.acquire_coherent_pin(admitted, |s| &s.graph)?
+        engine: pinned,
+    }) = shared.acquire_coherent_pin(admitted, |s| crate::shared::PinTarget::Graph(&s.graph))?
     else {
         return Ok(crate::plan_coherence::Coherent::StalePlan);
     };
-    let sink = batched.then(|| GroupBatchCommit::new(Arc::clone(shared), pin.handle()));
+    let sink = batched.then(|| GroupBatchCommit::new(Arc::clone(shared), pinned.pin.handle()));
     // The ontology document the statement reads (ADR-0121 §3), captured
     // with the pin under the publication guard: `db.ontology.get` /
     // `db.ontology.apply` see this admission-time document even if a
@@ -181,7 +180,7 @@ fn run_pinned<'t>(
     }
     let (commit_base_ts, (result, execute_ns), redo, write_workspace) = run_on_scratch(
         shared,
-        &pin,
+        &pinned.pin,
         cancel,
         ontology_document.as_deref(),
         ticket,
@@ -191,18 +190,18 @@ fn run_pinned<'t>(
             let batches = sink.as_ref().map(|sink| AdmittingBatch {
                 sink,
                 ticket,
-                pin: &pin,
+                pin: &pinned.pin,
                 view,
             });
             request.batch_commit = batches
                 .as_ref()
                 .map(|batches| batches as &dyn relate_executor::BatchCommit);
-            let result = shared.graph.execute(view, &request)?;
+            let result = pinned.engine().execute(view, &request)?;
             Ok((result, elapsed_nanos(t_exec)))
         },
     )?;
     let last_batch_commit_ts = sink.as_ref().and_then(GroupBatchCommit::last_commit_ts);
-    drop(pin);
+    drop(pinned);
     Ok(crate::plan_coherence::Coherent::Ready(OptimisticRun {
         result,
         commit_base_ts,
@@ -297,7 +296,7 @@ pub(crate) fn commit_replicated(
     crate::ensure_writable(shared)?;
     // The canonical capacity admission and durability-fenced WAL acquire:
     // this path spells neither policy itself.
-    shared.admit_redo_capacity(&ops)?;
+    shared.admit_redo_capacity(&publication, &ops)?;
     let wal = lock_wal_checked(shared)?;
     // The replicated path records no group-commit timing: it passes
     // `TimingSink::Off`, so it pays for no samples it would drop.

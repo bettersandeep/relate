@@ -692,7 +692,12 @@ impl Database {
     #[cfg(feature = "research")]
     #[doc(hidden)]
     pub fn sol_graph(&self) -> &relate_executor::Graph {
-        &self.inner.graph
+        // SAFETY: the method's documented contract is that the handle is
+        // quiescent for as long as the reference lives — no concurrent
+        // writes, and no follower reload (`replace`). The signature cannot
+        // carry a guard (public, doc-hidden, research feature only), so
+        // this is the cell's one unchecked read.
+        unsafe { self.inner.graph.get_unguarded() }
     }
 
     /// ADR-0703: whether this open attached the experimental Vortex
@@ -706,7 +711,8 @@ impl Database {
         // attach cell exists in every build) and answers false wherever
         // nothing attached — no second feature-gated path for one
         // boolean.
-        self.inner.graph.has_attached_prop_store()
+        let read = self.inner.diagnostic_read_guard();
+        self.inner.graph.get(&read).has_attached_prop_store()
     }
 
     /// Checkpoint when this handle can write. A read-only or follow handle
@@ -741,7 +747,7 @@ impl Database {
     /// empty, unlimited graph (ADR-0099).
     pub fn memory_usage(&self) -> Result<(u64, Option<u64>)> {
         let _read = self.inner.read_guard()?;
-        Ok((self.inner.total_used_bytes(), self.inner.size_limit()))
+        Ok((self.inner.total_used_bytes(&_read), self.inner.size_limit()))
     }
 
     /// Tokens reserved in the process pool. `None` when admission is off.
@@ -760,8 +766,8 @@ impl Database {
 
     /// Register a TCK / user procedure visible to subsequent queries.
     pub fn register_procedure(&self, proc: Procedure) -> Result<()> {
-        let _read = self.inner.read_guard()?;
-        self.inner.graph.register_procedure(proc);
+        let read = self.inner.read_guard()?;
+        self.inner.graph.get(&read).register_procedure(proc);
         Ok(())
     }
 
@@ -801,7 +807,8 @@ impl Database {
     /// index reverse maps (ADR-1061 diagnostic / differential test probe).
     #[doc(hidden)]
     pub fn declared_reverse_map_entries(&self) -> usize {
-        self.inner.graph.declared_reverse_map_entries()
+        let read = self.inner.diagnostic_read_guard();
+        self.inner.graph.get(&read).declared_reverse_map_entries()
     }
 
     /// Whether this handle was opened [`OpenMode::Follow`] (ADR-0440).

@@ -242,7 +242,7 @@ impl Connection {
         let redo = {
             let _installed = ledger.as_mut().map(LedgerGuard::install);
             self.rewriting_deadline(token, || {
-                let view = self.statement_view(&self.inner.graph, Some(&scratch));
+                let view = self.statement_view(self.inner.graph.get(&pin), Some(&scratch));
                 ticket.admit(&self.inner, &pin, &view, snapshot_ts, ops)
             })?
         };
@@ -273,7 +273,7 @@ impl Connection {
     /// refusal, so it ends the transaction.
     fn recheck_deferred_existence(&self, txn: &OpenTxn, token: &CancelToken) -> Recheck {
         let graph = self
-            .statement_view(&self.inner.graph, Some(&txn.scratch))
+            .statement_view(self.inner.graph.get(&txn.pin), Some(&txn.scratch))
             .with_cancel(Some(token));
         if !relate_executor::deferred_existence_owed(&graph) {
             return Recheck::Ran(Ok(()));

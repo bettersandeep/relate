@@ -19,18 +19,15 @@ impl Database {
     /// ```
     pub fn live_store_info(&self) -> Result<StoreInfoReport> {
         let (totals, indexes, constraints) = {
-            let _read = self.inner.read_guard()?;
-            let totals = self.inner.graph.live_entity_totals()?;
-            let indexes: Vec<StoreIndexInfo> = self
-                .inner
-                .graph
+            let read = self.inner.read_guard()?;
+            let graph = self.inner.graph.get(&read);
+            let totals = graph.live_entity_totals()?;
+            let indexes: Vec<StoreIndexInfo> = graph
                 .named_indexes()
                 .iter()
                 .map(StoreIndexInfo::from_def)
                 .collect();
-            let constraints: Vec<StoreConstraintInfo> = self
-                .inner
-                .graph
+            let constraints: Vec<StoreConstraintInfo> = graph
                 .named_constraints()
                 .iter()
                 .map(StoreConstraintInfo::from_def)

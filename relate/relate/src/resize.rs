@@ -155,7 +155,9 @@ fn adopt_writer(shared: &Shared) -> Result<()> {
     }
     // The followed commits created ids this handle's allocators never
     // issued: its first write allocates past them.
-    shared.advance_allocators()?;
+    let read = shared.follow_apply_guard()?;
+    shared.advance_allocators(&read)?;
+    drop(read);
     // ADR-0837: a folder store's load record stayed at this handle's own
     // load while the previous writer checkpointed; the new writer's commit
     // checks and checkpoints read the folder as the last checkpoint left
