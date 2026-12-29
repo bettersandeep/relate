@@ -261,28 +261,33 @@ fn copy_snapshot(copy: &Path) -> BTreeMap<String, EntrySnapshot> {
     snapshot_tree(copy.parent().expect("a copy lives in its own temp dir"))
 }
 
+/// The SHA-256 of every file of a golden store (a bundle file or a directory
+/// store), keyed the way `GOLDEN.toml`'s `files` table is.
+fn hashes_of(root: &Path) -> BTreeMap<String, String> {
+    if root.is_file() {
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        BTreeMap::from([(name, hex(&Sha256::digest(fs::read(root).unwrap())))])
+    } else {
+        snapshot_tree(root)
+            .into_iter()
+            .filter_map(|(rel, entry)| match entry {
+                EntrySnapshot::File(bytes) => Some((rel, hex(&Sha256::digest(bytes)))),
+                EntrySnapshot::Dir => None,
+                EntrySnapshot::Symlink(_) => {
+                    panic!("{rel}: a golden store holds no symlink")
+                }
+            })
+            .collect()
+    }
+}
+
 /// Plan 2.10 leg A: the committed bytes are the bytes the release wrote — a
 /// modified golden fails against the hashes its `GOLDEN.toml` records.
 #[test]
 fn a_committed_golden_store_still_hashes_to_its_record() {
     for set in sets() {
         for store in &set.stores {
-            let root = golden_store(set.dir, &store.path);
-            let actual: BTreeMap<String, String> = if root.is_file() {
-                let name = root.file_name().unwrap().to_string_lossy().into_owned();
-                BTreeMap::from([(name, hex(&Sha256::digest(fs::read(&root).unwrap())))])
-            } else {
-                snapshot_tree(&root)
-                    .into_iter()
-                    .filter_map(|(rel, entry)| match entry {
-                        EntrySnapshot::File(bytes) => Some((rel, hex(&Sha256::digest(bytes)))),
-                        EntrySnapshot::Dir => None,
-                        EntrySnapshot::Symlink(_) => {
-                            panic!("{rel}: a golden store holds no symlink")
-                        }
-                    })
-                    .collect()
-            };
+            let actual = hashes_of(&golden_store(set.dir, &store.path));
             assert_eq!(
                 actual, store.files,
                 "{}/{}: the committed files differ from GOLDEN.toml",
@@ -290,6 +295,45 @@ fn a_committed_golden_store_still_hashes_to_its_record() {
             );
         }
     }
+}
+
+/// The hash check can fail: a copy of each committed store matches its record
+/// (the control), and the same copy with one byte appended to a file, or with
+/// a file added, no longer does.
+#[test]
+fn a_modified_golden_file_fails_the_hash_check() {
+    each_store(|set, store, copy| {
+        let which = format!("{}/{}", set.version, store.name);
+        assert_eq!(
+            hashes_of(copy),
+            store.files,
+            "{which}: control: the untouched copy matches its record"
+        );
+        let victim = if copy.is_file() {
+            copy.to_path_buf()
+        } else {
+            let first = store.files.keys().next().expect("a store records a file");
+            copy.join(first)
+        };
+        let mut bytes = fs::read(&victim).unwrap();
+        bytes.push(0);
+        fs::write(&victim, &bytes).unwrap();
+        assert_ne!(
+            hashes_of(copy),
+            store.files,
+            "{which}: a modified file must not match its record"
+        );
+        bytes.pop();
+        fs::write(&victim, &bytes).unwrap();
+        if copy.is_dir() {
+            fs::write(copy.join("stowaway.bin"), b"x").unwrap();
+            assert_ne!(
+                hashes_of(copy),
+                store.files,
+                "{which}: an added file must not match its record"
+            );
+        }
+    });
 }
 
 /// Plan 2.10 leg A: no committed set under `testdata/stores/` escapes the

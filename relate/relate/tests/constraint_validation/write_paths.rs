@@ -440,15 +440,17 @@ fn refusal(c: &mut relate::Connection, kind: &Kind, path: Path, text: &str) -> S
         .to_string()
 }
 
-#[test]
-fn every_kind_refuses_through_every_write_path() {
+/// Run every write path of every kind in `kinds`; the number of creating
+/// cells, the number of all cells, and a line per cell that did not refuse
+/// with `ConstraintValidationFailed` and leave the graph as it was.
+fn run_matrix(kinds: &[Kind]) -> (usize, usize, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("rows.csv");
     std::fs::write(&file, "x\n").unwrap();
     let csv = "rows.csv".to_string();
     let mut cells = 0;
     let mut failures = Vec::new();
-    for kind in KINDS {
+    for kind in kinds {
         let baseline = {
             let mut c = setup_kind(kind, None, dir.path());
             refusal(
@@ -509,7 +511,7 @@ fn every_kind_refuses_through_every_write_path() {
     // that have no `apoc.create.addLabels` form (a relationship has no
     // labels), plus the existing-entity rows below.
     let creating = cells;
-    for kind in KINDS {
+    for kind in kinds {
         for &(path, extra, text) in mutations(kind.name) {
             let mut c = setup_kind(kind, Some(extra), dir.path());
             let before = dump(&mut c);
@@ -531,12 +533,45 @@ fn every_kind_refuses_through_every_write_path() {
             }
         }
     }
+    (creating, cells, failures)
+}
+
+#[test]
+fn every_kind_refuses_through_every_write_path() {
+    let (creating, cells, failures) = run_matrix(KINDS);
     assert_eq!(creating, 91 - 7, "the creating paths changed shape");
     assert!(
         failures.is_empty(),
         "{} of {cells} cells:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// The matrix can fail: a kind whose constraint is never created (its DDL is
+/// a no-op) admits the violating write, and the matrix goes red on it.
+#[test]
+fn a_kind_whose_constraint_check_is_missing_turns_the_matrix_red() {
+    let planted = [Kind {
+        name: "planted/no-constraint",
+        ddl: "RETURN 1",
+        seed: None,
+        bad: "(:P {id: 1})",
+        merge_bad: "(:P {id: 1, tag: 'n'})",
+        add_labels: None,
+    }];
+    let red = std::panic::catch_unwind(|| run_matrix(&planted));
+    let Err(panic) = red else {
+        panic!("a kind that enforces nothing must turn the matrix red");
+    };
+    let text = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .expect("the matrix panics with a message");
+    assert!(
+        text.contains("planted/no-constraint") && text.contains("was admitted"),
+        "{text}"
     );
 }
 
