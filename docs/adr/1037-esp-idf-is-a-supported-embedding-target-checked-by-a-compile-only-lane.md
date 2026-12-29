@@ -110,3 +110,9 @@ the device only.
 - The worker stack size and the host-stack budget for the target are decided in
   a following record; until then a build for the target compiles but a statement
   can overflow the device's stack.
+
+## Later references
+
+- [ADR-1070](./1070-the-esp-idf-compile-lane-also-checks-the-risc-v-esp32-p4-target.md)
+  adds the RISC-V ESP32-P4 (`riscv32imafc-esp-espidf`) to the compile-only
+  lane as a second job.
