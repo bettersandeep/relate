@@ -852,3 +852,53 @@ class TestNitAppendixADR0354(PostHarnessMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSecretShapesAreRedacted(PostHarnessMixin, unittest.TestCase):
+    """A finding can carry a secret-shaped string (the review step holds a
+    provider key and a shell, and a posted comment on a public repository is
+    a disclosure): the one sanitize boundary replaces it (REL8-4617)."""
+
+    # Built at run time: a literal here would be a real finding for the
+    # repository's own secret scan.
+    PEM_BEGIN = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    PEM_END = "-----END " + "RSA PRIVATE KEY-----"
+
+    SECRETS = [
+        "fw_" + "A1b2C3d4E5f6G7h8I9j0",
+        "ghp_" + "a" * 36,
+        "github_pat_" + "B" * 50,
+        "AKIA" + "ABCDEFGHIJKLMNOP",
+        "sk-ant-" + "x" * 30,
+        "xoxb-1234567890-abcdef",
+        ".".join(["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NTYifQ", "c2lnbmF0dXJlMTIz"]),
+    ]
+
+    def test_each_shape_is_replaced(self):
+        for secret in self.SECRETS:
+            out = post.sanitize(f"echoed the env: KEY={secret} done")
+            self.assertNotIn(secret, out)
+            self.assertIn(post.REDACTED, out)
+            self.assertTrue(out.startswith("echoed the env: KEY="))
+            self.assertTrue(out.endswith(" done"))
+
+    def test_a_private_key_block_is_replaced_across_lines(self):
+        block = f"{self.PEM_BEGIN}\nMIIEabcdef\nghijkl\n{self.PEM_END}"
+        out = post.sanitize(f"before\n{block}\nafter")
+        self.assertNotIn("MIIEabcdef", out)
+        self.assertEqual(out, f"before {post.REDACTED} after")
+
+    def test_a_truncated_private_key_block_is_replaced_to_the_end(self):
+        out = post.sanitize(f"{self.PEM_BEGIN}\nMIIEabcdef")
+        self.assertNotIn("MIIEabcdef", out)
+
+    def test_ordinary_code_text_is_untouched(self):
+        text = "fn ask(skill: &str) { let sk = 1; // sk-short, fw_x, ghp_ is a prefix }"
+        self.assertEqual(post.sanitize(text), text)
+
+    def test_a_secret_never_reaches_an_inline_comment_or_the_summary(self):
+        secret = self.SECRETS[0]
+        finding = dict(mkfinding(1, severity="blocker"), why=f"why {secret}", remedy=f"fix {secret}")
+        out = self.run_post([finding])
+        self.assertNotIn(secret, out)
+        self.assertIn(post.REDACTED, out)

@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -151,6 +152,30 @@ def extract_ledger_from_comment(body: str) -> dict:
 FINDING_AREAS = frozenset(briefs_mod.PASS_LAYOUT)
 
 
+# Secret-shaped strings a model could copy out of its process environment or
+# the tree into its findings (the review step holds a provider key and a
+# shell; the repository is public, so a posted comment is a disclosure).
+# Provider prefixes with their minimum body, not entropy guesses: a finding
+# quotes code, and a heuristic that blanks ordinary identifiers is worse than
+# none. A model can still encode a value in its head; this is the shape net,
+# the scoped key is the other half (REL8-4617).
+SECRET_SHAPES = re.compile(
+    r"fw_[A-Za-z0-9]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{30,}"
+    r"|github_pat_[A-Za-z0-9_]{40,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+)
+REDACTED = "[redacted: secret-shaped string]"
+
+
+def redact_secrets(text: str) -> str:
+    return SECRET_SHAPES.sub(REDACTED, text)
+
+
 def sanitize(text: str) -> str:
     """Model-written text lands in the summary comment; HTML comment
     markers would let it forge a stellar-ledger block or break the
@@ -162,10 +187,12 @@ def sanitize(text: str) -> str:
     Unicode separators, the same boundary set discovery splits on — is
     flattened to a space, so a marker survives only mid-line, where
     neither discovery nor the gate matches it. Loops to a fixpoint: a
-    single pass can reassemble a marker across the seam (`<!---->`)."""
+    single pass can reassemble a marker across the seam (`<!---->`). Secret-shaped
+    strings are replaced last (`redact_secrets`), so a key cannot ride a
+    finding into a public comment."""
     while "<!--" in text or "-->" in text:
         text = text.replace("<!--", "").replace("-->", "")
-    return " ".join(text.splitlines())
+    return redact_secrets(" ".join(text.splitlines()))
 
 
 class FindingsError(SystemExit):
