@@ -368,4 +368,81 @@ mod tests {
             );
         }
     }
+
+    /// A repository root holding the three kinds of generated document, each
+    /// exactly as the table renders it.
+    fn clean_root() -> tempfile::TempDir {
+        let dir = crate::scratch_dir().expect("scratch dir");
+        let put = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().expect("has a parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        };
+        put(REFERENCE, &render_reference());
+        put(
+            "docs/api/demo/spec.md",
+            &format!(
+                "# demo\n\n## {SECTION_HEADING}\n\n{}",
+                render_block(&SPEC_ROWS, "../../reference/limits.md")
+            ),
+        );
+        put(
+            LIMITATIONS,
+            &format!(
+                "# limitations\n\n{}",
+                render_block(&LIMITATION_ROWS, "reference/limits.md")
+            ),
+        );
+        dir
+    }
+
+    #[test]
+    fn a_drifted_document_is_reported_and_write_repairs_it() {
+        let dir = clean_root();
+        assert_eq!(
+            check(dir.path(), false).expect("checks"),
+            Vec::<String>::new()
+        );
+
+        // Seeded drift: a spec states a limit the table does not.
+        let spec = dir.path().join("docs/api/demo/spec.md");
+        let drifted = fs::read_to_string(&spec)
+            .expect("read")
+            .replace("4 194 304", "9 999 999");
+        assert!(
+            drifted.contains("9 999 999"),
+            "the seed must change the block"
+        );
+        fs::write(&spec, drifted).expect("write");
+        let found = check(dir.path(), false).expect("checks");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("docs/api/demo/spec.md: differs from the limits table"),
+            "{found:?}"
+        );
+
+        // `--write` regenerates it, and the next check is clean.
+        assert!(check(dir.path(), true).expect("writes").is_empty());
+        assert!(check(dir.path(), false).expect("checks").is_empty());
+    }
+
+    #[test]
+    fn a_stale_reference_and_a_spec_that_lost_its_markers_are_reported() {
+        let dir = clean_root();
+        fs::write(dir.path().join(REFERENCE), "stale\n").expect("write");
+        fs::write(
+            dir.path().join("docs/api/demo/spec.md"),
+            format!("# demo\n\n## {SECTION_HEADING}\n\nno block here\n"),
+        )
+        .expect("write");
+        let found = check(dir.path(), false).expect("checks");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|v| v.starts_with(REFERENCE)), "{found:?}");
+        assert!(
+            found
+                .iter()
+                .any(|v| v.starts_with("docs/api/demo/spec.md: needs exactly one")),
+            "{found:?}"
+        );
+    }
 }
