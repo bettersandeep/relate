@@ -97,6 +97,14 @@ MAX_AGE_DAYS = 35
 MAX_RUNS = 100
 # The whole invocation's `/jobs` reads, across every workflow it judges.
 MAX_TOTAL_READS = 300
+# What the workflows judged later in the order keep for themselves: a workflow
+# stops reading when only this many reads per later workflow would be left, so
+# an early one that cannot settle (ci.yml's PR-only jobs are skipped on every
+# scheduled run, and a nightly job needs weeks of runs) never starves the
+# workflows after it. A quiet workflow settles in one to three reads. On a night
+# under budget the floor is never reached and every read is the same as before;
+# a workflow that needs more than its floor still ends blind or unread, loudly.
+FLOOR_READS = 5
 # What a workflow is named in the blind list when the shared budget was spent before
 # its first run was read: nothing of it was judged, so it can hide any streak.
 UNREAD = "(no run read)"
@@ -160,6 +168,12 @@ class Budget:
 
     left: int = MAX_TOTAL_READS
 
+    def share(self, later: int) -> "Budget":
+        """What the workflow now reading may spend: everything but the floor kept
+        for each of the `later` workflows judged after it. A separate budget, so
+        `history` cuts on one comparison; the caller charges back what it spent."""
+        return Budget(left=self.left - FLOOR_READS * later)
+
 
 class Blind(Exception):
     """A window ended (read cap, shared budget or age bound) while a job that has
@@ -198,7 +212,7 @@ def history(
         if read >= MAX_RUNS:
             cut = f"the newest {MAX_RUNS} runs"
         elif budget.left <= 0:
-            cut = f"the invocation's {MAX_TOTAL_READS} reads"
+            cut = f"its share of the invocation's {MAX_TOTAL_READS} reads"
         elif newest_at - at > timedelta(days=MAX_AGE_DAYS):
             cut = f"{MAX_AGE_DAYS} days"
         if cut:
@@ -354,16 +368,20 @@ def retire_unscheduled(gh: Gh, scheduled: list[str], only: str | None) -> list[s
     return said
 
 
-def alert(gh: Gh, repo: str, root: Path, only: str | None = None, current_run: int | None = None) -> list[str]:
+def alert(
+    gh: Gh, repo: str, root: Path, only: str | None = None, current_run: int | None = None, budget: Budget | None = None
+) -> list[str]:
     gates = (root / "docs/testing/verification-gates.md").read_text()
     said = []
     blind: list[str] = []
-    budget = Budget()
+    budget = budget or Budget()
     scheduled = scheduled_workflows(root)
-    for workflow in scheduled:
-        if only is not None and workflow != only:
-            continue
-        found, cut_off = history(gh, repo, workflow, current_run if workflow == only else None, budget)
+    judged = [w for w in scheduled if only is None or w == only]
+    for position, workflow in enumerate(judged):
+        share = budget.share(len(judged) - position - 1)
+        offered = share.left
+        found, cut_off = history(gh, repo, workflow, current_run if workflow == only else None, share)
+        budget.left -= offered - share.left
         blind += [f"{workflow} / {name}" for name in cut_off]
         for job, runs in sorted(found.items()):
             title = f"{TITLE_PREFIX}: {workflow} / {job}"

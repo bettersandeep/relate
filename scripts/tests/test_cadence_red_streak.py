@@ -355,6 +355,81 @@ class SparseJobs(unittest.TestCase):
         self.assertEqual(gh.job_fetches, 1)
 
 
+class SharedBudgetFloor(unittest.TestCase):
+    """A night shaped like 2026-12-29: two workflows (ci.yml, background-cadences.yml)
+    each hold jobs that never settle and read their whole cap, then eleven quiet
+    ones. The early readers may not take what the later workflows need."""
+
+    GREEDY = ("a1.yml", "a2.yml")
+    QUIET = 11
+
+    def night(self):
+        root = tree(self.GREEDY[0])
+        for name in self.GREEDY[1:]:
+            (root / ".github/workflows" / name).write_text("on:\n  schedule:\n    - cron: '0 * * * *'\njobs: {}\n")
+        for n in range(self.QUIET):
+            (root / ".github/workflows" / f"q{n:02}.yml").write_text("on:\n  schedule:\n    - cron: '0 * * * *'\njobs: {}\n")
+        return root
+
+    def gh(self):
+        runs = six_hourly(30)
+
+        class Night(SeededHistory):
+            def __init__(self):
+                super().__init__(runs, self.jobs)
+                self.read = {}
+                self.current = None
+
+            def jobs(self, index):
+                if self.current in SharedBudgetFloor.GREEDY:
+                    return [job("Never lane", "skipped", runs[index][0])]
+                return [job("Lane", "success", runs[index][0])]
+
+            def __call__(self, args):
+                if args[0] == "api" and "/workflows/" in args[1]:
+                    self.current = args[1].split("/workflows/")[1].split("/")[0]
+                if args[0] == "api" and "/jobs" in args[1]:
+                    self.read[self.current] = self.read.get(self.current, 0) + 1
+                return super().__call__(args)
+
+        return Night()
+
+    def test_a_night_that_would_starve_the_late_workflows_judges_every_one(self):
+        gh = self.gh()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            alert.alert(gh, "o/r", self.night(), budget=alert.Budget(left=150))
+        self.assertEqual(len(gh.read), len(self.GREEDY) + self.QUIET, "every scheduled workflow was read at least once")
+        self.assertTrue(all(gh.read[f"q{n:02}.yml"] >= 1 for n in range(self.QUIET)))
+        self.assertNotIn("was not judged", err.getvalue())
+        self.assertLessEqual(sum(gh.read.values()), 150)
+
+    def test_the_floor_costs_nothing_on_a_night_under_budget(self):
+        gh = self.gh()
+        with redirect_stderr(io.StringIO()):
+            alert.alert(gh, "o/r", self.night())
+        self.assertEqual((gh.read["a1.yml"], gh.read["a2.yml"]), (alert.MAX_RUNS, alert.MAX_RUNS))
+
+    def test_a_budget_too_small_for_every_workflow_is_still_loud(self):
+        gh = self.gh()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(alert.Blind) as raised:
+                alert.alert(gh, "o/r", self.night(), budget=alert.Budget(left=20))
+        self.assertIn("a1.yml / " + alert.UNREAD, raised.exception.jobs)
+        self.assertIn("was not judged", err.getvalue())
+
+    def test_a_greedy_workflow_cut_by_the_floor_with_a_red_job_is_blind_not_silent(self):
+        runs = six_hourly(30)
+        gh = SeededHistory(runs, lambda index: [job("Nightly lane", "failure" if index == 0 else "skipped", runs[index][0])])
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _, blind = alert.history(gh, "o/r", "w.yml", budget=alert.Budget(left=alert.FLOOR_READS))
+        self.assertEqual(blind, ["Nightly lane"])
+        self.assertEqual(gh.job_fetches, alert.FLOOR_READS)
+        self.assertIn("its share of the invocation's", err.getvalue())
+
+
 class RedStreak(unittest.TestCase):
     def test_only_workflows_with_a_schedule_are_read(self):
         self.assertEqual(alert.scheduled_workflows(tree()), ["cad.yml"])
