@@ -102,7 +102,7 @@ for t in test_pr_review_digest test_non_vortex_features test_check_shard_exempti
 	test_spec_harness_ids test_spec_harness_baseline test_check_deny_expiry; do
 	gate "$t" python3 "scripts/tests/$t.py"
 done
-for t in test_ci_gate test_ci_main_lane test_cadence_gates test_workflow_timeouts test_workflow_remediation test_jepsen_workflows test_workflow_alarms test_bolt_concurrency_deadline; do
+for t in test_ci_gate test_ci_main_lane test_cadence_gates test_workflow_timeouts test_workflow_remediation test_jepsen_workflows test_workflow_alarms test_bolt_concurrency_deadline test_nightshift_prompt; do
 	if [ "$yaml_ok" = 1 ]; then
 		gate "$t" python3 "scripts/tests/$t.py"
 	else

@@ -334,16 +334,22 @@ jobs:
         run: .github/scripts/install-opencode.sh
 
       - name: Build task prompt
+        # The prompt carries Linear card text (title, description), which is
+        # author-controlled: it lands in a file under RUNNER_TEMP, never in
+        # $GITHUB_ENV, where a planted PROMPT_EOF line would end the heredoc
+        # and turn the rest of the text into NAME=VALUE writes for every
+        # later step (the shape opencode-review-reusable.yml fixed, ADR-0603).
+        # Only the fixed runner-controlled path crosses the step boundary.
         run: |
           T=.agents/skills/stellar-review/tools
+          PROMPT_FILE="$RUNNER_TEMP/nightshift-prompt.md"
           {
-            echo 'PROMPT<<PROMPT_EOF'
             cat .github/prompts/stellar-nightshift.md
             echo
             echo "FINDING CLUSTER:"
             python3 $T/nightshift.py cluster --queue .stellar/queue.json --id "$KEY"
-            echo 'PROMPT_EOF'
-          } >> "$GITHUB_ENV"
+          } > "$PROMPT_FILE"
+          echo "PROMPT_FILE=$PROMPT_FILE" >> "$GITHUB_ENV"
 
       - name: Fix cluster (model edits files only)
         # 40 min timed out mid-verify on the 2026-10-18 run (workspace-wide
@@ -357,7 +363,61 @@ jobs:
           STELLAR_NIGHTSHIFT_MODEL: ${{ secrets.STELLAR_NIGHTSHIFT_MODEL || vars.STELLAR_NIGHTSHIFT_MODEL || 'fireworks-ai/accounts/fireworks/routers/glm-fast-latest' }}
           FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
           GH_TOKEN: none
-        run: opencode run --model "$STELLAR_NIGHTSHIFT_MODEL" "$PROMPT"
+          # The model shell must not publish environment variables, PATH
+          # entries, outputs, saved state or a summary into later steps
+          # (ADR-0603): a write to an emptied file command fails.
+          GITHUB_ENV: ''
+          GITHUB_PATH: ''
+          GITHUB_OUTPUT: ''
+          GITHUB_STATE: ''
+          GITHUB_STEP_SUMMARY: ''
+          # The review lanes' deny policy, copied verbatim: every rule of
+          # opencode-review-reusable.yml's OPENCODE_CONFIG_CONTENT, in
+          # order, and no other. A test compares the two lists.
+          OPENCODE_CONFIG_CONTENT: |-
+            {
+              "experimental": {
+                "policies": [
+                  {"action": "permission", "resource": "shell:sudo *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:docker *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:curl *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:wget *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:nc *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:ncat *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:socat *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:ssh *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:scp *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:sftp *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:ftp *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:telnet *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:rsync *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git clone *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git fetch *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git pull *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git push *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git ls-remote *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git submodule *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:*> /dev/tcp/*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:*<>/dev/tcp/*", "effect": "deny"},
+                  {"action": "permission", "resource": "edit:/*", "effect": "deny"},
+                  {"action": "permission", "resource": "edit:/home/runner/work/_temp/*", "effect": "allow"},
+                  {"action": "permission", "resource": "webfetch", "effect": "deny"},
+                  {"action": "permission", "resource": "websearch", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:/usr/bin/sudo *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:/usr/bin/docker *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:/usr/bin/curl *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:/usr/bin/wget *", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:env sudo*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:env docker*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:env curl*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git -C * fetch*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git -C * clone*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git -C * pull*", "effect": "deny"},
+                  {"action": "permission", "resource": "shell:git -C * push*", "effect": "deny"}
+                ]
+              }
+            }
+        run: opencode run --model "$STELLAR_NIGHTSHIFT_MODEL" "$(cat "$PROMPT_FILE")"
 
       # A pristine copy of the tools: the model step edits the working tree,
       # so check-scope and the cluster commands must NOT run from it
@@ -367,6 +427,40 @@ jobs:
 
       - name: Verify scope and fast-tier checks, emit patch
         id: verify
+        env:
+          # Process-start pinning (the review lanes' post steps, ADR-0603):
+          # blanking GITHUB_ENV in the model step does not remove the runner's
+          # env command file under RUNNER_TEMP, which the model shell can
+          # still append to, so anything it published would land in this
+          # step. These fixed values are the most specific Actions env scope
+          # and override it. PATH is not pinned: the fast tier needs the
+          # toolchain's directories on it.
+          BASH_ENV: ''
+          ENV: ''
+          SHELLOPTS: ''
+          BASHOPTS: ''
+          PS4: ''
+          LD_PRELOAD: ''
+          LD_LIBRARY_PATH: ''
+          LD_AUDIT: ''
+          PYTHONSTARTUP: ''
+          PYTHONPATH: ''
+          PYTHONHOME: ''
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
+          PERL5OPT: ''
+          PERL5LIB: ''
+          PERLLIB: ''
+          RUBYOPT: ''
+          RUBYLIB: ''
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_SYSTEM: /dev/null
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_COUNT: '0'
+          GIT_NO_REPLACE_OBJECTS: '1'
+          GIT_GRAFT_FILE: /dev/null
+          RUNNER_TEMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: |
           T=/tmp/pristine/.agents/skills/stellar-review/tools
           Q=$PWD/.stellar/queue.json
