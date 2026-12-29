@@ -186,6 +186,7 @@ pub(crate) mod statement_errors;
 mod stats_short_circuit;
 pub(crate) mod stream;
 pub(crate) mod subquery_eval;
+mod subquery_fold;
 mod subquery_one_hop;
 pub(crate) mod top_k;
 pub(crate) mod union;

@@ -383,6 +383,7 @@ mod string_arg_checks;
 mod string_index_lazy;
 mod string_interpolation;
 mod subclause_aggregation;
+mod subquery_body_fold;
 mod temporal_bare_zone_names;
 mod temporal_chronological_compare;
 mod temporal_chronological_index;

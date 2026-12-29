@@ -559,24 +559,26 @@ fn exists_false_arm_runs_to_fixpoint_identically() {
     assert_eq!(engaged.rows, vec![vec![Value::Bool(false)]]);
 }
 
-/// The walk-pool EXISTS shape is a structural decline, pinned: the
-/// exists kernel arm is the plain-match route (`exists_probe`'s
-/// `plain_match` admits only the DIFFERENT RELATIONSHIPS mode), and the
-/// subquery's own MATCH carries no RETURN suffix for the row rung's
-/// consumer decode — so a REPEATABLE ELEMENTS subquery always answers
-/// on the DFS probe: identical rows, zero engagements, never a wrong
-/// answer. (The bounded walk-pool ROW shapes engage through the match
-/// ladder — the matrix and the proptest carry those; relaxing this
-/// decline is rider-wiring work, not a differential finding.)
+/// The walk-pool EXISTS shape rides the row rung, not the exists kernel
+/// arm: that arm is the plain-match route (`exists_probe`'s `plain_match`
+/// admits only the DIFFERENT RELATIONSHIPS mode), so a REPEATABLE ELEMENTS
+/// body is answered by the subquery fold (`subquery_fold`), whose
+/// `RETURN count(*)` gives the row rung the consumer it decodes. The
+/// stood-down engine answers the same, for a pair in reach and one out of
+/// it.
 #[test]
-fn walk_pool_exists_statements_decline_to_the_probe() {
+fn walk_pool_exists_statements_engage_through_the_fold() {
     let g = ring_graph();
-    let declined = differential_declined(
-        &g,
-        "RETURN EXISTS { MATCH REPEATABLE ELEMENTS \
-         (x:Geo {id:'n0'})-[:LINK*1..3]-(y:Geo {id:'n3'}) } AS hit",
-    );
-    assert_eq!(declined.rows, vec![vec![Value::Bool(true)]]);
+    for (target, hit) in [("n3", true), ("zz", false)] {
+        let engaged = differential(
+            &g,
+            &format!(
+                "RETURN EXISTS {{ MATCH REPEATABLE ELEMENTS \
+                 (x:Geo {{id:'n0'}})-[:LINK*1..3]-(y:Geo {{id:'{target}'}}) }} AS hit"
+            ),
+        );
+        assert_eq!(engaged.rows, vec![vec![Value::Bool(hit)]]);
+    }
 }
 
 /// The re-arrival rule's named shapes (the rearival suite's graphs) as

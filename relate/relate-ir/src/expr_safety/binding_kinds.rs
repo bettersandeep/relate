@@ -242,7 +242,18 @@ impl BindingKinds {
         patterns: &[PathPattern],
         params: &BTreeMap<String, Value>,
     ) -> bool {
-        self.match_parts_cannot_raise_under(patterns, None, ParamPolicy::BoundIn(params))
+        self.match_parts_cannot_raise_with_params(patterns, None, params)
+    }
+
+    /// [`Self::match_parts_cannot_raise`] with concrete `params`: a parameter
+    /// leaf is raise-free only when `params` carries it.
+    pub fn match_parts_cannot_raise_with_params(
+        &self,
+        patterns: &[PathPattern],
+        where_clause: Option<&Expr>,
+        params: &BTreeMap<String, Value>,
+    ) -> bool {
+        self.match_parts_cannot_raise_under(patterns, where_clause, ParamPolicy::BoundIn(params))
     }
 
     /// Whether every expression in `items` cannot raise when evaluated over

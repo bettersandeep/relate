@@ -212,7 +212,7 @@ fn a_counted_match_body_agrees_with_its_materialized_rows() {
         let returned = format!("{body} RETURN 1 AS one");
         let query = format!(
             "MATCH (a:N) RETURN a.id AS id, count {{ {body} }} AS folded, \
-             count {{ {returned} }} AS held, \
+             size(COLLECT {{ {returned} }}) AS held, \
              count {{ {body} UNION ALL {body} }} AS doubled ORDER BY id"
         );
         let res = conn
