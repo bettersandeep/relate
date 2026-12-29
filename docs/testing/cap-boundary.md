@@ -69,7 +69,7 @@ The nesting rows run in `surfaces/relate-wasm/tests/input-caps.test.mjs`
 against the built bundle, each statement in a fresh process on a fresh
 instance. On wasm there is no worker thread: the engine's frames run on the
 embedder's native call stack (about 1 MB in Node and on a page), not on the
-16 MiB link stack, and a near-cap statement spends a large share of it, so its
+8 MiB link stack (ADR-1069), and a near-cap statement spends a large share of it, so its
 outcome depends on the harness's own stack depth and the engine's tier. A
 fresh process makes the outcome a function of the build alone. The statements
 are not copied into JavaScript and not committed: the native test

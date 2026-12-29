@@ -619,6 +619,9 @@ jobs:
       - name: WASM large parameter decodes in one pass and refuses cleanly
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: node --max-old-space-size=4096 --test surfaces/relate-wasm/tests/large-param.test.mjs
+      - name: WASM fresh-instance footprint stays under its ceiling (ADR-1069)
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: node --test surfaces/relate-wasm/tests/baseline-memory.test.mjs
       - name: WASM bundle clones into a writable in-memory store (ADR-0952)
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: node --test surfaces/relate-wasm/tests/clone-bundle-memory.test.mjs

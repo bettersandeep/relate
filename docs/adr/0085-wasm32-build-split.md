@@ -129,3 +129,4 @@ No new cargo features.
 builds can also leave the Parquet codec out. The target gates above stay
 for platform limits; Parquet code compiles only under
 `all(feature = "parquet", not(target_arch = "wasm32"))`.
+- Decision 5's 16 MiB link stack is now 8 MiB: see [ADR-1069](./1069-wasm-link-stack-8-mib.md).

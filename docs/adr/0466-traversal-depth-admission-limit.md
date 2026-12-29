@@ -173,3 +173,4 @@ stack, and cannot rely on a server-sized thread stack.
   `allShortestPaths()` expressions are exempt from `max_traversal_depth`,
   and `MAX_TRAVERSAL_DEPTH_CEILING` is raised to `10,000` (with the 500-hop
   default retained for general enumeration).
+- The 16 MiB WebAssembly stack this ADR sizes against is now 8 MiB, and no walker recurses on it any longer: see [ADR-1069](./1069-wasm-link-stack-8-mib.md).

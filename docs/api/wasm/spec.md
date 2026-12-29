@@ -235,6 +235,11 @@ field; an unknown key, a wrong type, or a value the engine refuses
 const db = new RelateDb(false, "ontology", { maxTraversalDepth: 1200 });
 ```
 
+**Fixed footprint (ADR-1069).** A fresh instance's linear memory is about 10 MiB: an 8 MiB link
+stack reservation plus the module's static data. Pages that open several instances pay it once per
+instance, before any query runs. The nesting budget, the traversal-depth limit and the memory
+backstop below do not depend on the reservation.
+
 **Physical memory backstop and result memory (ADR-0950, ADR-0975).** WebAssembly linear memory
 never shrinks (`memory.grow` is monotonic) and is capped at 4 GiB, so allocation failure aborts
 the runtime with `WebAssembly.RuntimeError: unreachable`, permanently poisoning the instance.

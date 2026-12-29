@@ -1,10 +1,12 @@
 # wasm32 has a 1 MiB default stack. The relate planner and executor
 # recurse deep enough that non-trivial queries (e.g. MATCH (n) RETURN n)
 # stack-overflow, which wasm surfaces as "memory access out of bounds".
-# Native uses a 64 MiB worker stack (see relate/relate/src/lib.rs);
-# 16 MiB is a comfortable browser-friendly middle ground.
+# Native uses a 64 MiB worker stack (see relate/relate/src/lib.rs).
+# 8 MiB is twice the smallest size that passes the wasm stack tests (4 MiB;
+# 2 MiB fails) and costs 8 MiB less linear memory per instance than the
+# former 16 MiB (ADR-1069).
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "link-arg=-zstack-size=16777216"]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]
 
 # Linux x86-64: pin the target CPU at the x86-64 baseline — identical to
 # rustc's default, stated positively. The release lane's
