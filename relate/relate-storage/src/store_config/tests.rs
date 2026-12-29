@@ -108,10 +108,36 @@ fn every_invalid_exclude_pattern_refuses_naming_the_key() {
 }
 
 #[test]
+fn version_defaults_to_one_when_omitted() {
+    let empty = read_vfs(&root_with("{}\n"))
+        .unwrap()
+        .expect("an empty mapping parses under version 1");
+    assert_eq!(empty.preview().features(), PreviewFeatures::none());
+    assert_eq!(empty.ontology(), None);
+    assert!(empty.exclude().is_empty());
+    assert_eq!(empty.codec(), None);
+
+    let config = read_vfs(&root_with(
+        "preview: [ontology, ontology-tools]\nfolder:\n  ontology: schema/onto.yaml\n  exclude: [inbox/**]\n  codec: lines\n",
+    ))
+    .unwrap()
+    .expect("versionless config parses under version 1");
+    assert_eq!(
+        config.preview().features(),
+        PreviewFeatures::parse("ontology,ontology-tools").features()
+    );
+    assert!(config.preview().warnings().is_empty());
+    assert_eq!(config.ontology(), Some("schema/onto.yaml"));
+    assert_eq!(config.exclude(), &["inbox/**"]);
+    assert_eq!(config.codec().map(DeclaredCodec::name), Some("lines"));
+}
+
+#[test]
 fn every_invalid_shape_fails_closed_naming_the_file() {
     for (config, needle) in [
         // Unknown keys at both levels: serde names the known ones.
         ("version: 1\nextra: yes\n", "unknown field `extra`"),
+        ("extra: yes\n", "unknown field `extra`"),
         (
             "version: 1\nmarkdown:\n  extra: yes\n",
             "unknown field `extra`, expected `ontology` or `exclude`",
@@ -120,8 +146,12 @@ fn every_invalid_shape_fails_closed_naming_the_file() {
             "version: 2\n",
             "format version 2 is not one this engine reads",
         ),
-        ("preview: [ontology]\n", "missing field `version`"),
+        (
+            "version: 0\n",
+            "format version 0 is not one this engine reads",
+        ),
         ("version: one\n", "invalid type"),
+        ("version: null\n", "invalid type"),
         ("version: 1\npreview: ontology\n", "invalid type"),
         ("version: 1\npreview: [1]\n", "invalid type"),
         ("version: 1\nmarkdown: 7\n", "invalid type"),
@@ -742,6 +772,16 @@ fn check_property(path: &[&str], key: &str, rule: &serde_json::Value) {
                     "{path:?}.{key}: only the constant"
                 );
             }
+            "default" => {
+                assert!(
+                    accepts(&without_key(path, key)),
+                    "{path:?}.{key}: omitting a key with a default is accepted"
+                );
+                assert!(
+                    accepts(&with_key(path, key, value.clone())),
+                    "{path:?}.{key}: its default value is accepted"
+                );
+            }
             "oneOf" => {
                 for branch in value.as_array().expect("oneOf is a list") {
                     check_branch(path, key, branch);
@@ -800,7 +840,7 @@ fn check_branch(path: &[&str], key: &str, branch: &serde_json::Value) {
 
 /// The smallest document the reader accepts.
 fn minimal() -> serde_json::Value {
-    serde_json::json!({ "version": FORMAT_VERSION })
+    serde_json::json!({})
 }
 
 /// The object at `path` inside `document`, each missing level created

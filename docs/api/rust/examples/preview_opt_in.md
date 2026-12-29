@@ -12,7 +12,8 @@ the embedder's source, and the only
 one a wasm host has), and the
 store-committed `relate.yaml` `preview:` list (a directory store's
 declared client contract, or a `.rl` bundle's in-band copy: the engine
-never edits the file; an unknown key or format version fails the open
+never edits the file; `version` defaults to `1` when omitted (ADR-1079),
+an unknown key or format version fails the open
 naming the file, while an unknown preview feature name warns and is ignored). None removes; no runtime surface — procedure, API, or
 command — reads or writes the set afterwards.
 

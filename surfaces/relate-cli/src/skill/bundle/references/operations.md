@@ -134,8 +134,9 @@ flag.
 Before generating Cypher from a natural-language request, load the ontology
 first: `relate query --preview ontology "CALL db.ontology.get()"
 --database ./mydata` (or `RELATE_PREVIEW=ontology` ahead of the run, or a
-`relate.yaml` with `preview: [ontology]` committed at the store's root —
-ADR-0719; the three sources are additive. For a `.rl` bundle, put that
+`relate.yaml` with `version: 1` and `preview: [ontology]` committed at the
+store's root — ADR-0719; `version` defaults to `1` when omitted, ADR-1079;
+the three sources are additive. For a `.rl` bundle, put that
 `relate.yaml` next to the `.rl` file: the next writable open stores it
 in the bundle and renames it `relate.loaded.yaml`; an empty one clears
 the bundle's contract). The four `db.ontology.*`
@@ -173,7 +174,8 @@ recipes below. The full surface (`set`, `get`, `drop`, `apply`) is in
 > preview feature (alongside `db.ontology.*`), while MCP ontology tool
 > exposure (`--tools list|search`) gates behind the separate `ontology-tools`
 > preview feature (`--preview ontology-tools`, `RELATE_PREVIEW=ontology-tools`,
-> or `preview: [ontology-tools]` in `relate.yaml`, ADR-0912) so tool exposure
+> or `version: 1` + `preview: [ontology-tools]` in `relate.yaml`, ADR-0912;
+> `version` defaults to `1` when omitted, ADR-1079) so tool exposure
 > stays opt-in independently. Without `ontology-tools`, MCP hides all catalog
 > and discovery tools and passing `--tools list` or `--tools search` fails
 > closed at startup.

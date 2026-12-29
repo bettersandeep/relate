@@ -28,8 +28,9 @@ flag (the same grammar — an unknown name warns on stderr and is ignored
 while valid names still take effect), and a `relate.yaml` with a
 `preview:` list committed at the store's root (the store's declared
 client contract — every run against that store resolves it, no
-environment or flag involved; the engine never edits the file; an
-unknown key or format version fails the open naming the file, while an
+environment or flag involved; the engine never edits the file; `version`
+defaults to `1` when omitted (ADR-1079), an unknown key or format version
+fails the open naming the file, while an
 unknown preview feature name warns on stderr and is ignored; its
 `folder.ontology` key, alias `markdown.ontology`, locates
 the committed ontology a markdown vault or folder store reads, ADR-0837).

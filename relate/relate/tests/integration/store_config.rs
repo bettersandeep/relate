@@ -44,6 +44,25 @@ fn a_native_store_resolves_its_declared_surface() {
     );
 }
 
+#[test]
+fn a_config_omitting_version_defaults_to_format_version_one() {
+    let dir = tempfile::tempdir().unwrap();
+    write_store_config(dir.path(), "preview: [ontology, ontology-tools]\n");
+    let db = open(dir.path(), OpenOptions::default()).unwrap();
+    assert_eq!(
+        preview_rows(&db),
+        ["relate.preview.ontology", "relate.preview.ontology-tools"]
+    );
+    let mut conn = db.connect().unwrap();
+    assert_eq!(
+        scalar_one(
+            &mut conn,
+            "SHOW PROCEDURES YIELD name WHERE name STARTS WITH 'db.ontology.' RETURN count(*)"
+        ),
+        Value::Int(4)
+    );
+}
+
 /// The union (ADR-0719 decision 3) across the typed and store sources:
 /// each adds, none removes — the store declares one feature, the typed
 /// opt-in another, and the open resolves both.

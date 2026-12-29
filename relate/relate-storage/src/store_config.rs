@@ -42,9 +42,14 @@ use serde::Deserialize;
 use crate::vfs::Vfs;
 use crate::{Error, Result, SnapshotCodecKind, StoreTarget};
 
-/// The config format version this engine reads (ADR-0719 decision 2):
-/// the file format's own forward compatibility, never an engine pin.
+/// The config format version this engine reads (ADR-0719 decision 2,
+/// ADR-1079): the file format's own forward compatibility, never an engine
+/// pin. Omitting `version` defaults to this value.
 const FORMAT_VERSION: u64 = 1;
+
+fn default_format_version() -> u64 {
+    FORMAT_VERSION
+}
 
 /// The store's client contract as the file declared it (ADR-0719, ADR-0931):
 /// the preview declaration (enabled listed features plus any unknown-name
@@ -149,6 +154,7 @@ impl StoreConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default = "default_format_version")]
     version: u64,
     #[serde(default)]
     preview: Vec<String>,

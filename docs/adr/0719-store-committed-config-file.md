@@ -26,6 +26,7 @@ REFERENCES:
   - "[[adr/0837-folder-codec-commit-gate-and-ontology]]"
   - "[[adr/0896-a-store-names-its-folder-codec]]"
   - "[[adr/0931-warn-on-unknown-preview-features]]"
+  - "[[adr/1079-relate-yaml-default-version]]"
 ---
 
 # 0719: A store-committed config file
@@ -327,3 +328,6 @@ env var is, and per-store the way nothing today is.
   a warning and is ignored instead of refusing the open, while unknown
   YAML keys, wrong format versions, wrong value types, and uncompiled
   cargo-feature rows remain fail-closed.
+- [ADR-1079](./1079-relate-yaml-default-version.md) revises decision 2
+  so `version` defaults to `1` when omitted from `relate.yaml`, while
+  explicit unknown or wrongly typed `version` values remain fail-closed.
