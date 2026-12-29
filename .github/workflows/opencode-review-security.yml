@@ -16,14 +16,14 @@ jobs:
   security-review:
     # Reviews run on drafts too — they are the draft fast gate's
     # feedback loop (agents iterate on them before ready-for-review).
-    # Require the PR head to live in this repository. The
-    # previous author_association gate (MEMBER/OWNER/COLLABORATOR) was
-    # dropped: the pull_request payload value proved unreliable on this
-    # internal repo (six systematic zero-step skips on PR #53 despite a
-    # MEMBER author), and it is moot here — forking is disabled, so every
-    # PR author is necessarily an org member. The same-repo check keeps a
-    # token-spend guard that still skips fork PRs (without consuming
-    # Actions minutes or model tokens) if the repo ever goes public.
+    # Require the PR head to live in this repository. The repository is
+    # public and forking is allowed: a fork PR runs without repository
+    # secrets and with a read-only token, so this lane could not review it,
+    # and the check skips it without consuming Actions minutes or model
+    # tokens. The previous author_association gate
+    # (MEMBER/OWNER/COLLABORATOR) was dropped: the pull_request payload
+    # value proved unreliable (six systematic zero-step skips on PR #53
+    # despite a MEMBER author).
     if: github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
