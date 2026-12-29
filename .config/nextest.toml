@@ -31,6 +31,15 @@ path = "junit.xml"
 filter = "package(relate-bolt)"
 retries = 0
 
+# A concurrency case that blocks is killed and reported as a TIMEOUT naming
+# the case, instead of holding the job until the action timeout with no
+# output (the 2026-12-28 hourly hang, REL8-4542). The suite runs in about 2 s
+# and its longest legitimate wait is a 90 s slot-recovery retry, so 60 s x 3
+# is a hang, never a slow runner. Never raise it to pass.
+[[profile.default.overrides]]
+filter = "package(relate-bolt) & binary(concurrency)"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Gate tests run with no retry. A gate that fails and then passes on the
 # retry comes out green, labelled FLAKY in a summary nobody reads: the rule
 # is no flaky gates, and the Database crash model waits on wall-clock quiet

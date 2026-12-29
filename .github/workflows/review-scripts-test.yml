@@ -178,6 +178,8 @@ jobs:
         run: python3 scripts/tests/test_workflow_remediation.py
       - name: Check the scheduled lanes' alarms stay loud (a crash is red or filed)
         run: python3 scripts/tests/test_workflow_alarms.py
+      - name: Check a hung bolt concurrency case fails the leg by name
+        run: python3 scripts/tests/test_bolt_concurrency_deadline.py
 
       - name: Check releases.json skeleton contract
         run: python3 scripts/compare-releases-json-skeletons.py

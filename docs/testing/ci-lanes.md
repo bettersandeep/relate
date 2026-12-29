@@ -149,7 +149,12 @@ All three smoke lanes are already true minimal e2e — no cuts needed:
   (ADR-0368 — the standalone binary is retired), the official Python
   driver smoke, and the
   documented docs/api/bolt examples — the examples are AGENTS.md §2 tests,
-  not smoke-lane bloat.
+  not smoke-lane bloat. The concurrency leg's cases run under a nextest
+  deadline (`.config/nextest.toml`: 60 s x 3): a case that blocks is killed
+  and reported as a TIMEOUT naming it, and the leg's error line says it is a
+  hang to investigate, never a limit to raise. The Sonic stage prints nothing
+  until it ends, so without the deadline a hang looks like a silent job
+  until the action timeout (REL8-4542).
 - **wasm**: `wasm-pack test --headless --firefox` runs
   `surfaces/relate-wasm/tests/smoke.rs` — a handful of browser-API
   tests (worker, blob, read-only) that exist only on wasm32, then the

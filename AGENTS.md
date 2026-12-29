@@ -261,7 +261,10 @@ yourself, never merge over a red gate: escalate to the human driver.
   yours to apply. The old in-code `EXEMPTED` table never comes back.
 - **Job timeouts** (`timeout-minutes` on every CI job): a job past its
   limit shows `cancelled` and "exceeded the maximum execution time"; treat
-  it as a hang to investigate and ticket, never raise the limit to pass.
+  it as a hang to investigate and ticket, never raise the limit to pass; a
+  nextest per-case deadline (`.config/nextest.toml`, the bolt concurrency leg:
+  60 s x 3) kills a blocked case and names it TIMEOUT — the same rule: a hang
+  to find, never a deadline to raise.
 - **Answer audits and matrices** (loadtest/perf-det audits, safe-mode and
   constraint matrices, crash model): a wrong answer is an engine bug, file
   it with the reproduction; a shrink-only list entry is never added to pass.

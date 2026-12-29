@@ -471,7 +471,16 @@ stages:
             cargo nextest run -p relate-bolt --lib --partition "count:${shard}/4"
             ;;
           concurrency)
-            cargo nextest run -p relate-bolt --test concurrency
+            # The stage prints nothing until it ends, so a hung case left the
+            # job silent until the action timeout (REL8-4542). nextest kills a
+            # case past its deadline (.config/nextest.toml) and names it; this
+            # says what that means.
+            rc=0
+            cargo nextest run -p relate-bolt --test concurrency || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::bolt concurrency leg failed (exit $rc). A case reported TIMEOUT above hung past its deadline: that is a hang to investigate in the named case (the server or the client side of its socket), never a limit to raise. Escalate with the case name and the run URL." >&2
+            fi
+            exit "$rc"
             ;;
           e2e)
             # The boltkit .bolt script replay harness runs with the e2e
