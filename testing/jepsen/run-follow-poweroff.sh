@@ -26,7 +26,7 @@ CHECKPOINT_INTERVAL_SECS="${CHECKPOINT_INTERVAL_SECS:-5}"
 PIN_KNOWN_DEFECT="${PIN_KNOWN_DEFECT:-1}"
 COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.lazyfs.yml)
 
-if ! docker run --rm --privileged --device /dev/fuse ubuntu:24.04 \
+if ! docker run --rm --privileged --device /dev/fuse ubuntu:26.04 \
         sh -c 'test -c /dev/fuse' >/dev/null 2>&1; then
   echo "SKIP: no /dev/fuse reachable in docker containers on this host. Nothing ran." >&2
   exit 77

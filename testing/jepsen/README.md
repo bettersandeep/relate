@@ -305,7 +305,7 @@ surviving backing root and WAL replay recovers exactly the fsynced commits.
 - **Topology**: docker-compose.lazyfs.yml (merged over the stock docker-compose.yml by
   run-poweroff.sh ONLY — the stock project never touches FUSE) swaps the DB node for the
   lazyfs rig (db-lazyfs.Dockerfile: the SAME product binaries copied out of
-  `relate-bolt:latest`, on an ubuntu:24.04 userspace that mounts lazyfs) running
+  `relate-bolt:latest`, on an ubuntu:26.04 userspace that mounts lazyfs) running
   privileged with `/dev/fuse`, its store on the lazyfs mount (`/mnt/lazyfs/graph`). The
   durability mode and checkpoint interval travel on the stock compose env channel
   (`RELATE_DURABILITY_MODE`, `RELATE_CHECKPOINT_INTERVAL_SECS`) and the harness

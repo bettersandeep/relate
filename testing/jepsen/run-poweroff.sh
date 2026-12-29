@@ -82,9 +82,9 @@ COMPOSE=(compose -f docker-compose.yml -f docker-compose.lazyfs.yml)
 # The cheap guard. --device /dev/fuse fails on hosts without the node;
 # the mknod fallback is the recipe's (a privileged container can mknod
 # when the kernel has fuse but the runtime did not pass the device).
-if ! docker run --rm --privileged --device /dev/fuse ubuntu:24.04 \
+if ! docker run --rm --privileged --device /dev/fuse ubuntu:26.04 \
         sh -c 'test -c /dev/fuse' >/dev/null 2>&1 \
-   && ! docker run --rm --privileged ubuntu:24.04 \
+   && ! docker run --rm --privileged ubuntu:26.04 \
         sh -c 'mknod /dev/fuse c 10 229 2>/dev/null; test -c /dev/fuse' \
         >/dev/null 2>&1; then
     echo "SKIP: no /dev/fuse reachable in docker containers on this host —" \
