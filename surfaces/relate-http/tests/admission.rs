@@ -13,13 +13,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relate::Database;
 use relate_auth::AuthConfig;
 use relate_http::{serve, serve_handler, HttpConfig};
 use relate_serve::{
-    DEFAULT_BODY_DEADLINE, DEFAULT_HEADER_DEADLINE, DEFAULT_MAX_CONNECTIONS, MAX_ADMISSION_DEADLINE,
+    ConnectionCap, DEFAULT_BODY_DEADLINE, DEFAULT_HEADER_DEADLINE, DEFAULT_MAX_CONNECTIONS,
+    MAX_ADMISSION_DEADLINE,
 };
 use relate_test_support::loopback::{
     assert_dropped_while_trickling, exchange, request, LOOPBACK_HOST,
@@ -40,6 +41,22 @@ fn start(config: HttpConfig) -> u16 {
         .expect("serve starts")
     });
     port
+}
+
+/// Wait until the server holds exactly `n` permits. Admission state is
+/// decided by this observable count, never by a sleep: the accept loop
+/// takes a permit before the handler runs and the handler thread drops it
+/// at the end of the connection.
+fn wait_for_open(cap: &ConnectionCap, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cap.open() != n {
+        assert!(
+            Instant::now() < deadline,
+            "the server never reached {n} open connections (now {})",
+            cap.open()
+        );
+        thread::yield_now();
+    }
 }
 
 fn config() -> HttpConfig {
@@ -134,6 +151,8 @@ fn a_normal_client_is_served_under_the_deadline() {
 fn the_cap_admits_a_legitimate_client_and_refuses_the_next_connection() {
     let mut config = config();
     config.max_connections = 4;
+    let cap = Arc::new(ConnectionCap::new(4));
+    config.connection_cap = Some(Arc::clone(&cap));
     // Long enough that the idle holders stay admitted while the test
     // probes the cap.
     config.header_deadline = Duration::from_secs(10);
@@ -145,11 +164,15 @@ fn the_cap_admits_a_legitimate_client_and_refuses_the_next_connection() {
         .collect();
     // Wait until their permits are taken (the accept loop hands them out
     // before the handler blocks on the header read).
-    thread::sleep(Duration::from_millis(100));
+    wait_for_open(&cap, 3);
 
     // The fourth slot serves a legitimate client at the cap.
     let (status, body) = exchange(port, discovery().as_bytes());
     assert_eq!(status, 200, "{body:?}");
+    // The legitimate client's permit is released with its connection; the
+    // cap is observably back to the three idle holders before the excess
+    // opens, so no release can land after the accept loop refused one.
+    wait_for_open(&cap, 3);
 
     // More idle connections than free slots: the accept loop admits up to
     // the cap and closes the rest. Opening an excess makes the "cap is
@@ -157,10 +180,19 @@ fn the_cap_admits_a_legitimate_client_and_refuses_the_next_connection() {
     let excess: Vec<TcpStream> = (0..8)
         .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
         .collect();
-    thread::sleep(Duration::from_millis(200));
+    // Exactly one excess socket takes the last slot; the rest are refused.
+    // The cap is observably full before the probe.
+    wait_for_open(&cap, 4);
     let mut over = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    over.write_all(discovery().as_bytes()).unwrap();
+    // Set before anything else: macOS refuses `setsockopt` (EINVAL) on a
+    // socket the peer has already closed, which the refused connection is.
     over.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    match over.write_all(discovery().as_bytes()) {
+        Ok(()) => {}
+        // The refusal can land before the request does.
+        Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {}
+        Err(e) => panic!("the over-cap probe failed to send: {e}"),
+    }
     let mut response = Vec::new();
     match over.read_to_end(&mut response) {
         Ok(_) => {}
@@ -178,19 +210,9 @@ fn the_cap_admits_a_legitimate_client_and_refuses_the_next_connection() {
     // Freeing slots restores service: a legitimate client is served again.
     drop(idle);
     drop(excess);
-    let restored = (0..40).find_map(|_| {
-        let (status, _) = exchange(port, discovery().as_bytes());
-        if status == 200 {
-            Some(())
-        } else {
-            thread::sleep(Duration::from_millis(50));
-            None
-        }
-    });
-    assert!(
-        restored.is_some(),
-        "the cap never released its slots to a legitimate client"
-    );
+    wait_for_open(&cap, 0);
+    let (status, body) = exchange(port, discovery().as_bytes());
+    assert_eq!(status, 200, "{body:?}");
 }
 
 #[test]

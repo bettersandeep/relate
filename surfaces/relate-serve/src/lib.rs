@@ -366,6 +366,13 @@ impl ConnectionCap {
         self.max
     }
 
+    /// Connections currently holding a permit. A live reading, for tests
+    /// and diagnostics that must wait on admission state instead of a
+    /// sleep; never a gate (the value can change the moment it is read).
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+
     /// Admit one connection, or return `None` at cap (the caller's policy
     /// is accept-then-close). `max == 0` is unlimited and never refuses
     /// (ADR-0333). The permit holds the slot until dropped.
