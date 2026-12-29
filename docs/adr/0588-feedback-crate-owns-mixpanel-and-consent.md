@@ -217,3 +217,7 @@ ADR's §4). Revised, still within this ADR's consent model:
   supersedes the statements here that the telemetry opt-out ladder
   suppresses the agent send, the error hint and the state line: the grant
   alone gates them. The ladder still suppresses the grant ask.
+- [ADR-1080](./1080-mcp-submit-feedback.md) exposes the same feedback pipeline
+  as the `submit_feedback` tool on the product MCP server (`relate serve --mcp`,
+  emitting `surface: "mcp"`), revising §4's rejection of an MCP feedback path
+  now that the product MCP server is launched by hosts.

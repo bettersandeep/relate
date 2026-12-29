@@ -68,13 +68,13 @@ fn post_only_response() -> HttpResponse {
 /// dispatch, with no credential check. Private — only the admission-gated
 /// connection path may call it, so there is exactly one live enforcement
 /// point per path.
-fn answer(server: &McpServer, method: &str, body: &str) -> HttpResponse {
+fn answer(server: &McpServer, method: &str, user_agent: Option<&str>, body: &str) -> HttpResponse {
     // RFC 9110 methods are case-sensitive (browsers only ever send
     // uppercase POST) — one exact predicate, shared by every POST gate.
     if method != "POST" {
         return post_only_response();
     }
-    match server.handle_message(body) {
+    match server.handle_message_with_user_agent(body, user_agent) {
         Some(response) => HttpResponse {
             status: 200,
             headers: Vec::new(),
@@ -115,7 +115,7 @@ pub fn handle_http(
         response.headers = failure.challenge.into_iter().collect();
         return response;
     }
-    answer(server, method, body)
+    answer(server, method, None, body)
 }
 
 /// Serve the streamable-HTTP transport on an already-bound listener: the
@@ -218,7 +218,10 @@ fn handle_connection(
             // already been consumed, so there is nothing to drain.
             let head = request.head;
             match String::from_utf8(request.body) {
-                Ok(body) => (answer(server, &head.method, &body), DrainPlan::None),
+                Ok(body) => (
+                    answer(server, &head.method, head.header("user-agent"), &body),
+                    DrainPlan::None,
+                ),
                 Err(_) => (
                     HttpResponse::error(400, "body is not UTF-8"),
                     DrainPlan::None,

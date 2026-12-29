@@ -180,6 +180,7 @@ fn search_query_bytes(bytes: usize) -> Kind {
         &server,
         "search_tools",
         args!({"query": "a".repeat(bytes)}),
+        None,
     ))
 }
 

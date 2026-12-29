@@ -178,7 +178,7 @@ fn read_cypher_reports_a_syntax_error_against_the_statement_as_sent() {
             .call(READ_CYPHER, args!({"statement": statement}))
             .map(|_| ())
             .unwrap_err();
-        let ToolError::Engine { detail } = &error else {
+        let ToolError::Engine { detail, .. } = &error else {
             panic!("a syntax error is the engine's own text: {error}");
         };
         assert_eq!(detail, &ran, "{statement}");
@@ -255,18 +255,17 @@ fn an_unknown_tool_is_the_pinned_refusal() {
     // `get_schema` and `report_output` are not statement tools: the former
     // reads the store handle, the latter is the extension mount's lifecycle
     // call, so neither is dispatched here.
-    assert!(matches!(
-        run(GET_SCHEMA, serde_json::json!({})).unwrap_err(),
-        ToolError::UnknownTool { .. }
-    ));
-    assert!(matches!(
-        run(GET_INFO, serde_json::json!({})).unwrap_err(),
-        ToolError::UnknownTool { .. }
-    ));
-    assert!(matches!(
-        run(REPORT_OUTPUT, serde_json::json!({"text": "x"})).unwrap_err(),
-        ToolError::UnknownTool { .. }
-    ));
+    for (name, args) in [
+        (GET_SCHEMA, serde_json::json!({})),
+        (GET_INFO, serde_json::json!({})),
+        (SUBMIT_FEEDBACK, serde_json::json!({})),
+        (REPORT_OUTPUT, serde_json::json!({"text": "x"})),
+    ] {
+        assert!(
+            matches!(run(name, args).unwrap_err(), ToolError::UnknownTool { .. }),
+            "{name} is not a statement tool"
+        );
+    }
 }
 
 #[test]
@@ -400,6 +399,7 @@ fn writes_reads_the_one_tool_table() {
     assert!(!writes(READ_CYPHER));
     assert!(!writes(GET_SCHEMA));
     assert!(!writes(GET_INFO));
+    assert!(!writes(SUBMIT_FEEDBACK));
     assert!(!writes(REPORT_OUTPUT));
     // An unserved name is not a write — its dispatch refuses it first.
     assert!(!writes("drop_everything"));
@@ -424,13 +424,7 @@ fn the_refusal_texts_are_the_pinned_vocabulary() {
         .to_string(),
         "invalid params: missing string \"statement\""
     );
-    assert_eq!(
-        ToolError::Engine {
-            detail: "boom".to_string()
-        }
-        .to_string(),
-        "engine error: boom"
-    );
+    assert_eq!(ToolError::engine("boom").to_string(), "engine error: boom");
     // Every tool refusal is the caller's payload, never a protocol fault.
     assert_eq!(ToolError::ReadOnly.code(), mcp::INVALID_PARAMS);
 }

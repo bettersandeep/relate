@@ -80,9 +80,13 @@ impl StdioSession {
         };
         let db = Database::open_with(spec.database, options)
             .unwrap_or_else(|e| panic!("open {}: {e}", spec.database));
+        static EMPTY_FEEDBACK_DIR: std::sync::OnceLock<tempfile::TempDir> =
+            std::sync::OnceLock::new();
+        let feedback_dir = EMPTY_FEEDBACK_DIR.get_or_init(|| tempfile::tempdir().unwrap());
         let config = McpServerConfig {
             namespace: spec.namespace.to_string(),
             read_only: db.is_read_only(),
+            feedback_config_dir: Some(feedback_dir.path().to_path_buf()),
             ..McpServerConfig::default()
         };
         let server = McpServer::new(db, config).unwrap();
@@ -631,7 +635,7 @@ fn stdio_read_only_refuses_every_non_read_only_tool_called_by_name() {
     session.initialize();
     let listed = tool_names(&mut session);
     let hidden: Vec<&str> = relate_wire::mcp::product_tools()
-        .filter(|(spec, _)| !spec.hints().read_only)
+        .filter(|(_, tool)| tool.writes_graph())
         .map(|(spec, _)| spec.name())
         .collect();
     assert!(

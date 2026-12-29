@@ -2,13 +2,37 @@
 //! and per-call `max_rows` attachment), separated from the mount-shared
 //! [`crate::tools::Tools`] execution bodies.
 
+mod feedback;
 mod info;
 mod ontology;
 #[cfg(test)]
 pub(crate) use ontology::MAX_SEARCH_QUERY_BYTES;
 mod schema;
 
+pub(crate) use feedback::{FeedbackSession, SessionContext};
 pub(crate) use info::{read_resource, resources_list};
+
+#[derive(Debug)]
+pub(crate) struct ToolReply {
+    pub(crate) text: String,
+    pub(crate) is_error: bool,
+}
+
+impl ToolReply {
+    pub(crate) fn ok(text: String) -> Self {
+        Self {
+            text,
+            is_error: false,
+        }
+    }
+
+    pub(crate) fn error(text: String) -> Self {
+        Self {
+            text,
+            is_error: true,
+        }
+    }
+}
 
 use std::time::Duration;
 
@@ -51,18 +75,24 @@ pub(super) fn admits_tool(server: &McpServer, read_only: bool) -> bool {
     !server.read_only() || read_only
 }
 
+/// Whether `server` admits one built-in product tool under its exposure policy,
+/// live feedback consent grant, and read-only flag — the single filter shared
+/// by `tools/list` and `tools/call`. Evaluating `feedback_enabled` only for
+/// `SubmitFeedback` avoids touching `config.json` on non-feedback tool calls.
+fn admits_builtin(server: &McpServer, tool: ProductTool) -> bool {
+    let feedback = tool == ProductTool::SubmitFeedback && feedback::feedback_enabled(server);
+    server
+        .ontology_exposure()
+        .admits_product_tool(tool, server.store_info_enabled(), feedback)
+        && admits_tool(server, !tool.writes_graph())
+}
+
 /// Every built-in product row from [`mcp::TOOL_TABLE`] admitted by `server`'s
-/// current exposure policy and read-only flag — the single filter shared by
-/// `tools/list` and `tools/call`.
+/// current exposure policy, live feedback consent grant, and read-only flag.
 fn admitted_builtins(
     server: &McpServer,
 ) -> impl Iterator<Item = (&'static mcp::ToolSpec, ProductTool)> + '_ {
-    let exposure = server.ontology_exposure();
-    let store_info = server.store_info_enabled();
-    mcp::product_tools().filter(move |(spec, tool)| {
-        exposure.admits_product_tool(*tool, store_info)
-            && admits_tool(server, spec.hints().read_only)
-    })
+    mcp::product_tools().filter(move |(_, tool)| admits_builtin(server, *tool))
 }
 
 /// The `tools/list` result: the wire kit's admitted product rows (with
@@ -110,7 +140,7 @@ fn max_rows_property(server: &McpServer) -> Json {
 /// refusal variant formats through `Display`.
 pub(crate) fn product_tool_text(error: &ToolError) -> String {
     match error {
-        ToolError::Engine { detail } => format!("Error: {detail}"),
+        ToolError::Engine { detail, .. } => format!("Error: {detail}"),
         ToolError::ReadOnly
         | ToolError::WriteOnly
         | ToolError::SchemaOnly
@@ -131,12 +161,22 @@ pub(crate) fn call_tool(
     server: &McpServer,
     name: &str,
     arguments: &Map<String, Json>,
-) -> Result<String, ToolError> {
+    user_agent: Option<&str>,
+) -> Result<ToolReply, ToolError> {
     let Some(base) = name.strip_prefix(server.namespace_prefix()) else {
         return Err(ToolError::unknown_tool(name));
     };
-    if let Some((_, tool)) = admitted_builtins(server).find(|(spec, _)| spec.name() == base) {
-        return dispatch_builtin(server, tool, arguments);
+    if let Some((_, tool)) = mcp::product_tools().find(|(spec, _)| spec.name() == base) {
+        if !admits_builtin(server, tool) {
+            return Err(ToolError::unknown_tool(name));
+        }
+        let result = dispatch_builtin(server, tool, arguments, user_agent);
+        if tool != ProductTool::SubmitFeedback {
+            if let Err(ref err) = result {
+                server.record_failure(tool.name(), err.feedback_error_code());
+            }
+        }
+        return result;
     }
     let catalog = ontology::listed_catalog(server)?;
     let tool = catalog
@@ -144,23 +184,39 @@ pub(crate) fn call_tool(
         .and_then(|catalog| ontology::admitted_catalog_tool(server, catalog, base))
         .ok_or_else(|| ToolError::unknown_tool(name))?;
     ontology::run_catalog_tool(server, tool, arguments)
+        .map(ToolReply::ok)
+        .inspect_err(|err| {
+            server.record_failure(
+                feedback::ONTOLOGY_TOOL_COMMAND_ID,
+                err.feedback_error_code(),
+            );
+        })
 }
 
 fn dispatch_builtin(
     server: &McpServer,
     tool: ProductTool,
     arguments: &Map<String, Json>,
-) -> Result<String, ToolError> {
+    user_agent: Option<&str>,
+) -> Result<ToolReply, ToolError> {
     match tool {
-        ProductTool::GetSchema => call_get_schema(server, arguments),
-        ProductTool::GetInfo => info::call_get_info(server),
+        ProductTool::GetSchema => call_get_schema(server, arguments).map(ToolReply::ok),
+        ProductTool::GetInfo => info::call_get_info(server).map(ToolReply::ok),
         ProductTool::ReadCypher | ProductTool::WriteCypher => {
-            call_cypher(server, arguments, Gate::for_tool_hints(tool.hints()))
+            call_cypher(server, arguments, Gate::for_tool_hints(tool.hints())).map(ToolReply::ok)
         }
-        ProductTool::GetOntology => ontology::call_get_ontology(server, arguments),
-        ProductTool::SearchTools => ontology::call_search_tools(server, arguments),
+        ProductTool::GetOntology => {
+            ontology::call_get_ontology(server, arguments).map(ToolReply::ok)
+        }
+        ProductTool::SearchTools => {
+            ontology::call_search_tools(server, arguments).map(ToolReply::ok)
+        }
         ProductTool::RunReadTool | ProductTool::RunWriteTool => {
             ontology::call_meta_run_tool(server, arguments, Gate::for_tool_hints(tool.hints()))
+                .map(ToolReply::ok)
+        }
+        ProductTool::SubmitFeedback => {
+            feedback::call_submit_feedback(server, arguments, user_agent)
         }
     }
 }
@@ -261,17 +317,24 @@ fn result_envelope_json(outcome: &QueryOutcome, capped: Capped) -> Result<String
 }
 
 /// Shared closed-gate server constructor for the product face's unit suites:
-/// asserts `RELATE_PREVIEW` is unset so ambient env never alters listings.
+/// asserts `RELATE_PREVIEW` is unset and pins `feedback_config_dir` to an
+/// isolated empty directory so ambient host state never alters listings.
 #[cfg(test)]
-fn server_with(config: crate::server::McpServerConfig) -> McpServer {
+fn server_with(mut config: crate::server::McpServerConfig) -> McpServer {
     relate::test_opts::assert_preview_unset();
+    if config.feedback_config_dir.is_none() {
+        static EMPTY_FEEDBACK_DIR: std::sync::OnceLock<tempfile::TempDir> =
+            std::sync::OnceLock::new();
+        let dir = EMPTY_FEEDBACK_DIR.get_or_init(|| tempfile::tempdir().unwrap());
+        config.feedback_config_dir = Some(dir.path().to_path_buf());
+    }
     McpServer::new(relate::Database::open(":memory:").unwrap(), config).unwrap()
 }
 
 /// Shared JSON decode helper for the product face's unit suites.
 #[cfg(test)]
 fn call_json(server: &McpServer, tool: &str, arguments: &Map<String, Json>) -> Json {
-    serde_json::from_str(&call_tool(server, tool, arguments).unwrap()).unwrap()
+    serde_json::from_str(&call_tool(server, tool, arguments, None).unwrap().text).unwrap()
 }
 
 #[cfg(test)]

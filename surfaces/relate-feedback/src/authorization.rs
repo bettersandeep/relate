@@ -126,6 +126,13 @@ pub enum Authorization {
     Expired,
 }
 
+impl Authorization {
+    /// Whether this verdict authorizes sending a feedback report right now.
+    pub fn is_authorized(&self) -> bool {
+        matches!(self, Self::Authorized { .. })
+    }
+}
+
 impl FeedbackConsent {
     /// Load the record from `config.json`; a missing, unreadable, corrupt or
     /// partial file yields the absent record (and `save` refuses to

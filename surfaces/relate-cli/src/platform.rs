@@ -1,30 +1,8 @@
-//! The one os/arch vocabulary the CLI names a host by: the release
-//! channel's asset names (`relate-<os>-<arch>`, ADR-0250 §2, ADR-0431 §1)
-//! and the agent-feedback report's `os` / `os_arch` properties
-//! (ADR-0588) speak the same words, so the Rust-to-word tables live here
-//! once. Each consumer layers its own restriction on top — the channel
-//! publishes macOS and Linux only; the report also names Windows.
+//! Re-exports of the canonical host OS/arch vocabulary owned by
+//! `relate_feedback::report`, shared by the release channel (macOS and Linux)
+//! and agent-feedback reports (also Windows).
 
-/// The vocabulary word for a `std::env::consts::OS` value, or `None` for
-/// an os the vocabulary does not name.
-pub(crate) fn os_word(os: &str) -> Option<&'static str> {
-    match os {
-        "linux" => Some("linux"),
-        "macos" => Some("darwin"),
-        "windows" => Some("windows"),
-        _ => None,
-    }
-}
-
-/// The vocabulary word for a `std::env::consts::ARCH` value, or `None`
-/// for an architecture the vocabulary does not name.
-pub(crate) fn arch_word(arch: &str) -> Option<&'static str> {
-    match arch {
-        "aarch64" => Some("arm64"),
-        "x86_64" => Some("amd64"),
-        _ => None,
-    }
-}
+pub(crate) use relate_feedback::report::{arch_word, os_word};
 
 #[cfg(test)]
 mod tests {

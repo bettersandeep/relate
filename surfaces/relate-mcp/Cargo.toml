@@ -16,10 +16,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 relate = { workspace = true, features = ["parquet"] }
 relate-core = { workspace = true }
 relate-model = { workspace = true }
 relate-auth = { workspace = true }
+relate-codec-host = { workspace = true }
+relate-feedback = { workspace = true }
 relate-http = { workspace = true }
 # The one JSON-RPC error-code table and version constant (ADR-0442): the
 # extension mount's wire kit owns the numbers; this surface re-exports them.
@@ -30,5 +33,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-relate-test-support = { workspace = true, features = ["parity", "wire"] }
+relate-test-support = { workspace = true, features = ["loopback", "parity", "wire"] }
 tempfile = { workspace = true }

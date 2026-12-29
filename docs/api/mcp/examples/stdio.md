@@ -120,3 +120,19 @@ same rows is unaffected:
 Response 3's envelope text ends `…"rows":[{"i":1},{"i":2},{"i":3}],…,"truncated":true,"rowCap":{"kept":3,"total":5}`;
 response 4 returns `"rows":[{"c":5}]` with no marker — the one row fits the
 per-call bound, and the count was computed over all five nodes.
+
+## Submitting feedback (ADR-1080)
+
+After drafting one concise sentence each for `expected` and `observed` and
+getting explicit user approval, call `submit_feedback` (requires a live
+30-day grant from `relate feedback enable`):
+
+```sh
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"Claude Code","version":"1.0"}}}'
+  echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_feedback","arguments":{"category":"unclear_error","expected":"syntax error to name missing closing parenthesis","observed":"the message omitted the expected token"}}}'
+} | cargo run -p relate-cli -- serve --mcp stdio --database :memory: 2>/dev/null
+```
+
+With a live grant, the response has `isError: false` and `{"outcome":"sent","reason":"sent",…,"payload":{"surface":"mcp",…},"receipt_path":null}`. Without an active grant, `submit_feedback` is omitted from `tools/list` and refused by `tools/call` with `isError: true` and `unknown tool 'submit_feedback'`.

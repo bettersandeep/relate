@@ -24,7 +24,6 @@ use serde::Serialize;
 use crate::ids;
 use crate::report::{
     Agent, Category, Context, Input, Payload, MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES, SCHEMA_VERSION,
-    SURFACE,
 };
 
 /// Maximum characters of the optional agent model label.
@@ -184,7 +183,7 @@ pub(crate) fn check(input: &Input, ctx: &Context) -> Checked {
         Some(category) if violations.is_empty() => {
             let payload = Payload {
                 schema_version: SCHEMA_VERSION.to_string(),
-                surface: SURFACE.to_string(),
+                surface: ctx.surface.as_str().to_string(),
                 cli_version: ctx.cli_version.clone(),
                 os: ctx.os.clone(),
                 os_arch: ctx.os_arch.clone(),
@@ -791,5 +790,16 @@ mod tests {
         assert!(!input_shape.is_policy_violation());
         let policy = check(&input("friction", "a@example.com", "b"), &ctx());
         assert!(policy.is_policy_violation());
+    }
+
+    #[test]
+    fn context_surface_is_emitted_in_payload() {
+        let context = Context {
+            surface: crate::report::Surface::Mcp,
+            ..ctx()
+        };
+        let checked = check(&input("friction", "a", "b"), &context);
+        let payload = checked.result.expect("clean report");
+        assert_eq!(payload.surface, "mcp");
     }
 }

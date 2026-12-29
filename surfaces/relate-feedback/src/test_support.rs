@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::outcome::SendFailure;
 use crate::receipt;
-use crate::report::{Category, Context, Invoker, Payload};
+use crate::report::{Category, Context, Invoker, Payload, Surface};
 use crate::submit::Sender;
 
 /// The report context every test module builds from: a labelled agent
@@ -15,6 +15,7 @@ use crate::submit::Sender;
 /// error-code list derives it with struct update syntax.
 pub(crate) fn context() -> Context {
     Context {
+        surface: Surface::Cli,
         cli_version: "1.0.2".to_string(),
         os: Some("darwin".to_string()),
         os_arch: Some("arm64".to_string()),

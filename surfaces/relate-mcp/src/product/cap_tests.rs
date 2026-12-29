@@ -121,6 +121,7 @@ fn a_bad_per_call_max_rows_is_a_tool_error() {
                 &server,
                 READ_CYPHER,
                 args!({"statement": "RETURN 1", "max_rows": bad}),
+                None,
             )
             .unwrap_err(),
         );

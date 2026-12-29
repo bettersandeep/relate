@@ -65,12 +65,23 @@ impl OutcomeDoc {
     pub fn receipt_error(&self) -> Option<&str> {
         self.receipt.error()
     }
-}
 
-/// The wire document: `outcome` and `report_id` are emitted from `detail`, so
-/// the serialized pair cannot disagree.
-impl Serialize for OutcomeDoc {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    /// Whether a local receipt was recorded for this submit.
+    pub fn receipt_recorded(&self) -> bool {
+        self.receipt.path().is_some()
+    }
+
+    /// Wire view of this outcome document with `receipt_path` omitted (`null`),
+    /// so network surfaces (MCP) never disclose host filesystem paths (ADR-0260).
+    pub fn without_receipt_path(&self) -> RedactedOutcomeDoc<'_> {
+        RedactedOutcomeDoc(self)
+    }
+
+    fn serialize_wire<S: Serializer>(
+        &self,
+        serializer: S,
+        include_receipt_path: bool,
+    ) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wire<'a> {
             outcome: Outcome,
@@ -95,9 +106,28 @@ impl Serialize for OutcomeDoc {
             violations: self.detail.violations(),
             dropped_fields: &self.dropped_fields,
             payload: self.detail.confirmed_payload(),
-            receipt_path: self.receipt.path().map(Path::to_string_lossy),
+            receipt_path: include_receipt_path
+                .then(|| self.receipt.path().map(Path::to_string_lossy))
+                .flatten(),
         }
         .serialize(serializer)
+    }
+}
+
+/// Wire projection of [`OutcomeDoc`] with `receipt_path` always `null`.
+pub struct RedactedOutcomeDoc<'a>(&'a OutcomeDoc);
+
+impl Serialize for RedactedOutcomeDoc<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_wire(serializer, false)
+    }
+}
+
+/// The wire document: `outcome` and `report_id` are emitted from `detail`, so
+/// the serialized pair cannot disagree.
+impl Serialize for OutcomeDoc {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_wire(serializer, true)
     }
 }
 
@@ -704,5 +734,32 @@ mod tests {
         );
         let receipt = &receipt_lines(tmp.path())[0];
         assert_eq!(receipt["destination"], "http://127.0.0.1:9/recorded");
+    }
+
+    #[test]
+    fn without_receipt_path_omits_host_path_while_keeping_wire_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        authorize(tmp.path(), now, ENDPOINT);
+        let sender = MockSender::new(Ok(()));
+        let doc = run(tmp.path(), &input(), now, &sender);
+        assert!(doc.receipt_recorded());
+        let full = serde_json::to_value(&doc).unwrap();
+        let redacted = serde_json::to_value(doc.without_receipt_path()).unwrap();
+        assert!(full["receipt_path"].is_string());
+        assert!(redacted["receipt_path"].is_null());
+        for key in [
+            "outcome",
+            "reason",
+            "message",
+            "request_id",
+            "report_id",
+            "elapsed_ms",
+            "violations",
+            "dropped_fields",
+            "payload",
+        ] {
+            assert_eq!(redacted[key], full[key], "field {key}");
+        }
     }
 }

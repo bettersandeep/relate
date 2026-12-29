@@ -43,7 +43,9 @@ receipt.
 
 The send carries no permission of its own: `agent-feedback` requires the
 person's live standing grant, and without one it refuses with `not_enabled`
-(exit 1) naming `relate feedback enable`. The grant is the person's act at a
+(exit 1) naming `relate feedback enable`. `relate serve --mcp` exposes the same
+pipeline as the `submit_feedback` MCP tool under the same standing grant
+(emitting `surface: "mcp"`). The grant is the person's act at a
 terminal — ask them to run:
 
 ```bash

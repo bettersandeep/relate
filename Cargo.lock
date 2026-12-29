@@ -3976,9 +3976,12 @@ dependencies = [
 name = "relate-mcp"
 version = "1.7.1"
 dependencies = [
+ "chrono",
  "relate",
  "relate-auth",
+ "relate-codec-host",
  "relate-core",
+ "relate-feedback",
  "relate-http",
  "relate-model",
  "relate-serve",

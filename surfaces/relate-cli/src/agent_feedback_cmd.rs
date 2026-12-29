@@ -10,7 +10,7 @@
 use chrono::Utc;
 use relate_feedback::authorization::DEFAULT_AUTHORIZATION_DAYS;
 use relate_feedback::outcome::Reason;
-use relate_feedback::report::{Category, Context, Input, Invoker};
+use relate_feedback::report::{Category, Context, Input, Invoker, Surface};
 use relate_feedback::sender::FeedbackSender;
 use relate_feedback::submit::{self, Request};
 
@@ -160,6 +160,7 @@ fn run_in(dir: &std::path::Path, input: &Input) -> i32 {
 /// twice.
 fn report_context(env: &dyn Fn(&str) -> Option<String>, invoker: Invoker) -> Context {
     Context {
+        surface: Surface::Cli,
         cli_version: crate::VERSION.to_string(),
         os: os_label(),
         os_arch: arch_label(),

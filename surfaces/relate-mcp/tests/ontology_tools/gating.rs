@@ -8,13 +8,21 @@ use relate_mcp::{serve_shared, McpServer, McpServerConfig, OntologyToolsMode, Se
 use serde_json::{json, Value as Json};
 
 use super::{
-    call_text, listed_names, open_db_with, previews_server, rpc, seed_ontology, seeded_server,
+    call_text, empty_feedback_dir, listed_names, open_db_with, previews_server, rpc, seed_ontology,
+    seeded_server,
 };
 
 #[test]
 fn preview_off_keeps_existing_surface() {
     let db = open_db_with(PreviewFeatures::none());
-    let server = McpServer::new(db, McpServerConfig::default()).unwrap();
+    let server = McpServer::new(
+        db,
+        McpServerConfig {
+            feedback_config_dir: Some(empty_feedback_dir()),
+            ..McpServerConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         listed_names(&server),
         vec!["write_cypher", "read_cypher", "get_schema"]
@@ -64,7 +72,14 @@ fn preview_required_modes_rejected_without_ontology_tools_preview() {
 fn ontology_alone_gates_get_ontology_and_hides_catalog_tools() {
     let db = open_db_with(PreviewFeatures::none().with_feature(PreviewFeature::Ontology));
     seed_ontology(&db);
-    let server = McpServer::new(db, McpServerConfig::default()).unwrap();
+    let server = McpServer::new(
+        db,
+        McpServerConfig {
+            feedback_config_dir: Some(empty_feedback_dir()),
+            ..McpServerConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         listed_names(&server),
         vec!["write_cypher", "read_cypher", "get_schema", "get_ontology"]

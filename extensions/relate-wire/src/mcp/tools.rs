@@ -24,17 +24,18 @@ pub use result::{tool_result, BatchCypherResult, ToolCallResult, ToolContent, Wr
 use schema::{
     batch_cypher_input_schema, cypher_input_schema, info_input_schema, ontology_input_schema,
     report_input_schema, run_tool_input_schema, schema_input_schema, search_tools_input_schema,
-    statement_only_schema,
+    statement_only_schema, submit_feedback_input_schema,
 };
 pub use schema::{
-    InputSchema, ARG_ARGUMENTS, ARG_FORMAT, ARG_LIMIT, ARG_MAX_ROWS, ARG_NAME, ARG_PARAMETERS,
-    ARG_QUERY, ARG_ROWS, ARG_SAMPLE_SIZE, ARG_SCOPE, ARG_STARTERS, ARG_STATEMENT, ARG_STATEMENTS,
-    ARG_TEXT, ARG_TIMEOUT_SECONDS, ARG_TYPE, ARG_URI,
+    InputSchema, ARG_ARGUMENTS, ARG_CATEGORY, ARG_ERROR_CODE, ARG_EXPECTED, ARG_FORMAT, ARG_LIMIT,
+    ARG_MAX_ROWS, ARG_MODEL, ARG_NAME, ARG_OBSERVED, ARG_PARAMETERS, ARG_QUERY, ARG_REQUEST_ID,
+    ARG_ROWS, ARG_SAMPLE_SIZE, ARG_SCOPE, ARG_STARTERS, ARG_STATEMENT, ARG_STATEMENTS, ARG_TEXT,
+    ARG_TIMEOUT_SECONDS, ARG_TOOL, ARG_TYPE, ARG_URI,
 };
 
 pub use relate_model::mcp_tools::{
     BATCH_CYPHER, GET_INFO, GET_ONTOLOGY, GET_SCHEMA, READ_CYPHER, REPORT_OUTPUT, RUN_READ_TOOL,
-    RUN_WRITE_TOOL, SEARCH_TOOLS, UPDATE_SCHEMA, WRITE_CYPHER,
+    RUN_WRITE_TOOL, SEARCH_TOOLS, SUBMIT_FEEDBACK, UPDATE_SCHEMA, WRITE_CYPHER,
 };
 
 /// The read guard's pinned rejection text — the reference `mtp-neo4j-cypher`
@@ -72,6 +73,7 @@ pub enum ProductTool {
     SearchTools,
     RunReadTool,
     RunWriteTool,
+    SubmitFeedback,
 }
 
 impl ProductTool {
@@ -88,6 +90,7 @@ impl ProductTool {
             Self::SearchTools => SEARCH_TOOLS,
             Self::RunReadTool => RUN_READ_TOOL,
             Self::RunWriteTool => RUN_WRITE_TOOL,
+            Self::SubmitFeedback => SUBMIT_FEEDBACK,
         }
     }
 
@@ -96,8 +99,18 @@ impl ProductTool {
     pub const fn caps_rows(self) -> bool {
         match self {
             Self::WriteCypher | Self::ReadCypher | Self::RunReadTool | Self::RunWriteTool => true,
-            Self::GetSchema | Self::GetInfo | Self::GetOntology | Self::SearchTools => false,
+            Self::GetSchema
+            | Self::GetInfo
+            | Self::GetOntology
+            | Self::SearchTools
+            | Self::SubmitFeedback => false,
         }
+    }
+
+    /// Whether this product MCP tool mutates the graph store and is therefore
+    /// hidden and refused when the server runs `--read-only`.
+    pub const fn writes_graph(self) -> bool {
+        self.hints().writes_graph()
     }
 
     /// Canonical MCP capability annotations for this product tool — the single
@@ -105,13 +118,14 @@ impl ProductTool {
     /// and `tools/call` read/write gate selection.
     pub const fn hints(self) -> ToolHints {
         match self {
-            Self::WriteCypher | Self::RunWriteTool => ToolHints::DESTRUCTIVE,
+            Self::WriteCypher | Self::RunWriteTool => ToolHints::Destructive,
             Self::ReadCypher
             | Self::GetSchema
             | Self::GetInfo
             | Self::GetOntology
             | Self::SearchTools
-            | Self::RunReadTool => ToolHints::READ_ONLY,
+            | Self::RunReadTool => ToolHints::ReadOnly,
+            Self::SubmitFeedback => ToolHints::ExternalAction,
         }
     }
 }
@@ -138,59 +152,56 @@ impl ExtensionTool {
     /// Canonical MCP capability annotations for this extension-only tool.
     pub const fn hints(self) -> ToolHints {
         match self {
-            Self::UpdateSchema => ToolHints::NON_DESTRUCTIVE_WRITE,
-            Self::BatchCypher => ToolHints::DESTRUCTIVE,
-            Self::ReportOutput => ToolHints::READ_ONLY,
+            Self::UpdateSchema => ToolHints::NonDestructiveWrite,
+            Self::BatchCypher => ToolHints::Destructive,
+            Self::ReportOutput => ToolHints::ReadOnly,
         }
     }
 }
 
 /// Capability annotations rendered into every MCP `tools/list` entry.
-///
-/// Named presets encode the server's annotation classes so each [`ToolSpec`]
-/// row and dynamic catalog tool declares its capability class directly:
-/// - [`Self::READ_ONLY`] — never mutates the graph (`idempotent: true`).
-/// - [`Self::NON_DESTRUCTIVE_WRITE`] — mutates schema/metadata without deleting
-///   data (`update_schema`).
-/// - [`Self::DESTRUCTIVE`] — arbitrary write Cypher that may delete or
-///   overwrite data (`write_cypher`, `batch_cypher`, `run_write_tool`, and
-///   `CANONICAL_WRITE_QUERY` ontology tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ToolHints {
-    pub read_only: bool,
-    pub destructive: bool,
-    pub idempotent: bool,
+pub enum ToolHints {
+    /// Read-only, non-destructive, idempotent local tool.
+    ReadOnly,
+    /// Non-destructive write tool (for example DDL `update_schema`).
+    NonDestructiveWrite,
+    /// Potentially destructive write tool.
+    Destructive,
+    /// Non-destructive external action (such as `submit_feedback`): not
+    /// read-only so MCP hosts do not auto-approve off-machine sends.
+    ExternalAction,
 }
 
 impl ToolHints {
-    /// Read-only, non-destructive, idempotent tool.
-    pub const READ_ONLY: Self = Self {
-        read_only: true,
-        destructive: false,
-        idempotent: true,
-    };
+    pub const fn read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
 
-    /// Non-destructive write tool (for example DDL `update_schema`).
-    pub const NON_DESTRUCTIVE_WRITE: Self = Self {
-        read_only: false,
-        destructive: false,
-        idempotent: false,
-    };
+    pub const fn destructive(self) -> bool {
+        matches!(self, Self::Destructive)
+    }
 
-    /// Potentially destructive write tool.
-    pub const DESTRUCTIVE: Self = Self {
-        read_only: false,
-        destructive: true,
-        idempotent: false,
-    };
+    pub const fn idempotent(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+
+    pub const fn open_world(self) -> bool {
+        matches!(self, Self::ExternalAction)
+    }
+
+    /// Whether a tool in this annotation class mutates the local graph store.
+    pub const fn writes_graph(self) -> bool {
+        matches!(self, Self::NonDestructiveWrite | Self::Destructive)
+    }
 
     /// Canonical read/write annotation preset from a tool's declared
-    /// `read_only` flag (`READ_ONLY` when true, `DESTRUCTIVE` otherwise).
+    /// `read_only` flag (`ReadOnly` when true, `Destructive` otherwise).
     pub const fn from_read_only(read_only: bool) -> Self {
         if read_only {
-            Self::READ_ONLY
+            Self::ReadOnly
         } else {
-            Self::DESTRUCTIVE
+            Self::Destructive
         }
     }
 }
@@ -362,6 +373,19 @@ pub const TOOL_TABLE: &[ToolSpec] = &[
         run_tool_input_schema,
     ),
     ToolSpec::row(
+        Served::ProductOnly(ProductTool::SubmitFeedback),
+        "Submit Feedback",
+        "Submit one person-consented feedback report about Relate friction, an unclear \
+         error, unexpected behavior, or a missing capability. Always draft concise \
+         one-sentence `expected` and `observed` descriptions (max 255 bytes each; no \
+         secrets, emails, URLs, hosts, IP addresses, file paths, data filenames, Cypher \
+         snippets, or pasted output), show the draft to the user, and call this tool \
+         ONLY after the user explicitly approves. Requires the user's standing terminal \
+         consent grant (`relate feedback enable`, 30 days per grant); never bypass or \
+         work around a `not_enabled` or `authorization_expired` response.",
+        submit_feedback_input_schema,
+    ),
+    ToolSpec::row(
         Served::ExtensionOnly(ExtensionTool::UpdateSchema),
         "Update Schema",
         "Execute one DDL statement (an index or a constraint). Returns the \
@@ -420,10 +444,10 @@ pub fn render_tool_entry(
         "inputSchema": input_schema,
         "annotations": {
             "title": title,
-            "readOnlyHint": hints.read_only,
-            "destructiveHint": hints.destructive,
-            "idempotentHint": hints.idempotent,
-            "openWorldHint": false,
+            "readOnlyHint": hints.read_only(),
+            "destructiveHint": hints.destructive(),
+            "idempotentHint": hints.idempotent(),
+            "openWorldHint": hints.open_world(),
         },
     })
 }
@@ -488,6 +512,7 @@ mod tests {
                 SEARCH_TOOLS,
                 RUN_READ_TOOL,
                 RUN_WRITE_TOOL,
+                SUBMIT_FEEDBACK,
                 UPDATE_SCHEMA,
                 BATCH_CYPHER,
                 REPORT_OUTPUT
@@ -501,6 +526,7 @@ mod tests {
                 "search_tools",
                 "run_read_tool",
                 "run_write_tool",
+                "submit_feedback",
                 "update_schema",
                 "batch_cypher",
                 "report_output"
@@ -518,6 +544,7 @@ mod tests {
                 SEARCH_TOOLS,
                 RUN_READ_TOOL,
                 RUN_WRITE_TOOL,
+                SUBMIT_FEEDBACK,
                 UPDATE_SCHEMA,
                 BATCH_CYPHER,
                 REPORT_OUTPUT
@@ -550,6 +577,7 @@ mod tests {
                 SEARCH_TOOLS,
                 RUN_READ_TOOL,
                 RUN_WRITE_TOOL,
+                SUBMIT_FEEDBACK,
             ]
         );
         for name in &all_product {
@@ -641,6 +669,7 @@ mod tests {
                 "db1-search_tools",
                 "db1-run_read_tool",
                 "db1-run_write_tool",
+                "db1-submit_feedback",
             ]
         );
     }

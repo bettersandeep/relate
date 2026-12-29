@@ -13,8 +13,44 @@ use serde::{Serialize, Serializer};
 /// The payload's schema version. A constant: there is one report shape.
 pub const SCHEMA_VERSION: &str = "1";
 
-/// The reporting surface of the CLI build.
-pub const SURFACE: &str = "cli";
+/// Which Relate surface submitted the feedback report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Surface {
+    #[default]
+    Cli,
+    Mcp,
+}
+
+impl Surface {
+    /// The exact wire spelling emitted in the report payload and Mixpanel event.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
+/// Canonical OS label for `std::env::consts::OS`, or `None` for an OS the
+/// report vocabulary does not name.
+pub fn os_word(os: &str) -> Option<&'static str> {
+    match os {
+        "linux" => Some("linux"),
+        "macos" => Some("darwin"),
+        "windows" => Some("windows"),
+        _ => None,
+    }
+}
+
+/// Canonical CPU architecture label for `std::env::consts::ARCH`, or `None`
+/// for an architecture the report vocabulary does not name.
+pub fn arch_word(arch: &str) -> Option<&'static str> {
+    match arch {
+        "aarch64" => Some("arm64"),
+        "x86_64" => Some("amd64"),
+        _ => None,
+    }
+}
 
 /// Maximum bytes of `expected` and `observed` (the port's `len` check
 /// counts bytes, not characters). Over-limit text is rejected, never
@@ -118,7 +154,9 @@ pub struct Input {
 /// The sender-owned part of a report: never taken from report text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
-    /// The running CLI's version.
+    /// The surface emitting the report (`cli` or `mcp`).
+    pub surface: Surface,
+    /// The running Relate binary/crate version.
     pub cli_version: String,
     /// The OS name (`linux`, `darwin`, `windows`), when known.
     pub os: Option<String>,
@@ -231,7 +269,7 @@ mod tests {
     fn payload_serializes_optional_fields_only_when_set() {
         let payload = Payload {
             schema_version: SCHEMA_VERSION.to_string(),
-            surface: SURFACE.to_string(),
+            surface: Surface::Cli.as_str().to_string(),
             cli_version: "1.0.2".to_string(),
             os: None,
             os_arch: None,

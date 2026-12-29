@@ -106,11 +106,7 @@ impl<O: Write> Session<O> {
     fn remaining_bytes(&self, store: &Database) -> Result<u64, ToolFailure> {
         store_capacity(store)
             .map(|capacity| capacity.store_remaining_bytes)
-            .map_err(|error| {
-                ToolFailure::Refusal(McpRefusal::Tool(ToolError::Engine {
-                    detail: error.to_string(),
-                }))
-            })
+            .map_err(|error| ToolFailure::Refusal(McpRefusal::Tool(ToolError::engine(error))))
     }
 }
 

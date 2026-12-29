@@ -37,6 +37,10 @@ curl -u neo4j:s3cret -X POST localhost:8000 \
 
 curl -u neo4j:s3cret -X POST localhost:8000 \
   -d '{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"relate://info"}}'
+
+# Consented agent feedback (requires a live `relate feedback enable` grant and user draft approval).
+curl -u neo4j:s3cret -H 'User-Agent: curl/8.7.1' -X POST localhost:8000 \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"submit_feedback","arguments":{"category":"friction","expected":"get_schema to infer map keys","observed":"nested map properties returned generic Map"}}}'
 ```
 
 The transport is stateless per request: there is no session header to

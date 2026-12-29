@@ -18,9 +18,15 @@ of any `RETURN`), plus optional `get_info` (also readable as the `relate://info`
 MCP resource) when a store opts in via `relate.yaml` (`mcp.store_info: true`,
 default `false`; ADR-1078) for live store metadata, snapshot codec, exact
 counts, indexes, constraints, active preview features, and configured server
-bounds. An agent discovers the graph with `get_schema`, inspects store health
-and bounds with `get_info` when enabled, and explores or edits it with the two
-cypher tools.
+bounds, and optional `submit_feedback` (ADR-1080) when an active 30-day
+terminal consent grant (`relate feedback enable`) exists for person-consented
+agent feedback backed by `relate-feedback` (sharing the CLI's local
+redaction/rejection policy and local JSONL receipts, enriched with closed-set
+MCP tool, error-code, and client-harness metadata). An agent discovers the
+graph with `get_schema`, inspects store health and bounds with `get_info` when
+enabled, explores or edits the graph with the two cypher tools, and reports
+friction with `submit_feedback` when granted after drafting and receiving
+explicit user approval.
 
 An agent's context is the scarce resource, so the cypher tools are capped
 by default (ADR-0880): 100 rows or 64 KiB of rendered rows per result, with

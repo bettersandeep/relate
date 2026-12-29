@@ -4,13 +4,16 @@
 //! exposes `serve`).
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use relate::Database;
 use relate_auth::AuthConfig;
 use relate_wire::mcp::{decode_request, Response, RpcError, METHOD_NOT_FOUND};
 use serde_json::{json, Value};
 
+use crate::errors::McpErrorCode;
 use crate::exposure::{OntologyExposure, OntologyToolsMode};
+use crate::product::{FeedbackSession, SessionContext, ToolReply};
 
 /// Which wire the server listens on (ADR-0232 §4: both stdio and streamable
 /// HTTP; legacy SSE is deliberately absent).
@@ -95,6 +98,11 @@ pub struct McpServerConfig {
     /// (ADR-1078). `None` (default) follows the opened store's `relate.yaml`
     /// `mcp.store_info` setting (default `false`); `Some(bool)` overrides it.
     pub store_info: Option<bool>,
+    /// Optional override for the per-user config directory holding the
+    /// feedback consent record (`config.json`) and local receipt log
+    /// (`feedback-receipts.jsonl`). When `None`, resolves via the shared
+    /// `relate-codec-host` config-directory rule.
+    pub feedback_config_dir: Option<PathBuf>,
 }
 
 impl McpServerConfig {
@@ -123,6 +131,7 @@ impl Default for McpServerConfig {
             result_cap: crate::result_cap::ResultCap::shipped(),
             ontology_tools: None,
             store_info: None,
+            feedback_config_dir: None,
         }
     }
 }
@@ -195,6 +204,9 @@ pub struct McpServer {
     ontology_exposure: OntologyExposure,
     /// Whether `get_info` and `relate://info` are enabled (ADR-1078).
     store_info_enabled: bool,
+    /// Single-client stdio session metadata for closed-set `submit_feedback`
+    /// enrichment; unused on stateless `Transport::Http`.
+    feedback_session: FeedbackSession,
 }
 
 impl McpServer {
@@ -229,6 +241,7 @@ impl McpServer {
             namespace_prefix,
             ontology_exposure,
             store_info_enabled,
+            feedback_session: FeedbackSession::default(),
         })
     }
 
@@ -327,12 +340,38 @@ impl McpServer {
         self.config.body_deadline
     }
 
+    pub(crate) fn feedback_config_dir(&self) -> Option<&Path> {
+        self.config.feedback_config_dir.as_deref()
+    }
+
+    pub(crate) fn session_context(&self) -> SessionContext {
+        if matches!(self.transport(), Transport::Stdio) {
+            self.feedback_session.snapshot()
+        } else {
+            SessionContext::default()
+        }
+    }
+
+    pub(crate) fn record_failure(&self, tool: &'static str, code: McpErrorCode) {
+        if matches!(self.transport(), Transport::Stdio) {
+            self.feedback_session.record_failure(tool, code);
+        }
+    }
+
     /// Handle one JSON-RPC message body. Returns `None` for notifications
     /// (no response is written), `Some(response_json)` otherwise — including
     /// for decode refusals, which answer with the shared strict decode's
     /// JSON-RPC error envelope (`id: null`) and its pinned wording, the
     /// same policy the extension mount answers with.
     pub fn handle_message(&self, body: &str) -> Option<String> {
+        self.handle_message_with_user_agent(body, None)
+    }
+
+    pub(crate) fn handle_message_with_user_agent(
+        &self,
+        body: &str,
+        user_agent: Option<&str>,
+    ) -> Option<String> {
         let request = match decode_request(body.as_bytes()) {
             Ok(request) => request,
             Err(error) => {
@@ -348,7 +387,7 @@ impl McpServer {
                 code: relate_wire::mcp::INVALID_PARAMS,
                 message: message.to_string(),
             }),
-            Ok(()) => self.dispatch(&request.method, request.params.as_ref()),
+            Ok(()) => self.dispatch(&request.method, request.params.as_ref(), user_agent),
         };
         // The notification rule frames the whole response: no id, no answer.
         request.id.map(|id| match outcome {
@@ -357,7 +396,12 @@ impl McpServer {
         })
     }
 
-    fn dispatch(&self, method: &str, params: Option<&Value>) -> Result<Value, RpcError> {
+    fn dispatch(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+        user_agent: Option<&str>,
+    ) -> Result<Value, RpcError> {
         use relate_wire::mcp::{
             METHOD_INITIALIZE, METHOD_PING, METHOD_RESOURCES_LIST, METHOD_RESOURCES_READ,
             METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
@@ -367,7 +411,7 @@ impl McpServer {
             METHOD_PING => Ok(json!({})),
             m if relate_wire::mcp::is_notification(m) => Ok(Value::Null),
             METHOD_TOOLS_LIST => crate::product::tool_specs(self),
-            METHOD_TOOLS_CALL => self.call_tool(params),
+            METHOD_TOOLS_CALL => self.call_tool(params, user_agent),
             METHOD_RESOURCES_LIST => Ok(crate::product::resources_list(self)),
             METHOD_RESOURCES_READ => crate::product::read_resource(self, params),
             other => Err(RpcError {
@@ -378,6 +422,13 @@ impl McpServer {
     }
 
     fn initialize_result(&self, params: Option<&Value>) -> Value {
+        if matches!(self.transport(), Transport::Stdio) {
+            let client_name = params
+                .and_then(|p| p.get("clientInfo"))
+                .and_then(|info| info.get("name"))
+                .and_then(Value::as_str);
+            self.feedback_session.record_client_info(client_name);
+        }
         let requested = params
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str)
@@ -402,18 +453,20 @@ impl McpServer {
         })
     }
 
-    fn call_tool(&self, params: Option<&Value>) -> Result<Value, RpcError> {
+    fn call_tool(
+        &self,
+        params: Option<&Value>,
+        user_agent: Option<&str>,
+    ) -> Result<Value, RpcError> {
         // The one extraction both surfaces run: a malformed payload is
         // refused in the shared vocabulary, with the same words the
         // extension mount answers.
         let (name, arguments) =
             crate::tools::call_parts(params).map_err(crate::tools::ToolError::into_rpc)?;
         // One envelope shape; the call's outcome only picks the flag.
-        let (text, is_error) = match crate::product::call_tool(self, name, arguments) {
-            Ok(text) => (text, false),
-            Err(error) => (crate::product::product_tool_text(&error), true),
-        };
-        Ok(relate_wire::mcp::tool_result(&text, is_error))
+        let reply = crate::product::call_tool(self, name, arguments, user_agent)
+            .unwrap_or_else(|error| ToolReply::error(crate::product::product_tool_text(&error)));
+        Ok(relate_wire::mcp::tool_result(&reply.text, reply.is_error))
     }
 }
 

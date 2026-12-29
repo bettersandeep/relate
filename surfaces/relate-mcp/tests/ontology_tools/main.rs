@@ -158,12 +158,21 @@ pub(crate) fn call_json(server: &McpServer, name: &str, arguments: Json) -> Json
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("{name} non-JSON ({err}): {text}"))
 }
 
+pub(crate) fn empty_feedback_dir() -> std::path::PathBuf {
+    static EMPTY_FEEDBACK_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    EMPTY_FEEDBACK_DIR
+        .get_or_init(|| tempfile::tempdir().unwrap())
+        .path()
+        .to_path_buf()
+}
+
 pub(crate) fn previews_server(namespace: &str, mode: Option<OntologyToolsMode>) -> McpServer {
     McpServer::new(
         open_both_previews_db(),
         McpServerConfig {
             namespace: namespace.to_owned(),
             ontology_tools: mode,
+            feedback_config_dir: Some(empty_feedback_dir()),
             ..Default::default()
         },
     )
@@ -185,6 +194,7 @@ pub(crate) fn read_only_shared_server(
         McpServerConfig {
             read_only: true,
             ontology_tools: mode,
+            feedback_config_dir: Some(empty_feedback_dir()),
             ..Default::default()
         },
     )

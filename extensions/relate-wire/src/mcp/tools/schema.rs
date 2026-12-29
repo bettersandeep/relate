@@ -6,12 +6,18 @@ use serde_json::{json, Map, Value};
 /// Canonical MCP argument names shared by the wire JSON schemas and
 /// `relate-mcp`'s argument extractors so no wire parameter name is spelled twice.
 pub const ARG_ARGUMENTS: &str = "arguments";
+pub const ARG_CATEGORY: &str = "category";
+pub const ARG_ERROR_CODE: &str = "error_code";
+pub const ARG_EXPECTED: &str = "expected";
 pub const ARG_FORMAT: &str = "format";
 pub const ARG_LIMIT: &str = "limit";
 pub const ARG_MAX_ROWS: &str = "max_rows";
+pub const ARG_MODEL: &str = "model";
 pub const ARG_NAME: &str = "name";
+pub const ARG_OBSERVED: &str = "observed";
 pub const ARG_PARAMETERS: &str = "parameters";
 pub const ARG_QUERY: &str = "query";
+pub const ARG_REQUEST_ID: &str = "request_id";
 pub const ARG_ROWS: &str = "rows";
 pub const ARG_SAMPLE_SIZE: &str = "sample_size";
 pub const ARG_SCOPE: &str = "scope";
@@ -20,6 +26,7 @@ pub const ARG_STATEMENT: &str = "statement";
 pub const ARG_STATEMENTS: &str = "statements";
 pub const ARG_TEXT: &str = "text";
 pub const ARG_TIMEOUT_SECONDS: &str = "timeout_seconds";
+pub const ARG_TOOL: &str = "tool";
 pub const ARG_TYPE: &str = "type";
 pub const ARG_URI: &str = "uri";
 
@@ -244,6 +251,64 @@ pub(super) fn report_input_schema() -> InputSchema {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Optional Cypher queries offered to the user after the import.",
+            }),
+        )
+}
+
+/// The `submit_feedback` argument schema: required `expected` and `observed`
+/// descriptions plus optional closed-set metadata and idempotency key.
+pub(super) fn submit_feedback_input_schema() -> InputSchema {
+    let default_category = relate_model::mcp_tools::DEFAULT_FEEDBACK_CATEGORY;
+    InputSchema::new()
+        .with_required_property(
+            ARG_EXPECTED,
+            json!({
+                "type": "string",
+                "description": "Concise description of what was expected (max 255 bytes; no secrets, emails, URLs, hosts, IPs, paths, data filenames, Cypher, or pasted output).",
+            }),
+        )
+        .with_required_property(
+            ARG_OBSERVED,
+            json!({
+                "type": "string",
+                "description": "Concise description of what actually happened (max 255 bytes; same content policy as `expected`).",
+            }),
+        )
+        .with_property(
+            ARG_CATEGORY,
+            json!({
+                "type": "string",
+                "enum": relate_model::mcp_tools::FEEDBACK_CATEGORIES,
+                "default": default_category,
+                "description": format!("Feedback category (default '{default_category}')."),
+            }),
+        )
+        .with_property(
+            ARG_TOOL,
+            json!({
+                "type": "string",
+                "description": "Optional failing MCP tool name (closed-set built-in name; omit to auto-fill from the last failing MCP tool).",
+            }),
+        )
+        .with_property(
+            ARG_ERROR_CODE,
+            json!({
+                "type": "string",
+                "description": "Optional closed-set error code (omit to auto-fill from the last failing MCP tool).",
+            }),
+        )
+        .with_property(
+            ARG_MODEL,
+            json!({
+                "type": "string",
+                "description": "Optional lowercase provider-prefixed model label (max 40 chars, e.g. 'claude-opus-5-5').",
+            }),
+        )
+        .with_property(
+            ARG_REQUEST_ID,
+            json!({
+                "type": "string",
+                "description": "Optional lowercase UUIDv4 for safe idempotent retries after a failed or unknown outcome.",
             }),
         )
 }

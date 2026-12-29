@@ -13,6 +13,11 @@
 //!   rejected with `"Only MATCH queries are allowed for read-query"`,
 //! - `write_cypher` — runs a write statement and returns the mutation
 //!   counters in the snake_case wire vocabulary (ADR-0223),
+//! - `submit_feedback` — when an active 30-day terminal consent grant
+//!   (`relate feedback enable`) exists (checked live per request), sends one
+//!   person-consented feedback report through `relate-feedback` (enforcing the
+//!   local redaction policy, local receipts, and closed-set MCP metadata
+//!   enrichment); hidden and refused as unknown otherwise,
 //! - `get_ontology` when the `ontology` preview opt-in is enabled, and
 //!   Ontology Graph Spec 2.0.0 tools (`--tools off|list|search`, ADR-0912)
 //!   when the `ontology-tools` preview opt-in is enabled.

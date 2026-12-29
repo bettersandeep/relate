@@ -23,23 +23,32 @@ fn tool_names(specs: &Json) -> Vec<&str> {
         .collect()
 }
 
+fn tool_entry<'a>(specs: &'a Json, name: &str) -> &'a Json {
+    specs["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap_or_else(|| panic!("expected tool '{name}' in tools/list"))
+}
+
 #[test]
 fn the_server_lists_the_product_rows_under_its_namespace() {
     let specs = tool_specs(&server()).unwrap();
     assert_eq!(tool_names(&specs), [WRITE_CYPHER, READ_CYPHER, GET_SCHEMA]);
     // The kit's annotations, not a per-surface copy.
     assert_eq!(
-        specs["tools"][1]["annotations"]["readOnlyHint"],
+        tool_entry(&specs, READ_CYPHER)["annotations"]["readOnlyHint"],
         serde_json::json!(true)
     );
     assert_eq!(
-        specs["tools"][0]["annotations"]["destructiveHint"],
+        tool_entry(&specs, WRITE_CYPHER)["annotations"]["destructiveHint"],
         serde_json::json!(true)
     );
     // The read tool's input schema is the shared one: a statement and its
     // parameters.
     assert_eq!(
-        specs["tools"][1]["inputSchema"]["required"],
+        tool_entry(&specs, READ_CYPHER)["inputSchema"]["required"],
         serde_json::json!(["statement"])
     );
 
@@ -52,7 +61,7 @@ fn the_server_lists_the_product_rows_under_its_namespace() {
         [
             format!("db1-{WRITE_CYPHER}"),
             format!("db1-{READ_CYPHER}"),
-            format!("db1-{GET_SCHEMA}")
+            format!("db1-{GET_SCHEMA}"),
         ]
     );
 }
@@ -69,7 +78,13 @@ fn a_read_only_server_hides_and_rejects_the_writing_tool() {
     );
     assert_eq!(
         product_tool_text(
-            &call_tool(&read_only, WRITE_CYPHER, args!({"statement": "CREATE (n)"})).unwrap_err()
+            &call_tool(
+                &read_only,
+                WRITE_CYPHER,
+                args!({"statement": "CREATE (n)"}),
+                None
+            )
+            .unwrap_err()
         ),
         format!("unknown tool '{WRITE_CYPHER}'")
     );
@@ -111,7 +126,13 @@ fn the_tool_results_carry_the_canonical_envelope() {
 fn the_plan_lists_the_fused_children_of_an_index_seek_match() {
     let server = server();
     for statement in relate_test_support::fused_seek::FUSED_SEEK_SEED {
-        call_tool(&server, WRITE_CYPHER, args!({ "statement": statement })).unwrap();
+        call_tool(
+            &server,
+            WRITE_CYPHER,
+            args!({ "statement": statement }),
+            None,
+        )
+        .unwrap();
     }
     let rows = call_json(
         &server,
@@ -166,7 +187,13 @@ fn the_guard_and_engine_refusals_keep_their_texts() {
     let server = server();
     assert_eq!(
         product_tool_text(
-            &call_tool(&server, READ_CYPHER, args!({"statement": "CREATE (n)"})).unwrap_err()
+            &call_tool(
+                &server,
+                READ_CYPHER,
+                args!({"statement": "CREATE (n)"}),
+                None
+            )
+            .unwrap_err()
         ),
         READ_ONLY_REJECTION
     );
@@ -176,6 +203,7 @@ fn the_guard_and_engine_refusals_keep_their_texts() {
                 &server,
                 WRITE_CYPHER,
                 args!({"statement": "MATCH (n) RETURN n"}),
+                None,
             )
             .unwrap_err()
         ),
@@ -186,6 +214,7 @@ fn the_guard_and_engine_refusals_keep_their_texts() {
             &server,
             READ_CYPHER,
             args!({"statement": "MATCH (n RETURN n"}),
+            None,
         )
         .unwrap_err(),
     );
@@ -197,7 +226,7 @@ fn the_guard_and_engine_refusals_keep_their_texts() {
 fn an_unknown_tool_name_is_refused() {
     let server = server();
     assert_eq!(
-        product_tool_text(&call_tool(&server, "drop_everything", args!({})).unwrap_err()),
+        product_tool_text(&call_tool(&server, "drop_everything", args!({}), None).unwrap_err()),
         "unknown tool 'drop_everything'"
     );
 }

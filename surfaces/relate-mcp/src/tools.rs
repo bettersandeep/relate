@@ -28,6 +28,7 @@ use std::time::Duration;
 use relate::{Connection, QueryResult, QueryType, Value};
 use serde_json::{Map, Value as Json};
 
+pub use crate::errors::McpErrorCode;
 pub(crate) use args::{
     call_object_parts, object_or_empty, optional_integer_arg, optional_parsed_arg,
     optional_positive_usize_arg, optional_string_arg, optional_string_arg_capped,
@@ -38,7 +39,7 @@ use args::{member_or_empty, optional_array_arg, required_array_arg};
 use relate_wire::mcp;
 pub use relate_wire::mcp::{
     BATCH_CYPHER, GET_INFO, GET_SCHEMA, READ_CYPHER, READ_ONLY_REJECTION, REPORT_OUTPUT,
-    SCHEMA_ONLY_REJECTION, UPDATE_SCHEMA, WRITE_CYPHER, WRITE_ONLY_REJECTION,
+    SCHEMA_ONLY_REJECTION, SUBMIT_FEEDBACK, UPDATE_SCHEMA, WRITE_CYPHER, WRITE_ONLY_REJECTION,
 };
 
 /// The per-call limits one tool run admits — the wire kit's published caps,
@@ -118,6 +119,8 @@ pub enum ToolError {
     Engine {
         /// The engine's own text, verbatim.
         detail: String,
+        /// Closed-set error code for feedback enrichment.
+        code: McpErrorCode,
     },
 }
 
@@ -138,9 +141,24 @@ impl ToolError {
 
     /// Canonical constructor for [`Self::Engine`] across engine, schema, and
     /// serialization failures.
-    pub(crate) fn engine(detail: impl std::fmt::Display) -> Self {
+    pub fn engine(detail: impl std::fmt::Display) -> Self {
         Self::Engine {
             detail: detail.to_string(),
+            code: McpErrorCode::FatalError,
+        }
+    }
+
+    /// Closed-set error code recorded for `submit_feedback` enrichment.
+    pub(crate) fn feedback_error_code(&self) -> McpErrorCode {
+        match self {
+            Self::ReadOnly => McpErrorCode::ReadOnly,
+            Self::WriteOnly => McpErrorCode::WriteOnly,
+            Self::SchemaOnly => McpErrorCode::SchemaOnly,
+            Self::InvalidParams { .. } | Self::UnknownTool { .. } => McpErrorCode::UsageError,
+            Self::StatementTooLarge { .. }
+            | Self::TooManyRows { .. }
+            | Self::TooManyStatements { .. } => McpErrorCode::LimitExceeded,
+            Self::Engine { code, .. } => *code,
         }
     }
 
@@ -176,7 +194,7 @@ impl std::fmt::Display for ToolError {
                 f,
                 "the call carries {count} statements, over the {limit}-statement cap"
             ),
-            Self::Engine { detail } => write!(f, "engine error: {detail}"),
+            Self::Engine { detail, .. } => write!(f, "engine error: {detail}"),
         }
     }
 }
@@ -210,7 +228,7 @@ pub enum ToolOutcome {
 /// caller that must frame writes in a transaction asks the vocabulary
 /// instead of re-spelling names.
 pub fn writes(name: &str) -> bool {
-    mcp::tool_spec(name).is_some_and(|spec| !spec.hints().read_only)
+    mcp::tool_spec(name).is_some_and(|spec| spec.hints().writes_graph())
 }
 
 /// Which access a tool call runs under — the one gating (ADR-0447 §3): a
@@ -229,7 +247,7 @@ impl Gate {
     /// — the single read-only-hint → `Gate` mapping shared by `product::dispatch`,
     /// `Tools::read_cypher` / `write_cypher`, and ontology catalog execution.
     pub(crate) const fn for_tool_hints(hints: mcp::ToolHints) -> Self {
-        if hints.read_only {
+        if hints.read_only() {
             Self::Read
         } else {
             Self::Write
@@ -560,7 +578,10 @@ impl<'a> Tools<'a> {
 /// storage path never reaches an MCP host), the caller-facing classes
 /// verbatim so a caller sees exactly what failed.
 fn engine_error(error: &relate::Error) -> ToolError {
-    ToolError::engine(crate::errors::engine_error_text(error))
+    ToolError::Engine {
+        detail: crate::errors::engine_error_text(error),
+        code: crate::errors::classify_engine_error(error),
+    }
 }
 
 impl From<relate::Error> for ToolError {
