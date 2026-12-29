@@ -152,7 +152,7 @@ pub(crate) fn match_resolved_path(
     // first hop is forced to. `Gone` — the resolved rel cannot match —
     // ends the walk here: the pattern matches nothing.
     let (forced, rel_seek) = match &seek {
-        RelSeek::Anchored(anchor, rid) => (Some(*anchor), Some(*rid)),
+        RelSeek::Anchored(anchors, rid) => (Some(*anchors), Some(*rid)),
         RelSeek::Forced(rid) => (None, Some(*rid)),
         RelSeek::Gone => return Ok(()),
         RelSeek::Decline => (None, None),
@@ -208,7 +208,19 @@ pub(crate) fn match_resolved_path(
     match selection {
         Some(Selection::Pivot(pivot)) => walk_from_pivot(&pm, pivot, row, used, sink),
         Some(Selection::Cheapest(k)) => cheapest_start_expansion(&pm, k, row, used, sink),
-        None => match_node(&pm, 0, row, used, forced, 0, sink),
+        None => match forced {
+            None => match_node(&pm, 0, row, used, None, 0, sink),
+            Some(super::candidates::RelAnchors::One(anchor)) => {
+                match_node(&pm, 0, row, used, Some(anchor), 0, sink)
+            }
+            Some(super::candidates::RelAnchors::Two(a, b)) => {
+                match_node(&pm, 0, row.clone(), used.clone(), Some(a), 0, sink)?;
+                if !sink.halted() {
+                    match_node(&pm, 0, row, used, Some(b), 0, sink)?;
+                }
+                Ok(())
+            }
+        },
     }
 }
 

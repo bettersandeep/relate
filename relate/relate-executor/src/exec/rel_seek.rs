@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::{NodeId, RelId, Value};
+use relate_core::{RelId, Value};
 use relate_ir::PathPattern;
 
 use crate::overlay::ExecGraph;
@@ -16,7 +16,7 @@ use crate::pattern_walk::{binding, Binding};
 use crate::row::Row;
 use crate::store::RelTypes;
 
-use super::candidates::{oriented_start, resolve_rel_seek, SeekedRel};
+use super::candidates::{oriented_starts, resolve_rel_seek, RelAnchors, SeekedRel};
 use super::pushdown::Residual;
 
 /// The outcome of the LABS-161 first-hop relationship seek: how an
@@ -28,14 +28,13 @@ use super::pushdown::Residual;
 /// are one flat vocabulary — the fold's `FoldSeek` shape — so no
 /// consumer nests a `Some`/`None` decode over the variant match.
 pub(crate) enum RelSeek {
-    /// No seek applies: no first rel, the decode declined, the first
+    /// No seek applies: no first rel, the decode declined, or the first
     /// node's binding mismatched (the walk answers zero rows without
-    /// the seek), or the pattern is undirected with a free first node.
-    /// The adjacency scan runs.
+    /// the seek). The adjacency scan runs.
     Decline,
-    /// Seed `match_node` at this endpoint of the rel (the first node
+    /// Seed `match_node` at the rel's oriented endpoint(s) (the first node
     /// pattern is free) and force the first hop to the rel.
-    Anchored(NodeId, RelId),
+    Anchored(RelAnchors, RelId),
     /// The first node keeps its own candidacy (it is row-bound); only
     /// the first hop is forced to the rel.
     Forced(RelId),
@@ -51,13 +50,12 @@ pub(crate) enum RelSeek {
 /// `elementId(r) = <expr>` / `id(r) = <expr>` on the first rel's variable
 /// — or `r` already bound in the row — resolves the RelId with a parse,
 /// no lookup structure and nothing to invalidate. The walk then seeds
-/// from that rel's endpoint ([`RelSeek::Anchored`], the analog of
-/// `forced: Option<NodeId>` in `expand::match_node`) instead of scanning
-/// every node and walking each adjacency per row. The decode itself is
-/// [`resolve_rel_seek`]; the walk's own policy is the first-node binding:
-/// a row-bound node keeps its candidacy and only the hop is forced, and
-/// an undirected pattern with a free first node declines — the one
-/// [`oriented_start`] spelling.
+/// from that rel's oriented endpoint(s) ([`RelSeek::Anchored`]) instead of
+/// scanning every node and walking each adjacency per row. The decode itself
+/// is [`resolve_rel_seek`]; the walk's own policy is the first-node binding:
+/// a row-bound node keeps its candidacy and only the hop is forced, and a
+/// free first node seeds from [`oriented_starts`] (one endpoint for directed
+/// hops and undirected self-loops, both endpoints for undirected non-loops).
 pub(crate) fn first_rel_seek(
     graph: &ExecGraph<'_>,
     path: &PathPattern,
@@ -80,9 +78,8 @@ pub(crate) fn first_rel_seek(
         // A mismatching binding matches nothing either way; the walk
         // answers zero rows without the seek.
         Binding::Mismatch => RelSeek::Decline,
-        Binding::Unbound(_) | Binding::Anonymous => match oriented_start(rp, start, end) {
-            Some(anchor) => RelSeek::Anchored(anchor, rid),
-            None => RelSeek::Decline,
-        },
+        Binding::Unbound(_) | Binding::Anonymous => {
+            RelSeek::Anchored(oriented_starts(rp, start, end), rid)
+        }
     }
 }

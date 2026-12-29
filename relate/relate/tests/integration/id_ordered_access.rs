@@ -458,3 +458,88 @@ fn dense_skip_declines_for_distinct_non_id_order_and_varlen_rel() {
     let r_varlen = run(&mut c, "MATCH (a)-[r*1]->(b) RETURN size(r) LIMIT 3");
     assert_eq!(col_ints(&r_varlen, 0), vec![1, 1, 1]);
 }
+
+#[test]
+fn undirected_rel_seek_emits_valid_orientations_across_shapes() {
+    let (_db, mut c) = build_chain_db(64);
+    run(&mut c, "MATCH (n:Item {v:63}) CREATE (n)-[:KNOWS]->(n)");
+
+    // Basic equality, mirrored parameter equality, self-loop (1 row), missing id (0 rows).
+    for (id, expected) in [(62, vec![62, 63]), (63, vec![63]), (64, vec![])] {
+        for q in [
+            "PROFILE MATCH (a)-[r:KNOWS]-(b) WHERE id(r)=$id RETURN a.v AS x ORDER BY x",
+            "PROFILE MATCH (a)-[r:KNOWS]-(b) WHERE $id=id(r) RETURN a.v AS x ORDER BY x",
+            "PROFILE MATCH (a:Item)-[r:KNOWS]-(b:Item) WHERE id(r)=$id AND a.v>=0 RETURN a.v AS x ORDER BY x",
+            "PROFILE MATCH p=(a)-[r:KNOWS]-(b) WHERE id(r)=$id RETURN a.v AS x ORDER BY x",
+        ] {
+            let res = run_with_params(
+                &mut c,
+                q,
+                BTreeMap::from([("id".to_owned(), Value::Int(id))]),
+            );
+            assert_eq!(col_ints(&res, 0), expected, "query={q} id={id}");
+            assert!(
+                profile_db_hits(&res) <= 8,
+                "query={q} id={id} hits={}",
+                profile_db_hits(&res)
+            );
+        }
+    }
+
+    // elementId(r) equality on undirected rel.
+    let eid = run(
+        &mut c,
+        "MATCH ()-[r:KNOWS]->() WHERE id(r)=62 RETURN elementId(r)",
+    )
+    .rows[0][0]
+        .clone();
+    let r_eid = run_with_params(
+        &mut c,
+        "PROFILE MATCH (a)-[r:KNOWS]-(b) WHERE elementId(r)=$eid RETURN a.v AS x ORDER BY x",
+        BTreeMap::from([("eid".to_owned(), eid)]),
+    );
+    assert_eq!(col_ints(&r_eid, 0), vec![62, 63]);
+    assert!(profile_db_hits(&r_eid) <= 8);
+
+    // Wrong type returns empty without scanning.
+    let r_wrong_type = run(
+        &mut c,
+        "PROFILE MATCH ()-[r:OTHER]-() WHERE id(r)=62 RETURN r",
+    );
+    assert!(r_wrong_type.rows.is_empty());
+    assert!(profile_db_hits(&r_wrong_type) <= 2);
+
+    // Repeated endpoint matches only the self-loop.
+    let r_rep_nonloop = run(
+        &mut c,
+        "PROFILE MATCH (a)-[r:KNOWS]-(a) WHERE id(r)=62 RETURN a.v",
+    );
+    assert!(r_rep_nonloop.rows.is_empty());
+    assert!(profile_db_hits(&r_rep_nonloop) <= 8);
+    let r_rep_loop = run(
+        &mut c,
+        "PROFILE MATCH (a)-[r:KNOWS]-(a) WHERE id(r)=63 RETURN a.v",
+    );
+    assert_eq!(col_ints(&r_rep_loop, 0), vec![63]);
+    assert!(profile_db_hits(&r_rep_loop) <= 8);
+
+    // Multi-hop starting with an undirected rel seek.
+    let r_multihop = run(
+        &mut c,
+        "PROFILE MATCH (a)-[r:KNOWS]-(b)-[:KNOWS]-(c) WHERE id(r)=62 RETURN a.v, b.v, c.v ORDER BY a.v, c.v",
+    );
+    // Edge 62 connects 62-63.
+    // From a=62, b=63: neighbors of 63 (excluding edge 62) are 63 (loop edge 63) -> (62,63,63).
+    // From a=63, b=62: neighbors of 62 (excluding edge 62) are 61 (edge 61) -> (63,62,61).
+    assert_eq!(col_ints(&r_multihop, 0), vec![62, 63]);
+    assert_eq!(col_ints(&r_multihop, 2), vec![63, 61]);
+    assert!(profile_db_hits(&r_multihop) <= 16);
+
+    // Pre-bound relationship variable in an undirected pattern.
+    let r_bound = run(
+        &mut c,
+        "PROFILE MATCH ()-[r:KNOWS]->() WHERE id(r)=62 WITH r MATCH (a)-[r]-(b) RETURN a.v AS x ORDER BY x",
+    );
+    assert_eq!(col_ints(&r_bound, 0), vec![62, 63]);
+    assert!(profile_db_hits(&r_bound) <= 12);
+}

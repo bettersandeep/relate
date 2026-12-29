@@ -485,7 +485,7 @@ pub(crate) fn try_cross_clause_hash_join(
     );
 
     let mut candidates = match forced_cand {
-        Some(anchor) => vec![anchor],
+        Some(anchors) => anchors.to_vec(),
         None => node_candidates(
             ctx.graph,
             &pat.nodes[0],

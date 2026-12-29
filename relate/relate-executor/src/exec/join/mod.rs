@@ -472,7 +472,7 @@ pub(crate) fn try_hash_join_with_reduce<'a: 'r, 'r>(
     let merge = merged_schema(&a_names, &b_names);
 
     let mut candidates = match forced {
-        Some(anchor) => vec![anchor],
+        Some(anchors) => anchors.to_vec(),
         None => node_candidates(
             ctx.graph,
             &patterns[1].nodes[start_k],
