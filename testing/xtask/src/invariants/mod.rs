@@ -200,18 +200,26 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-/// `--artifact`: the witness search over the named files.
+/// `--artifact`: the witness search over the named files. The exit code is
+/// the contract the unchecked-invariants lane and the release gate read:
+/// 0 clean, 1 a file carries a marker, 2 the search could not run.
 fn check_artifacts(files: &[String]) -> ExitCode {
     let paths: Vec<_> = files.iter().map(std::path::PathBuf::from).collect();
-    let verdict = witness::scan_files(&paths).map(|violations| Verdict {
-        opening: format!("check-invariants --artifact: {} files", paths.len()),
-        violations,
-    });
-    let outcome = report(verdict);
+    let outcome = artifact_outcome(&paths);
     if matches!(outcome, crate::Outcome::Findings) {
         eprint!("{}", artifact_remediation());
     }
     outcome.exit_code()
+}
+
+/// The verdict of the witness search over the named files; the findings are
+/// printed by `report`, the remediation block by the caller.
+fn artifact_outcome(paths: &[std::path::PathBuf]) -> crate::Outcome {
+    let verdict = witness::scan_files(paths).map(|violations| Verdict {
+        opening: format!("check-invariants --artifact: {} files", paths.len()),
+        violations,
+    });
+    report(verdict)
 }
 
 /// The block under an `--artifact` finding, the same shape the tree check

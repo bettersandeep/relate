@@ -130,3 +130,48 @@ fn an_artifact_finding_ends_with_the_remediation_block() {
         assert!(text.contains(part), "{part} missing from {text}");
     }
 }
+
+/// The lane's two artifact legs read the exit code of `check-invariants
+/// --artifact`: a default build's test binary must give 0, and the unchecked
+/// build's must give exactly 1 (the lane treats any other code as "not
+/// unchecked"). Here a file standing in for each build is planted, and the
+/// outcome behind the exit code is asserted, so a command that stopped
+/// reporting the witness, or reported a failed search as a finding, goes red.
+#[test]
+fn the_artifact_command_is_clean_on_a_default_build_and_red_on_a_planted_witness() {
+    use crate::Outcome;
+
+    let dir = crate::scratch_dir().unwrap();
+    let default_build = dir.path().join("default-build");
+    let unchecked_build = dir.path().join("unchecked-build");
+    std::fs::write(
+        &default_build,
+        b"ELF test binary, switchable checks compiled in",
+    )
+    .unwrap();
+    std::fs::write(
+        &unchecked_build,
+        [b"ELF test binary".as_slice(), &MARKER, b"rest"].concat(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        super::artifact_outcome(std::slice::from_ref(&default_build)),
+        Outcome::Clean
+    ));
+    assert!(matches!(
+        super::artifact_outcome(std::slice::from_ref(&unchecked_build)),
+        Outcome::Findings
+    ));
+    // One planted file among clean ones is still red.
+    assert!(matches!(
+        super::artifact_outcome(&[default_build.clone(), unchecked_build.clone()]),
+        Outcome::Findings
+    ));
+    // A search that cannot run is an error (exit 2), never a finding the lane
+    // would read as "carries the witness".
+    assert!(matches!(
+        super::artifact_outcome(&[dir.path().join("absent")]),
+        Outcome::Error
+    ));
+}
