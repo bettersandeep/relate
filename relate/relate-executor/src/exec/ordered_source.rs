@@ -221,6 +221,15 @@ pub(super) fn restore_folded_equality<'a>(
     }))
 }
 
+/// `USING SCAN` on the node pattern: every arm that serves the page from an
+/// index (nearest, range, distinct key, nullable prefix) declines, so the
+/// hinted clause runs the label scan. The arms are reached from different
+/// entries (`ordered_start_source`, the distinct-key walk), so each consults
+/// this one fact.
+fn scan_hint_denies_index_arm(np: &NodePattern) -> bool {
+    np.force_scan
+}
+
 pub(super) fn with_ordered_target<R>(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
@@ -246,7 +255,10 @@ pub(super) fn with_ordered_target<R>(
     ) else {
         return None;
     };
-    if np.variable.as_ref() != Some(var) || row.get_name(var).is_some() {
+    if scan_hint_denies_index_arm(np)
+        || np.variable.as_ref() != Some(var)
+        || row.get_name(var).is_some()
+    {
         return None;
     }
     if !conjuncts
@@ -323,7 +335,7 @@ fn nearest_target(
         return None;
     };
     if np.labels.len() != 1
-        || np.force_scan
+        || scan_hint_denies_index_arm(np)
         || np.where_clause.is_some()
         || !id_walk::unbound_scan_eligible(graph, np, row, var)
     {
@@ -510,7 +522,7 @@ fn first_page_plan<'a>(
         .ok()
         .and_then(|p| p.window())
         .filter(|n| n.get() <= 256)?;
-    if node.force_scan
+    if scan_hint_denies_index_arm(node)
         || graph.has_property_defaults()
         || !id_walk::id_walk_eligible(graph, node, row, var)
     {

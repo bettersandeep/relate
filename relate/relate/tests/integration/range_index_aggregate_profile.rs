@@ -12,19 +12,8 @@ use crate::common;
 
 use common::fixtures::connection;
 use common::plan::{find_node, plan};
-use relate::{Connection, Value};
-
-fn index_read_count(conn: &mut Connection, index_name: &str) -> i64 {
-    let res = conn
-        .query(&format!(
-            "SHOW INDEXES YIELD name, readCount WHERE name = '{index_name}' RETURN readCount"
-        ))
-        .expect("SHOW INDEXES readCount");
-    match res.rows[0][0] {
-        Value::Int(n) => n,
-        ref other => panic!("expected integer readCount, got {other:?}"),
-    }
-}
+use common::rows::index_read_count;
+use relate::Value;
 
 #[test]
 fn guarded_min_max_profile_plan_shape_and_perturbations() {

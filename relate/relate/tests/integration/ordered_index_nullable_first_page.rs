@@ -14,7 +14,7 @@ use crate::common;
 
 use common::fixtures::connection;
 use common::plan::{plan, tree_metric};
-use common::rows::{first_column, first_column_ints, run, run_with_params};
+use common::rows::{first_column, first_column_ints, index_read_count, run, run_with_params};
 use common::values::{int, params};
 use relate::Value;
 use relate_executor::{with_nullable_first_page_disabled, with_nullable_first_page_enabled};
@@ -248,4 +248,69 @@ fn secondary_order_by_keys_keep_full_scan_to_preserve_tie_breaking() {
         read >= 10,
         "expected full scan (>= 10 reads) for secondary ORDER BY, got {read}"
     );
+}
+
+const NODES: i64 = 4096;
+
+#[test]
+fn scan_hint_blocks_ordered_range_and_distinct_pages() {
+    let mut c = connection();
+    run(&mut c, "CREATE RANGE INDEX ix FOR (n:N) ON (n.i)");
+    run(&mut c, "CREATE RANGE INDEX iy FOR (n:N) ON (n.k)");
+    run(
+        &mut c,
+        &format!(
+            "UNWIND range(0, {}) AS i CREATE (:N {{i: i, k: i % 16}})",
+            NODES - 1
+        ),
+    );
+    let args = params(&[("lim", int(2)), ("lo", int(NODES - 1))]);
+    // (hinted query, unhinted control, index the page would read)
+    let cases = [
+        (
+            "MATCH (n:N) USING SCAN n:N WHERE n.i >= 4095 RETURN n.i AS x ORDER BY x LIMIT 2",
+            "MATCH (n:N) WHERE n.i >= 4095 RETURN n.i AS x ORDER BY x LIMIT 2",
+            "ix",
+        ),
+        (
+            "MATCH (n:N) USING SCAN n:N WHERE n.i >= 4095 RETURN DISTINCT n.i AS x ORDER BY x LIMIT 2",
+            "MATCH (n:N) WHERE n.i >= 4095 RETURN DISTINCT n.i AS x ORDER BY x LIMIT 2",
+            "ix",
+        ),
+        (
+            "MATCH (n:N) USING SCAN n:N WHERE n.i >= $lo RETURN n.i AS x ORDER BY x LIMIT $lim",
+            "MATCH (n:N) WHERE n.i >= $lo RETURN n.i AS x ORDER BY x LIMIT $lim",
+            "ix",
+        ),
+        (
+            "MATCH (n:N) USING SCAN n:N WHERE n.i >= $lo RETURN DISTINCT n.i AS x ORDER BY x LIMIT $lim",
+            "MATCH (n:N) WHERE n.i >= $lo RETURN DISTINCT n.i AS x ORDER BY x LIMIT $lim",
+            "ix",
+        ),
+        (
+            "MATCH (n:N) USING SCAN n:N WHERE n.k >= 15 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 1",
+            "MATCH (n:N) WHERE n.k >= 15 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 1",
+            "iy",
+        ),
+    ];
+    for (hinted, plain, index) in cases {
+        let before = index_read_count(&mut c, index);
+        let forced = reads_with_params(&mut c, hinted, args.clone());
+        assert_eq!(
+            forced, NODES as u64,
+            "hinted must scan every node: {hinted}"
+        );
+        assert_eq!(
+            index_read_count(&mut c, index),
+            before,
+            "hinted query must not touch {index}: {hinted}"
+        );
+        let free = reads_with_params(&mut c, plain, args.clone());
+        assert!(free <= 2, "unhinted keeps index access ({free}): {plain}");
+        assert_eq!(
+            run_with_params(&mut c, hinted, args.clone()).rows,
+            run_with_params(&mut c, plain, args.clone()).rows,
+            "answers differ: {hinted}"
+        );
+    }
 }

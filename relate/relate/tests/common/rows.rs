@@ -184,6 +184,18 @@ pub fn column_ints(connection: &mut relate::Connection, query: &str) -> Vec<i64>
     first_column_ints(&run(connection, query))
 }
 
+/// The `readCount` of the index named `name`; panics naming the index when
+/// `SHOW INDEXES` lists no such row.
+pub fn index_read_count(connection: &mut relate::Connection, name: &str) -> i64 {
+    column_ints(
+        connection,
+        &format!("SHOW INDEXES YIELD name, readCount WHERE name = '{name}' RETURN readCount"),
+    )
+    .first()
+    .copied()
+    .unwrap_or_else(|| panic!("SHOW INDEXES lists no index named {name}"))
+}
+
 /// [`run`] `query`, then its first column as `String`s ([`first_column_strings`]).
 pub fn column_strings(connection: &mut relate::Connection, query: &str) -> Vec<String> {
     first_column_strings(&run(connection, query))
