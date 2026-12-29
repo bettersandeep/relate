@@ -6,10 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::Value;
-use relate_ir::{
-    is_agg_expr, part_concluding_clause, BindingKinds, Clause, Expr, GroupBy, Projection,
-};
+use relate_core::{Error, Result, Value};
+use relate_ir::{part_concluding_clause, BindingKinds, Clause, Expr, GroupBy, Projection};
 
 use super::match_cap::return_with_suffix;
 use super::QueryResult;
@@ -34,26 +32,73 @@ pub(super) enum FoldedPart {
 }
 
 impl FoldedPart {
+    fn first_row(source: &[Clause]) -> Self {
+        let mut folded = Vec::with_capacity(source.len() + 1);
+        folded.extend_from_slice(source);
+        folded.push(Clause::Return {
+            distinct: false,
+            group_by: GroupBy::Infer,
+            items: vec![projected("folded", Expr::Int(1))],
+            order: Vec::new(),
+            skip: None,
+            limit: Some(Expr::Int(1)),
+        });
+        Self::FirstRow(folded)
+    }
+
+    fn counted(source: &[Clause], fallible: &[&Expr]) -> Self {
+        let mut items = Vec::with_capacity(1 + fallible.len());
+        items.push(projected("folded", Expr::CountStar));
+        // Named by position: two items may spell the same expression, and an
+        // output row holds one value per name.
+        items.extend(fallible.iter().enumerate().map(|(index, expr)| {
+            let count = Expr::Function {
+                name: "count".into(),
+                distinct: false,
+                args: vec![(*expr).clone()],
+            };
+            projected(&format!("folded{index}"), count)
+        }));
+        let mut folded = Vec::with_capacity(source.len() + 1);
+        folded.extend_from_slice(source);
+        folded.push(Clause::Return {
+            distinct: false,
+            group_by: GroupBy::Infer,
+            items,
+            order: Vec::new(),
+            skip: None,
+            limit: None,
+        });
+        Self::Counted(folded)
+    }
+
     pub(super) fn clauses(&self) -> &[Clause] {
         match self {
             FoldedPart::Counted(clauses) | FoldedPart::FirstRow(clauses) => clauses,
         }
     }
 
-    /// The part's row count as `result` answers it; for
-    /// [`FoldedPart::FirstRow`], whether that count is non-zero.
-    pub(super) fn rows(&self, result: Option<QueryResult>) -> usize {
-        let result = result.expect("a folded part concludes in a RETURN");
-        match self {
-            FoldedPart::FirstRow(_) => result.rows.len(),
-            FoldedPart::Counted(_) => match result.rows.as_slice() {
+    /// Decode `result` according to the requested `answer`; a `FirstRow` page
+    /// can only answer [`PartAnswer::Existence`].
+    pub(super) fn rows(&self, answer: PartAnswer, result: QueryResult) -> Result<usize> {
+        match (self, answer) {
+            (FoldedPart::FirstRow(_), PartAnswer::Existence) => Ok(result.rows.len()),
+            (FoldedPart::FirstRow(_), PartAnswer::Cardinality) => Err(Error::Internal(
+                "FirstRow folded part cannot answer Cardinality".to_string(),
+            )),
+            (FoldedPart::Counted(_), _) => match result.rows.as_slice() {
                 [row] => match row.first() {
-                    Some(Value::Int(n)) => usize::try_from(*n).ok(),
-                    _ => None,
+                    Some(Value::Int(n)) => usize::try_from(*n).map_err(|_| {
+                        Error::Internal("folded count(*) returned a negative integer".to_string())
+                    }),
+                    _ => Err(Error::Internal(
+                        "folded count(*) row was not led by an integer".to_string(),
+                    )),
                 },
-                _ => None,
-            }
-            .expect("a keyless RETURN count(*) answers one row led by a non-negative integer"),
+                _ => Err(Error::Internal(
+                    "keyless RETURN count(*) did not answer a single row".to_string(),
+                )),
+            },
         }
     }
 }
@@ -77,13 +122,7 @@ fn conclusion(clauses: &[Clause], answer: PartAnswer) -> Option<Conclusion<'_>> 
         Clause::Match { .. } => (clauses, &[][..]),
         ret @ Clause::Return { .. } => {
             let ret = return_with_suffix(ret)?;
-            if ret.group_by.is_explicit()
-                || !ret.order.is_empty()
-                || ret.skip.is_some()
-                || ret.limit.is_some()
-                || (ret.distinct && answer == PartAnswer::Cardinality)
-                || ret.items.iter().any(|item| is_agg_expr(&item.expr))
-            {
+            if !ret.row_preserving() || (ret.distinct && answer == PartAnswer::Cardinality) {
                 return None;
             }
             (&clauses[..clauses.len() - 1], ret.items)
@@ -122,14 +161,7 @@ impl<'a> Safety<'a> {
         answer: PartAnswer,
         kinds: &BindingKinds,
     ) -> Self {
-        let fallible: Vec<&Expr> = items
-            .iter()
-            .filter(|item| {
-                !matches!(item.expr, Expr::Star)
-                    && !kinds.projection_cannot_raise(std::slice::from_ref(*item), params)
-            })
-            .map(|item| &item.expr)
-            .collect();
+        let fallible = kinds.projection_items_that_can_raise(items, params);
         let first_row = answer == PartAnswer::Existence
             && fallible.is_empty()
             && source.iter().all(|clause| {
@@ -180,38 +212,10 @@ pub(super) fn fold_part(
         }
         Safety::of(source, items, params, answer, &kinds)
     };
-    let mut items = Vec::with_capacity(1 + fallible.len());
-    let limit = if first_row {
-        items.push(projected("folded", Expr::Int(1)));
-        Some(Expr::Int(1))
-    } else {
-        items.push(projected("folded", Expr::CountStar));
-        None
-    };
-    // Named by position: two items may spell the same expression, and an
-    // output row holds one value per name.
-    items.extend(fallible.iter().enumerate().map(|(index, expr)| {
-        let count = Expr::Function {
-            name: "count".into(),
-            distinct: false,
-            args: vec![(*expr).clone()],
-        };
-        projected(&format!("folded{index}"), count)
-    }));
-    let mut folded = Vec::with_capacity(source.len() + 1);
-    folded.extend_from_slice(source);
-    folded.push(Clause::Return {
-        distinct: false,
-        group_by: GroupBy::Infer,
-        items,
-        order: Vec::new(),
-        skip: None,
-        limit,
-    });
     Some(if first_row {
-        FoldedPart::FirstRow(folded)
+        FoldedPart::first_row(source)
     } else {
-        FoldedPart::Counted(folded)
+        FoldedPart::counted(source, &fallible)
     })
 }
 

@@ -125,7 +125,7 @@ impl<'a> MiddleStart<'a> {
             if gctx.halted() {
                 break;
             }
-            search.backward(self.prefix.len(), id)?;
+            search.backward(id)?;
         }
         Ok(())
     }
@@ -187,17 +187,36 @@ struct PrefixSearch<'s, 'g> {
 }
 
 impl PrefixSearch<'_, '_> {
-    /// Extend the search from `current`, the node at element `node_at`,
-    /// toward the first element. Recursion depth is the prefix length, a
-    /// property of the pattern's text.
-    fn backward(&mut self, node_at: usize, current: NodeId) -> Result<()> {
+    /// Extend the search from `start_id` at element `self.prefix.len()` back
+    /// toward element 0 using an explicit frame stack so deep fixed prefixes
+    /// never recurse on the native stack.
+    fn backward(&mut self, start_id: NodeId) -> Result<()> {
         let GpmCtx { graph, params, .. } = *self.gctx;
-        let Some(rel_at) = node_at.checked_sub(1) else {
-            return self.replay(current);
+        let Some(first_rel_at) = self.prefix.len().checked_sub(1) else {
+            return self.replay(start_id);
         };
-        let hop = &self.prefix[rel_at];
-        let mut cursor = graph.hop_cursor(current, hop.rel.direction.flip(), &hop.filter.types);
-        while let Some(PeerHop { peer, rid }) = cursor.next_hop(graph)? {
+        let first_hop = &self.prefix[first_rel_at];
+        let mut stack = Vec::with_capacity(self.prefix.len());
+        stack.push((
+            first_rel_at,
+            start_id,
+            graph.hop_cursor(
+                start_id,
+                first_hop.rel.direction.flip(),
+                &first_hop.filter.types,
+            ),
+        ));
+        while let Some((rel_at, current, cursor)) = stack.last_mut() {
+            let rel_at = *rel_at;
+            let current = *current;
+            let hop = &self.prefix[rel_at];
+            let Some(PeerHop { peer, rid }) = cursor.next_hop(graph)? else {
+                stack.pop();
+                if !stack.is_empty() {
+                    self.hops.pop();
+                }
+                continue;
+            };
             graph.cancel_tick()?;
             if self.gctx.halted() {
                 break;
@@ -208,16 +227,27 @@ impl PrefixSearch<'_, '_> {
                 continue;
             }
             self.hops.push((rid, current));
-            let searched = self.backward(rel_at, peer);
-            self.hops.pop();
-            searched?;
+            if let Some(prev_rel_at) = rel_at.checked_sub(1) {
+                let prev_hop = &self.prefix[prev_rel_at];
+                stack.push((
+                    prev_rel_at,
+                    peer,
+                    graph.hop_cursor(peer, prev_hop.rel.direction.flip(), &prev_hop.filter.types),
+                ));
+            } else {
+                let replayed = self.replay(peer);
+                self.hops.pop();
+                replayed?;
+            }
         }
+        self.hops.clear();
         Ok(())
     }
 
     /// Match the found prefix forward from `first`, as the machine's step
     /// and relationship arms would, and hand on the state if it holds.
     fn replay(&mut self, first: NodeId) -> Result<()> {
+        debug_assert_eq!(self.hops.len(), self.prefix.len());
         let gctx = self.gctx;
         let GpmCtx { graph, params, .. } = *gctx;
         let Some(mut state) = self.start.admit(first, self.used)? else {

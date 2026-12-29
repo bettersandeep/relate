@@ -241,13 +241,15 @@ pub(crate) fn try_fold_gpm_parallel_count(
             let start = middle.continue_at();
             let mut total = 0u128;
             let mut batch: Vec<GpmState> = Vec::new();
-            middle.for_each_state(&gctx, &residual, entering, &used, &mut |state| {
-                batch.push(state);
-                if batch.len() == MIDDLE_START_BATCH {
-                    add_tally(&mut total, count_from(start, &batch)?)?;
-                    batch.clear();
-                }
-                Ok(())
+            crate::ctx::phase_walk(|| {
+                middle.for_each_state(&gctx, &residual, entering, &used, &mut |state| {
+                    batch.push(state);
+                    if batch.len() == MIDDLE_START_BATCH {
+                        add_tally(&mut total, count_from(start, &batch)?)?;
+                        batch.clear();
+                    }
+                    Ok(())
+                })
             })?;
             add_tally(&mut total, count_from(start, &batch)?)?;
             total

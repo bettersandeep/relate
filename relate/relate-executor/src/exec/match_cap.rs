@@ -111,6 +111,17 @@ pub(crate) fn return_with_suffix(clause: &Clause) -> Option<ReturnWithSuffix<'_>
 }
 
 impl ReturnWithSuffix<'_> {
+    /// Whether the clause yields one row per source row (before any `DISTINCT`):
+    /// no explicit `GROUP BY`, no `ORDER BY`, no `SKIP`/`LIMIT`, and no
+    /// aggregate projection items.
+    pub(super) fn row_preserving(&self) -> bool {
+        !self.group_by.is_explicit()
+            && self.order.is_empty()
+            && self.skip.is_none()
+            && self.limit.is_none()
+            && !self.items.iter().any(|p| is_agg_expr(&p.expr))
+    }
+
     /// Whether the clause carries a `*` or aggregate item — grouped
     /// output, not one row per match, which no per-match cap describes
     /// (CIP-236, the `group_by` note's rule for the inferred form).

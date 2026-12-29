@@ -268,6 +268,23 @@ impl BindingKinds {
         })
     }
 
+    /// Return the projection expressions in `items` that may raise when
+    /// evaluated over these live binding kinds and statement parameters.
+    /// `Expr::Star` is treated as raise-free because it expands to row lookups.
+    pub fn projection_items_that_can_raise<'a>(
+        &self,
+        items: &'a [Projection],
+        params: &BTreeMap<String, Value>,
+    ) -> Vec<&'a Expr> {
+        self.with_scope(ParamPolicy::BoundIn(params), |scope| {
+            items
+                .iter()
+                .filter(|item| !matches!(item.expr, Expr::Star) && !safe_operand(&item.expr, scope))
+                .map(|item| &item.expr)
+                .collect()
+        })
+    }
+
     /// Convenience wrapper over [`Self::match_parts_cannot_raise`] for a
     /// `Clause::Match` (returns `false` for non-`MATCH` clauses).
     pub fn match_clause_cannot_raise(&self, clause: &Clause) -> bool {

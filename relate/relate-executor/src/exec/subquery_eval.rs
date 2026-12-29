@@ -105,7 +105,10 @@ impl NestedBody<'_, '_> {
                 self.empty_keyless_agg,
             )?;
             let count = if let Some(folded) = &folded {
-                folded.rows(last)
+                let result = last.ok_or_else(|| {
+                    Error::Internal("folded subquery part did not produce a RETURN".to_string())
+                })?;
+                folded.rows(answer, result)?
             } else if part_concluding_clause(&part.clauses).is_void_call() {
                 rows.len()
             } else {
