@@ -223,6 +223,7 @@ fn top_level_commands_follow_the_build() {
         (true, "query"),
         (true, "clone"),
         (cfg!(feature = "info"), "info"),
+        (cfg!(feature = "tool"), "tool"),
         (cfg!(feature = "pull"), "pull"),
         (cfg!(feature = "push"), "push"),
         (cfg!(feature = "skill"), "skill"),
@@ -423,6 +424,8 @@ fn the_rider_rows_state_a_stance_and_the_homes_their_grammars_take() {
         HelpTopic::Clone => true,
         #[cfg(feature = "info")]
         HelpTopic::Info => true,
+        #[cfg(feature = "tool")]
+        HelpTopic::Tool => true,
         #[cfg(feature = "import")]
         HelpTopic::Import => true,
         #[cfg(feature = "pull")]

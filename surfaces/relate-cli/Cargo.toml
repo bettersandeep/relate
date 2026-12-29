@@ -82,8 +82,8 @@ relate-eggs = { workspace = true, optional = true }
 # `full` bundle is the default and matches the release binary.
 [features]
 default = ["full"]
-full = ["repl", "pull", "push", "import", "skill", "upgrade", "telemetry", "fetch-params", "load-csv-remote", "remote-database", "parquet", "info", "http", "mcp", "bolt", "agent-context", "extensions", "extension-install", "eggs"]
-agent = ["skill", "pull", "push", "import", "fetch-params", "load-csv-remote", "remote-database", "info", "agent-context", "extensions", "extension-install"]
+full = ["repl", "pull", "push", "import", "skill", "upgrade", "telemetry", "fetch-params", "load-csv-remote", "remote-database", "parquet", "info", "tool", "http", "mcp", "bolt", "agent-context", "extensions", "extension-install", "eggs"]
+agent = ["skill", "pull", "push", "import", "fetch-params", "load-csv-remote", "remote-database", "info", "tool", "agent-context", "extensions", "extension-install"]
 minimal = []
 # EXPERIMENTAL, default off (ADR-0703): the `--vortex-store` flag and the
 # open wiring it sets — forwards to the engine's vortex-store feature. A
@@ -132,6 +132,7 @@ remote-database = ["http-fetch", "staging"]
 parquet = ["relate/parquet"]
 # `relate info` cold store-metadata read (ADR-0165). `full` + `agent`.
 info = []
+tool = []
 # `relate serve` itself: no code of its own beyond the command; every
 # network-surface feature implies it so the compile gate is the single word
 # `serve` instead of a three-way disjunction copied per site (ADR-0232).

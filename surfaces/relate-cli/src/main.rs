@@ -166,6 +166,8 @@ mod skill_cmd;
 mod telemetry;
 #[cfg(feature = "telemetry")]
 mod telemetry_cmd;
+#[cfg(feature = "tool")]
+mod tool_cmd;
 #[cfg(feature = "upgrade")]
 mod upgrade_cmd;
 
@@ -215,7 +217,12 @@ fn main() {
             exit_flushed(&mut telemetry, 0);
         }
         flags::Invocation::Lifecycle(command) => {
-            lifecycle::run_lifecycle_command(*command, &mut telemetry, feedback_surface);
+            lifecycle::run_lifecycle_command(
+                *command,
+                &mut telemetry,
+                feedback_surface,
+                agent_mode_resolved,
+            );
         }
         flags::Invocation::Session(flags) => *flags,
     };
@@ -460,7 +467,7 @@ fn classify_session(input: &flags::SessionInput, stdin_is_tty: bool) -> Option<S
 /// compact tabular `toon` (ADR-0239, flipped per ADR-0426's measured
 /// tool-output-bytes win with correctness held). An explicit `--mode`
 /// always wins over every default.
-fn default_mode(stdout_is_tty: bool, agent_on: bool) -> Mode {
+pub(crate) fn default_mode(stdout_is_tty: bool, agent_on: bool) -> Mode {
     match (stdout_is_tty, agent_on) {
         (true, _) => Mode::Table,
         (false, true) => Mode::Toon,

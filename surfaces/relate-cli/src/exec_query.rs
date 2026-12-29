@@ -22,6 +22,17 @@ use relate_model::CypherValue;
 
 use crate::{errors, progress, row_cap, write_error, write_report};
 
+/// How [`exec_relate_query`] executes one statement: normal execution,
+/// read-only gated execution (`relate tool`), or plan-only `--classify`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryExecution {
+    #[default]
+    Normal,
+    #[cfg(feature = "tool")]
+    ReadOnly,
+    Classify,
+}
+
 /// The per-statement render/execution controls of [`exec_relate_query`]
 /// (keeps it under the clippy argument limit). Every field defaults to the
 /// unrestricted policy, so a `.info` catalog readout is `RenderOpts::default()`.
@@ -41,11 +52,8 @@ pub(crate) struct RenderOpts {
     pub(crate) progress: Option<progress::Progress>,
     /// The session's `.timer` flag.
     pub(crate) timer: bool,
-    /// `--classify` (ADR-0773): route the statement to
-    /// [`relate::Connection::classify`] instead of executing it — the
-    /// plan-only classification result, the `EXPLAIN` run's shape, so the
-    /// render path below is unchanged.
-    pub(crate) classify: bool,
+    /// Execution mode (`Normal`, `ReadOnly`, or `--classify` plan-only).
+    pub(crate) execution: QueryExecution,
 }
 
 /// One executed statement's exit code plus the two facts the ADR-0402 note
@@ -122,6 +130,49 @@ pub(crate) fn exec_relate_query(
         crate::agent_feedback_hint::write_hint(&mut io::stderr(), run.hint_code);
     }
     run
+}
+
+#[cfg(feature = "tool")]
+pub(crate) fn render_tabular_rows(
+    columns: &[String],
+    column_types: &[String],
+    mut rows: Vec<IndexMap<String, CypherValue>>,
+    total: usize,
+    formatter: &Formatter,
+    max_rows: Option<usize>,
+    max_bytes: Option<usize>,
+) -> i32 {
+    let mut out = io::stdout();
+    let mut diagnostics = io::stderr();
+    let (kept, mut cut) = row_cap::truncation(total, max_rows);
+    rows.truncate(kept);
+    if let Some(budget) = max_bytes {
+        cut = row_cap::cut_to_byte_budget(&mut rows, columns, budget, total).or(cut);
+    }
+    if let Some(cut) = &cut {
+        write_error(
+            &mut diagnostics,
+            row_cap::truncation_warning(*cut, rows.len()),
+        );
+    }
+    let meta = StatementMeta {
+        column_types,
+        kind: StatementKind::Plain {
+            row_cap: cut,
+            notifications: &[],
+        },
+        timings: None,
+        outcome: relate_formatter::StatementOutcome {
+            query_type: relate::QueryType::Read,
+            stats: relate::QueryStats::default(),
+            effect: StatementEffect::None,
+        },
+    };
+    if let Err(err) = formatter.format_with(&mut out, &mut diagnostics, columns, &rows, meta) {
+        write_error(&mut diagnostics, err);
+        return 1;
+    }
+    0
 }
 
 /// Project rows for rendering under `max_rows` / `max_bytes`, returning the
@@ -258,11 +309,23 @@ fn exec_relate_query_to(
 ) -> StatementRun {
     conn.set_statement_timeout(opts.timeout.filter(|limit| !limit.is_zero()));
     let params = params.clone();
-    let result = if opts.classify {
-        conn.classify(query, params)
-    } else {
-        conn.query_with_params(query, params)
+    let result = match opts.execution {
+        QueryExecution::Classify => conn.classify(query, params),
+        #[cfg(feature = "tool")]
+        QueryExecution::ReadOnly => conn.with_read_only(|c| c.query_with_params(query, params)),
+        QueryExecution::Normal => conn.query_with_params(query, params),
     };
+    finish_query_result(query, result, formatter, opts, out, diagnostics)
+}
+
+fn finish_query_result(
+    query: &str,
+    result: relate::Result<relate::QueryResult>,
+    formatter: &Formatter,
+    opts: RenderOpts,
+    out: &mut dyn io::Write,
+    diagnostics: &mut dyn io::Write,
+) -> StatementRun {
     if let (Err(relate::Error::TimedOut { .. }), Some(limit)) = (
         result.as_ref().map_err(relate::Error::unlocated),
         opts.timeout,

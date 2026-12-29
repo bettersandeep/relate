@@ -36,7 +36,7 @@ use crate::exit_class::ClassedError;
 
 /// The store URI whose committed configuration (`relate.yaml`) governs a run
 /// before open: the `--load` source when present, else `--database`.
-#[cfg(feature = "mcp")]
+#[cfg(any(feature = "mcp", feature = "tool"))]
 pub(crate) fn source_uri<'a>(database: &'a str, load: Option<&'a str>) -> &'a str {
     load.unwrap_or(database)
 }
@@ -48,10 +48,10 @@ pub(crate) fn source_uri<'a>(database: &'a str, load: Option<&'a str>) -> &'a st
 /// refusal) leaves behind a broken target that poisons the user's retry.
 /// Declare before the opened [`Database`] handle so the handle drops and
 /// releases file locks before rollback runs.
-#[cfg(feature = "serve")]
+#[cfg(any(feature = "serve", feature = "tool"))]
 pub(crate) struct CreatedTarget(Option<std::path::PathBuf>);
 
-#[cfg(feature = "serve")]
+#[cfg(any(feature = "serve", feature = "tool"))]
 impl CreatedTarget {
     /// Arm rollback when `load_given` created a durable local target (no-op
     /// when `--load` was absent or targeted `:memory:`).
@@ -71,7 +71,7 @@ impl CreatedTarget {
     }
 }
 
-#[cfg(feature = "serve")]
+#[cfg(any(feature = "serve", feature = "tool"))]
 impl Drop for CreatedTarget {
     fn drop(&mut self) {
         let Some(path) = self.0.take() else {

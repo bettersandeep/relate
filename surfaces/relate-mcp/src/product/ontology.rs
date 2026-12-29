@@ -21,7 +21,7 @@ use crate::tools::{
 
 /// Upper bound on `search_tools`'s `query` argument so one client call cannot
 /// trigger unbounded lexical scoring work across the catalog.
-pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = 4096;
+pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = relate_model::limits::TOOL_SEARCH_QUERY_BYTES;
 
 /// Single admission predicate for every ontology catalog tool across listing,
 /// direct invocation (`--tools list`), and search discovery (`--tools search`).

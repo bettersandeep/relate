@@ -5,6 +5,7 @@
 # when that cargo feature is on (the block's position is the rows' position
 # in the help); the reader keeps them under `cfg!(feature = NAME)` only.
 
+  tool           List, search, or run Ontology Graph Spec 2.0.0 tools
   import         Build a new database from CSV or Parquet files
   feedback       File a GitHub issue about CLI friction, or manage the agent grant (enable, disable)
   run            Run an installed extension action into a store the host owns

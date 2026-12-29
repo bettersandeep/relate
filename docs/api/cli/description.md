@@ -91,7 +91,12 @@ its manifest flag table, drives the child's wire batches into a store the
 host alone owns, and fails an uninstalled name closed with the first-party
 install hint — the installed-actions listing lives on `run --help`, never
 the top-level page. `relate info --database PATH [--json]` prints cold store
-metadata (ADR-0165). `relate serve --database PATH [--http PORT]
+metadata (ADR-0165). `relate tool list|search|run [ARGS] --database PATH`
+discovers and executes Ontology Graph Spec 2.0.0 tools from the store's shared
+`OntologyToolCatalog` under the `ontology-tools` preview gate, enforcing
+closed JSON Schema argument validation, `--read-only` write hiding/refusal,
+and plan-time read/write gates (ADR-1077; see the [tool example](examples/tool.md)).
+`relate serve --database PATH [--http PORT]
 [--mcp PORT] [--read-only[=snapshot|live]]` hosts the network surfaces
 in-process — the HTTP Query API v2 endpoint and the MCP streamable-HTTP
 transport, sharing one basic-auth credential — until SIGINT/SIGTERM

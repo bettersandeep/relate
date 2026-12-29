@@ -179,6 +179,12 @@ fn test_each_compiled_in_command_has_its_own_help() {
             aliases: &[],
         },
         HelpCase {
+            word: "tool",
+            synopsis: "Usage: relate tool",
+            needles: &["--preview", "--param", "--args", "--scope", "--timeout"],
+            aliases: &[],
+        },
+        HelpCase {
             word: "pull",
             synopsis: "Usage: relate pull",
             needles: &["--from", "--query", "--param", "--allow-plaintext"],

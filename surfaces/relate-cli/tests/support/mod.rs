@@ -759,11 +759,12 @@ fn parse_manifest_codec(bytes: &[u8]) -> String {
 /// the feature ↔ command mapping as data, the one table suites share.
 // Only the help and bundle E2E suites list them; allow until more do.
 #[allow(dead_code)]
-pub fn command_gates() -> [(bool, &'static str); 14] {
+pub fn command_gates() -> [(bool, &'static str); 15] {
     [
         (true, "query"),
         (true, "clone"),
         (cfg!(feature = "info"), "info"),
+        (cfg!(feature = "tool"), "tool"),
         (cfg!(feature = "pull"), "pull"),
         (cfg!(feature = "import"), "import"),
         (cfg!(feature = "push"), "push"),

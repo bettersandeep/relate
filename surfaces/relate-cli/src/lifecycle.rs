@@ -32,6 +32,8 @@ use crate::skill_cmd;
 use crate::telemetry;
 #[cfg(feature = "telemetry")]
 use crate::telemetry_cmd;
+#[cfg(feature = "tool")]
+use crate::tool_cmd;
 #[cfg(feature = "upgrade")]
 use crate::upgrade_cmd;
 use crate::LifecycleCommand;
@@ -70,7 +72,10 @@ pub(crate) fn run_lifecycle_command(
     cmd: LifecycleCommand,
     telemetry: &mut telemetry::Telemetry,
     surface: agent_mode::FeedbackSurface,
+    agent_mode: Result<agent_mode::AgentMode, String>,
 ) -> ! {
+    #[cfg(not(feature = "tool"))]
+    let _ = agent_mode;
     // The lifecycle run's delivery window (ADR-0615): the drain starts
     // here — the command's own runtime (a download, a copy, a serve
     // lifetime) is the window it POSTs in, instead of the microseconds
@@ -197,6 +202,11 @@ pub(crate) fn run_lifecycle_command(
         #[cfg(feature = "info")]
         LifecycleCommand::Info { cmd } => {
             let exit_code = info_cmd::run(cmd);
+            finish_command(telemetry, name, action_label, exit_code);
+        }
+        #[cfg(feature = "tool")]
+        LifecycleCommand::Tool { cmd } => {
+            let exit_code = tool_cmd::run(cmd, agent_mode);
             finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "serve")]

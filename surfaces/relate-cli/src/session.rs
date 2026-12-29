@@ -419,7 +419,11 @@ pub(crate) fn run_relate(opts: RunOpts<'_>) -> ! {
             max_rows: opts.max_rows,
             max_bytes: opts.max_bytes,
             timeout: opts.timeout,
-            classify: opts.classify,
+            execution: if opts.classify {
+                exec_query::QueryExecution::Classify
+            } else {
+                exec_query::QueryExecution::Normal
+            },
             ..exec_query::RenderOpts::default()
         },
         ..Exec::new(&db, conn, opts.db_path, telemetry, opts.query_ctx)

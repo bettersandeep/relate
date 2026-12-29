@@ -149,6 +149,10 @@ pub const LOAD_CSV_MAX_BYTES: u64 = 8_388_608;
 pub const INDEX_KEY_BYTES: u64 = 8175;
 /// The widest `bar()` result, in characters.
 pub const BAR_WIDTH: u64 = 1024;
+/// Largest ontology tool search query accepted by MCP and CLI, in bytes.
+pub const TOOL_SEARCH_QUERY_BYTES: usize = 4096;
+/// Largest `--args -` JSON object read from stdin by `relate tool run`, in bytes: 16 MiB.
+pub const TOOL_STDIN_ARGS_BYTES: u64 = 16 * 1024 * 1024;
 
 const COMPILE_42N06: Option<Refusal> = Some(Refusal {
     gql_status: "42N06",

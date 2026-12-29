@@ -124,3 +124,10 @@ collisions with built-in MCP tools.
 - `db.ontology.set` surfaces actionable warnings as standard query
   notifications across Rust, CLI, Bolt, HTTP, and MCP without breaking valid
   spec ingestion.
+
+## Later references
+
+- [ADR-1077](./1077-cli-ontology-tools.md) extends the shared
+  `OntologyToolCatalog` surface to the CLI via `relate tool list|search|run`
+  under the same `ontology-tools` preview gate, closed JSON Schema binding,
+  and plan-time read/write enforcement.

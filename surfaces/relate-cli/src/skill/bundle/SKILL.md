@@ -134,6 +134,14 @@ what the graph actually holds.
   `--mode jsonl` (one object per line), `--mode table`, `--json`, `--csv`, or
   `--markdown` override it. `--json` prints one
   compact line when stdout is piped; `--pretty` indents it.
+- **Ontology tools (preview):** when a store carries an Ontology Graph Spec
+  2.0.0 document and enables `ontology-tools` (`--preview ontology-tools`,
+  `RELATE_PREVIEW=ontology-tools`, or `preview: [ontology-tools]` in
+  `relate.yaml`), prefer typed domain tools over hand-written Cypher:
+  `relate tool list -d ./mydata --read-only --preview ontology-tools`,
+  `relate tool search <query> -d ./mydata --read-only --preview ontology-tools`,
+  and `relate tool run <name> -d ./mydata --preview ontology-tools --param k=v`
+  (or `--args '{...}'`). See [operations](references/operations.md).
 - Read query notifications before rewriting a query: `EXPLAIN <statement>`
   plans without executing and prints a `Notifications:` block after the
   plan table — one line per hint, each with the diagnosis and a `Remedy:`

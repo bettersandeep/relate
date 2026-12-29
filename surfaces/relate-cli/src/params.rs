@@ -106,7 +106,7 @@ pub(crate) fn split_param_assignment(raw: &str) -> Result<(&str, &str), String> 
 }
 
 /// JSON-parse a pull parameter, else treat its value as a JSON string.
-#[cfg(feature = "pull")]
+#[cfg(any(feature = "pull", feature = "tool"))]
 pub(crate) fn parse_param_assignment(raw: &str) -> Result<(String, serde_json::Value), String> {
     use serde_json::Value as Json;
 
@@ -116,6 +116,18 @@ pub(crate) fn parse_param_assignment(raw: &str) -> Result<(String, serde_json::V
         Err(_) => Json::String(trimmed.to_string()),
     };
     Ok((name.to_string(), json))
+}
+
+#[cfg(feature = "tool")]
+pub(crate) fn parse_json_object(
+    raw: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let trimmed = raw.trim();
+    let parsed = parse_param_json(trimmed)?.map_err(|e| format!("invalid JSON: {e}"))?;
+    match parsed {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err("expected a JSON object".into()),
+    }
 }
 
 /// The one text step both `--param` decoders (`query` and `pull`) share:

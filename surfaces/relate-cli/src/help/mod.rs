@@ -52,6 +52,8 @@ mod serve;
 mod skill;
 #[cfg(feature = "telemetry")]
 mod telemetry;
+#[cfg(feature = "tool")]
+mod tool;
 #[cfg(feature = "upgrade")]
 mod upgrade;
 
@@ -65,6 +67,8 @@ pub(crate) enum HelpTopic {
     Import,
     #[cfg(feature = "info")]
     Info,
+    #[cfg(feature = "tool")]
+    Tool,
     #[cfg(feature = "pull")]
     Pull,
     #[cfg(feature = "push")]
@@ -256,6 +260,30 @@ pub(crate) fn commands() -> &'static [CommandSpec] {
             "relate info --database ./mydata --json",
         )],
         help: info::info_help,
+    },
+    #[cfg(feature = "tool")]
+    CommandSpec {
+        topic: HelpTopic::Tool,
+        word: "tool",
+        aliases: &[],
+        usage: tool::TOOL_USAGE.into(),
+        blurb: "List, search, or run Ontology Graph Spec 2.0.0 tools",
+        riders: RiderPolicy::Refused {
+            homes: &[
+                (
+                    Rider::Access,
+                    "relate tool list --database PATH --read-only",
+                ),
+                (Rider::Store, "relate tool list --database PATH"),
+                (
+                    Rider::Format,
+                    "relate tool list --database PATH --snapshot-format F",
+                ),
+            ],
+        },
+        flags: Cow::Borrowed(tool::TOOL_FLAGS),
+        examples: tool::EXAMPLES,
+        help: tool::tool_help,
     },
     #[cfg(feature = "pull")]
     CommandSpec {

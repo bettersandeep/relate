@@ -260,6 +260,34 @@ relate serve -d ./mydata --read-only --preview ontology --mcp 8000 --tools off
   or `db.ontology.drop` (HTTP reads the live catalog statelessly per
   request and sets `listChanged: false`).
 
+### Running ontology tools from the CLI (preview)
+
+The CLI exposes the same `OntologyToolCatalog` directly via `relate tool`
+under the same `ontology-tools` preview opt-in (ADR-1077) — no server needed:
+
+```bash
+# List tools (hiding CANONICAL_WRITE_QUERY under --read-only)
+relate tool list -d ./mydata --read-only --preview ontology-tools --json
+
+# Lexical search over names, titles, descriptions, aliases, and parameters
+relate tool search "tag" -d ./mydata --read-only --preview ontology-tools --limit 5
+
+# Run a tool with --param and/or --args JSON (or --args - for stdin)
+relate tool run Note__by_tag -d ./mydata --read-only --preview ontology-tools \
+  --param tag=security --max-rows 50 --timeout 10s
+```
+
+- `--read-only[=snapshot|live]` (and ephemeral `--load`) hides
+  `CANONICAL_WRITE_QUERY` tools in `list`/`search` and refuses them in `run`
+  (exit `6`).
+- `run` validates arguments strictly against the tool's closed JSON Schema,
+  enforces plan-time read/write gating (preventing a `CANONICAL_READ_QUERY`
+  from mutating even on a writable store), and honors `--json`, `--toon`,
+  `--mode`, `--max-rows`, and `--timeout`.
+- When a folder/markdown vault commits `relate.yaml` with
+  `preview: [ontology-tools]` beside `ontology.yaml`, `--preview` can be
+  omitted and `--read-only` opens the vault with zero disk mutations.
+
 ## Schema discovery recipes
 
 ```cypher

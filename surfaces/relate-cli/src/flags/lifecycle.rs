@@ -35,6 +35,7 @@ pub(crate) const COMMAND_WORDS: &[&str] = &[
     "import",
     "run",
     "info",
+    "tool",
     "serve",
     "agent-context",
     "extension",
@@ -102,6 +103,8 @@ pub(crate) enum LifecycleCommand {
     /// read.
     #[cfg(feature = "info")]
     Info { cmd: crate::info_cmd::InfoCmd },
+    #[cfg(feature = "tool")]
+    Tool { cmd: crate::tool_cmd::ToolCmd },
     /// `relate serve --database PATH [--http PORT] [--mcp PORT|stdio] [--bolt PORT]`
     /// (ADR-0232): host the network surfaces until SIGINT/SIGTERM.
     #[cfg(feature = "serve")]
@@ -176,6 +179,8 @@ impl LifecycleCommand {
             Self::Run { .. } => Some(HelpTopic::Run),
             #[cfg(feature = "info")]
             Self::Info { .. } => Some(HelpTopic::Info),
+            #[cfg(feature = "tool")]
+            Self::Tool { .. } => Some(HelpTopic::Tool),
             #[cfg(feature = "serve")]
             Self::Serve { .. } => Some(HelpTopic::Serve),
             #[cfg(feature = "agent-context")]
@@ -243,6 +248,8 @@ impl LifecycleCommand {
             Self::AgentContext { command } => command.map(|spec| spec.word),
             #[cfg(feature = "extensions")]
             Self::Extension { action } => Some(action.as_str()),
+            #[cfg(feature = "tool")]
+            Self::Tool { cmd } => Some(cmd.action.as_str()),
             _ => None,
         }
     }
@@ -435,6 +442,8 @@ pub(super) fn parse_lifecycle_command(
         "run" => parse_run_command(rest),
         #[cfg(feature = "info")]
         "info" => help_or(HelpTopic::Info, rest, || parse_info_command(rest)),
+        #[cfg(feature = "tool")]
+        "tool" => help_or(HelpTopic::Tool, rest, || parse_tool_command(rest)),
         #[cfg(feature = "serve")]
         "serve" => help_or(HelpTopic::Serve, rest, || parse_serve_command(rest)),
         #[cfg(feature = "agent-context")]
@@ -630,6 +639,16 @@ fn parse_info_command(rest: &[String]) -> LifecycleCommand {
         rest,
         crate::info_cmd::parse_info_args,
         |cmd| LifecycleCommand::Info { cmd },
+    )
+}
+
+#[cfg(feature = "tool")]
+fn parse_tool_command(rest: &[String]) -> LifecycleCommand {
+    parse_args_or_usage_error(
+        HelpTopic::Tool,
+        rest,
+        crate::tool_cmd::parse_tool_args,
+        |cmd| LifecycleCommand::Tool { cmd },
     )
 }
 

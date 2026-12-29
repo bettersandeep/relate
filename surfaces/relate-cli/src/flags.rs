@@ -19,7 +19,7 @@ mod load_csv;
 mod output;
 mod param;
 mod preview;
-#[cfg(feature = "serve")]
+#[cfg(any(feature = "serve", feature = "tool"))]
 pub(crate) use preview::PreviewFlag;
 
 mod snapshot_format;

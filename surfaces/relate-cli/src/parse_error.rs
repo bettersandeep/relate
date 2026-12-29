@@ -136,7 +136,8 @@ pub(crate) fn flag_value<'a>(
     feature = "push",
     feature = "info",
     feature = "extensions",
-    feature = "import"
+    feature = "import",
+    feature = "tool"
 ))]
 pub(crate) fn database_flag<'a>(
     args: &mut impl Iterator<Item = &'a String>,

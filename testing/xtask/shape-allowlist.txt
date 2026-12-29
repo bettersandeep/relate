@@ -203,7 +203,6 @@ limit-const surfaces/relate-import/src/report.rs::MAX_LISTED_REJECTS -- predates
 limit-const surfaces/relate-import/src/source.rs::MAX_REMOTE_PARQUET_BYTES -- predates the limits table; re-point it to a row or justify it
 limit-const surfaces/relate-load/src/response.rs::MAX_ERROR_BODY -- predates the limits table; re-point it to a row or justify it
 limit-const surfaces/relate-load/src/response.rs::MAX_RESPONSE_BYTES -- predates the limits table; re-point it to a row or justify it
-limit-const surfaces/relate-mcp/src/product/ontology.rs::MAX_SEARCH_QUERY_BYTES -- predates the limits table; re-point it to a row or justify it
 limit-const-rule 2 -- name rule widened to whole-word MAX/CAP/LIMIT and *_BYTES/*_DEPTH/*_PASSES, impl and trait consts scanned
 limit-const relate/relate-core/src/error.rs::WAL_PAYLOAD_CAP_BYTES -- per-commit WAL payload cap default; a row once the table carries resource knobs
 limit-const relate/relate-core/src/tokens.rs::PEAK_HOLD_CAP_MS -- cap on a token-bucket peak hold in milliseconds; a resource row
