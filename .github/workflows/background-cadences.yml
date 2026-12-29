@@ -14,7 +14,9 @@ name: Background cadences
 #   from-scratch guarantees belong on a cadence, not the merge path.
 # - weekly (Sundays 04:20 UTC): the mutation lane (ADR-1014), cargo-mutants
 #   over the safe-mode validator and the WAL, judged against a shrink-only
-#   list of known-missed mutants (scripts/mutation-known-missed.txt).
+#   list of known-missed mutants (scripts/mutation-known-missed.txt), and
+#   the bug-corpus candidate miner (ADR-1064), one issue listing the merged
+#   fixes that could join the corpus.
 # - 6-hourly: the full wasm lane (headless-Firefox browser smokes, the
 #   release-wasm bundle and the API examples) and the full multi-OS sweep
 #   (macOS + Windows storage depth and the complete surface harness
@@ -548,6 +550,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/cadence_red_streak.py
+
+  # The weekly bug-corpus candidate miner (ADR-1064): lists the merged fixes
+  # that change production code and add or change a test, and keeps one
+  # issue up to date with the list. It ports nothing and never gates a pull
+  # request; contents stay read-only, the one write is the issue, and the
+  # token is the workflow's own (the repository creates no secret for this).
+  corpus-candidates:
+    name: Bug corpus candidates (weekly miner)
+    if: (github.event_name == 'workflow_dispatch' && inputs.only != 'mutation') || github.event.schedule == '20 4 * * 0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: List the corpus candidates and update the issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/corpus_candidates.py issue --gh-repo "$GITHUB_REPOSITORY"
 
   # The full wasm lane, moved off the continuous path (ADR-0251 §6): the
   # headless-Firefox browser smokes, the release-wasm bundle (ADR-0100)

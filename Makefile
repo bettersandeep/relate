@@ -698,6 +698,14 @@ test-front-bench-scripts:
 test-opencode-review-post:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_opencode_review_post.py
 
+## test-corpus-candidates: Unit-test the weekly bug-corpus candidate miner
+##   (scripts/corpus_candidates.py, ADR-1064): planted fix commits in a
+##   throwaway repository — a fix with an added test is a candidate; no
+##   production diff, no test, a non-fix subject and a fix already in the
+##   corpus are not
+test-corpus-candidates:
+	$(PYTHON) $(CURDIR)/scripts/tests/test_corpus_candidates.py
+
 ## test-api-gate-scripts: Unit-test the public-API gate (ADR-0960): the C
 ##   header classifier with seeded breaks and the approval-label policy
 test-api-gate-scripts:
@@ -823,7 +831,7 @@ test-scripts: test-compare-loadtest test-install-sh test-release-dryrun test-rel
 	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-cache-save-guard test-remediation test-process-metrics test-advisories-new test-cargo-deny-sources test-workspace-lints-seeded test-gitleaks-scan test-remediation-ci test-check-links test-nextest-timing-report \
 	test-stage-setup-scripts \
 	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts test-api-gate-scripts \
-	test-release-scripts test-front-bench-scripts test-opencode-review-post \
+	test-release-scripts test-front-bench-scripts test-opencode-review-post test-corpus-candidates \
 	test-stamp-swift-package \
 	test-build-xcframework test-rename-residuals test-merge-test-binaries \
 	test-makefile-targets test-premerge-check test-premerge-arms \
