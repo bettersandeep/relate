@@ -186,6 +186,31 @@ sort -u "$sandbox/suite-runners-raw" >"$sandbox/suite-runners"
 must_be_empty "$sandbox/unattributed" \
 	"every scripts/tests recipe line sits under a named target"
 
+# A prerequisite spelled twice in the aggregate's source is parallel state:
+# make dedupes it silently (and the sorted inventory above does too), so two
+# pasted copies can drift apart unseen. Read the rule's own text, from the
+# `test-scripts:` line through its last backslash continuation.
+if awk '
+	/^test-scripts:/ { on = 1; found = 1; sub(/^test-scripts:/, "") }
+	on {
+		line = $0; cont = (line ~ /\\$/); sub(/\\$/, "", line)
+		n = split(line, w, " ")
+		for (i = 1; i <= n; i++) seen[w[i]]++
+		if (!cont) on = 0
+	}
+	END {
+		if (!found) print "(no test-scripts rule found)"
+		for (k in seen) if (seen[k] > 1) print k
+	}
+' "$MAKEFILE" "$ROOT"/mk/*.mk >"$sandbox/repeated-raw" 2>"$sandbox/repeated-err"; then
+	sort "$sandbox/repeated-raw" >"$sandbox/repeated"
+else
+	tap_not_ok "the duplicate-prerequisite scan ran ($(head -n 1 "$sandbox/repeated-err" 2>/dev/null))"
+	: >"$sandbox/repeated"
+fi
+must_be_empty "$sandbox/repeated" \
+	"no test-scripts prerequisite is listed twice"
+
 must_be_non_empty "$sandbox/suite-runners" "the suite-runner inventory is non-empty"
 must_be_non_empty "$sandbox/owned" "the test-scripts member inventory is non-empty"
 

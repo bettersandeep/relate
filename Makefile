@@ -836,8 +836,7 @@ test-perf-det-scripts:
 ## test-scripts: Every scripts/tests suite through one owner — the CI lanes
 ##   run this aggregate; membership is enforced by test_makefile_targets.sh
 test-scripts: test-compare-loadtest test-install-sh test-release-dryrun test-release-dryrun-seeded test-sign-repo-metadata \
-	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-cache-save-guard test-remediation test-process-metrics test-advisories-new test-cargo-deny-sources test-workspace-lints-seeded test-gitleaks-scan test-remediation-ci test-cadence-alert test-nextest-timing-report \
-	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-cache-save-guard test-remediation test-process-metrics test-advisories-new test-cargo-deny-sources test-workspace-lints-seeded test-gitleaks-scan test-remediation-ci test-check-links test-nextest-timing-report \
+	test-build-apt-repo test-android-aar test-common-sh test-stage-timing test-ca-patch-copies test-zizmor-ratchet test-cache-save-guard test-remediation test-process-metrics test-advisories-new test-cargo-deny-sources test-workspace-lints-seeded test-gitleaks-scan test-remediation-ci test-cadence-alert test-check-links test-nextest-timing-report \
 	test-stage-setup-scripts \
 	test-baseline-scripts test-bolt-compat-scripts test-adr-scripts test-api-gate-scripts \
 	test-release-scripts test-front-bench-scripts test-opencode-review-post test-corpus-candidates test-corpus-monthly \
