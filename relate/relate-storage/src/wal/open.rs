@@ -67,7 +67,7 @@ impl Wal {
             trimmed_tails.push(tail);
         }
         let active_path = segment_path(prefix, current_id);
-        let file = open_append(&*vfs, &active_path)?;
+        let file = open_positioned(&*vfs, &active_path, scan.current_bytes)?;
         let trimmed_active = scan.trimmed_active;
         let durable = vfs.durable();
         let state = WalState::Writable(WritableWal {

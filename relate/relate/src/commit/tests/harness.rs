@@ -80,7 +80,7 @@ impl Vfs for FaultVfs {
             return Err(Error::io("injected new WAL segment failure"));
         }
         let inner = self.inner.open(p, opts)?;
-        if opts.append {
+        if opts.is_log_writer() {
             Ok(Box::new(FaultFile {
                 inner,
                 short_write: Arc::clone(&self.short_write),

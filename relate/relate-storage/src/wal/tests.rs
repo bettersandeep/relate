@@ -9,6 +9,8 @@ mod accounting;
 mod encoded;
 #[path = "tests/encoded_contracts.rs"]
 mod encoded_contracts;
+#[path = "tests/engine_positioned.rs"]
+mod engine_positioned;
 #[path = "tests/faults.rs"]
 mod faults;
 #[path = "tests/follow.rs"]

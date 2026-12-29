@@ -38,7 +38,7 @@ impl Vfs for WalSyncVfs {
     }
     fn open(&self, path: &str, opts: VfsOpen) -> Result<Box<dyn VfsFile>> {
         let inner = self.inner.open(path, opts)?;
-        if opts.append {
+        if opts.is_log_writer() {
             Ok(Box::new(WalSyncFile {
                 inner,
                 probe: Arc::clone(&self.probe),

@@ -162,8 +162,21 @@ fn tail_is_zero(f: &mut dyn VfsFile, file_len: u64) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn open_append(vfs: &dyn Vfs, path: &str) -> Result<Box<dyn VfsFile>> {
-    vfs.open(path, VfsOpen::append_create())
+/// Open a WAL segment for writing at `at`, the offset the engine tracks
+/// (ADR-1076): a handle without `O_APPEND`, positioned once, so no write
+/// depends on the kernel's idea of where the file ends. A segment whose
+/// length is not `at` is a typed storage error, never written past a hole or
+/// over bytes the engine did not account for.
+pub(super) fn open_positioned(vfs: &dyn Vfs, path: &str, at: u64) -> Result<Box<dyn VfsFile>> {
+    let mut file = vfs.open(path, VfsOpen::write_existing())?;
+    let len = file.len()?;
+    if len != at {
+        return Err(Error::storage(format!(
+            "WAL segment {path} is {len} bytes, not the {at} bytes the log tracks"
+        )));
+    }
+    file.seek(SeekFrom::Start(at))?;
+    Ok(file)
 }
 
 /// Copy the intact prefix into an atomic replacement, returning the number of

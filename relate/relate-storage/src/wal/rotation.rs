@@ -7,7 +7,7 @@
 
 use relate_core::{Error, Result};
 
-use super::scan::{open_append, segment_path, write_magic};
+use super::scan::{open_positioned, segment_path, write_magic};
 use super::{BarrierMode, ClosedSegment, SegmentHigh, Wal, MAGIC};
 
 #[derive(Clone, Copy)]
@@ -108,7 +108,7 @@ impl Wal {
         let path = segment_path(&w.source.prefix, next_id);
         let sync_new = sync.syncs_new_magic();
         let next = match write_magic(&*w.source.vfs, &path, magic.bytes(), sync_new)
-            .and_then(|()| open_append(&*w.source.vfs, &path))
+            .and_then(|()| open_positioned(&*w.source.vfs, &path, MAGIC.len() as u64))
         {
             Ok(next) => next,
             Err(e) => {

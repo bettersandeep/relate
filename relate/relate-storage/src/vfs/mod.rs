@@ -315,6 +315,32 @@ impl VfsOpen {
         }
     }
 
+    /// Open an existing file for writing at a position the caller sets: no
+    /// creation, no truncation, and no `O_APPEND`. Every write goes where the
+    /// handle's own position is (set with [`VfsFile::seek`], advanced by each
+    /// write), never where the operating system last believed the file ended
+    /// (ADR-1076). [`Self::append_create`] keeps the kernel-chosen end-of-file
+    /// position.
+    pub fn write_existing() -> Self {
+        Self {
+            create: false,
+            create_new: false,
+            truncate: false,
+            append: false,
+            write: true,
+            read: false,
+        }
+    }
+
+    /// Whether this open is a log writer's handle: the kernel-appended form
+    /// ([`Self::append_create`]) or the engine-positioned form
+    /// ([`Self::write_existing`]). Stated against the two constructors, so a
+    /// test double that injects faults into log writes recognises both by one
+    /// predicate instead of one flag (ADR-1076).
+    pub fn is_log_writer(&self) -> bool {
+        *self == Self::append_create() || *self == Self::write_existing()
+    }
+
     pub fn read_only() -> Self {
         Self {
             create: false,
