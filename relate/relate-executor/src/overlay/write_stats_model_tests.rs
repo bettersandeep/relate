@@ -361,7 +361,9 @@ fn distinct_targets(ops: &[Op]) -> Vec<Op> {
     kept
 }
 
-fn check(ops: &[Op]) -> Result<(), TestCaseError> {
+/// Runs `ops` as one statement and compares the reported counters, after
+/// `tamper` has had a go at them, with the ones the store diff implies.
+fn check(ops: &[Op], tamper: fn(&mut QueryStats)) -> Result<(), TestCaseError> {
     let ops = &distinct_targets(ops);
     let g = seeded_graph();
     let scratch = write_scratch(&g);
@@ -373,7 +375,8 @@ fn check(ops: &[Op]) -> Result<(), TestCaseError> {
     }
     let after = snapshot(&view);
     let want = expected(&before, &after);
-    let got = view.stats();
+    let mut got = view.stats();
+    tamper(&mut got);
     for (name, want, got) in [
         ("nodes_created", want.nodes_created, got.nodes_created),
         ("nodes_deleted", want.nodes_deleted, got.nodes_deleted),
@@ -409,8 +412,9 @@ fn check(ops: &[Op]) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-#[test]
-fn reported_write_stats_match_the_store_diff() {
+/// Runs every generated sequence with `tamper` applied to the counters the
+/// statement reports: the number of cases run, or the first disagreement.
+fn run_cases(tamper: fn(&mut QueryStats)) -> Result<u32, String> {
     let config = Config {
         failure_persistence: None,
         ..crate::test_support::config_with_floor(CASES)
@@ -424,10 +428,32 @@ fn reported_write_stats_match_the_store_diff() {
     let ran = std::cell::Cell::new(0u32);
     let outcome = runner.run(&prop::collection::vec(op(), 1..=8), |ops| {
         ran.set(ran.get() + 1);
-        check(&ops)
+        check(&ops, tamper)
     });
-    if let Err(failure) = outcome {
-        panic!("a reported write counter disagrees with the store (seed {SEED:#x}, {cases} cases): {failure}");
+    match outcome {
+        Err(failure) => Err(format!(
+            "a reported write counter disagrees with the store (seed {SEED:#x}, {cases} cases): {failure}"
+        )),
+        Ok(()) => Ok(ran.get()),
     }
-    assert_eq!(ran.get(), cases, "the run must execute every case");
+}
+
+#[test]
+fn reported_write_stats_match_the_store_diff() {
+    let ran = run_cases(|_| {}).unwrap_or_else(|failure| panic!("{failure}"));
+    let cases = crate::test_support::config_with_floor(CASES).cases;
+    assert_eq!(ran, cases, "the run must execute every case");
+}
+
+/// The comparison can fail: a statement that over-reports a counter (the
+/// shape of a write path that counts a label it never applied) is reported,
+/// naming the counter.
+#[test]
+fn a_planted_wrong_counter_is_reported_naming_it() {
+    let failure = run_cases(|stats| stats.labels_added += 1)
+        .expect_err("a counter one too high must disagree with the store diff");
+    assert!(failure.contains("labels_added reported"), "{failure}");
+    let failure = run_cases(|stats| stats.nodes_deleted = stats.nodes_deleted.saturating_sub(1))
+        .expect_err("a counter that misses a deletion must disagree with the store diff");
+    assert!(failure.contains("nodes_deleted reported"), "{failure}");
 }

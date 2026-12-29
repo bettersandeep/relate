@@ -273,9 +273,26 @@ fn has_named_zone(v: &Value) -> bool {
     })
 }
 
-fn check(a: &Value, b: &Value) -> Result<(), TestCaseError> {
-    let eq = a.eq_non_null(b);
-    let order = a.order_by_cmp(b);
+/// The four spellings of "are these two values the same" the laws tie
+/// together, as plain functions, so a test can swap one for a broken one and
+/// watch the laws catch it ([`REAL`] is the engine's).
+struct Spellings {
+    eq: fn(&Value, &Value) -> bool,
+    order: fn(&Value, &Value) -> Ordering,
+    cypher_eq: fn(&Value, &Value) -> Value,
+    key_eq: fn(&Value, &Value) -> bool,
+}
+
+const REAL: Spellings = Spellings {
+    eq: |a, b| a.eq_non_null(b),
+    order: |a, b| a.order_by_cmp(b),
+    cypher_eq: |a, b| a.cypher_eq(b),
+    key_eq: |a, b| GroupKey::new(a) == GroupKey::new(b),
+};
+
+fn check(s: &Spellings, a: &Value, b: &Value) -> Result<(), TestCaseError> {
+    let eq = (s.eq)(a, b);
+    let order = (s.order)(a, b);
     // `=` decides a pair only without NaN (unequal to itself, `Equal` in the
     // order), without `null` (`null = null` is not true, `Equal` in the order)
     // and without a named zone (a DST overlap `=` equates, the order splits).
@@ -301,15 +318,15 @@ fn check(a: &Value, b: &Value) -> Result<(), TestCaseError> {
     // Law 2: reflexivity, where the semantics define it.
     for v in [a, b] {
         if !has_nan(v) && !has_null(v) {
-            prop_assert!(v.eq_non_null(v), "not reflexive under eq_non_null: {v:?}");
+            prop_assert!((s.eq)(v, v), "not reflexive under eq_non_null: {v:?}");
             prop_assert_eq!(
-                v.cypher_eq(v),
+                (s.cypher_eq)(v, v),
                 Value::Bool(true),
                 "not reflexive under cypher_eq: {:?}",
                 v
             );
             prop_assert_eq!(
-                v.order_by_cmp(v),
+                (s.order)(v, v),
                 Ordering::Equal,
                 "order_by_cmp is not reflexive: {:?}",
                 v
@@ -318,7 +335,7 @@ fn check(a: &Value, b: &Value) -> Result<(), TestCaseError> {
     }
 
     // Law 3: `=` agrees with its two-valued core.
-    let ce = a.cypher_eq(b);
+    let ce = (s.cypher_eq)(a, b);
     prop_assert_eq!(
         ce == Value::Bool(true),
         eq,
@@ -343,7 +360,7 @@ fn check(a: &Value, b: &Value) -> Result<(), TestCaseError> {
     // Law 4: the DISTINCT / GROUP BY key tells the same story.
     if decided {
         prop_assert_eq!(
-            GroupKey::new(a) == GroupKey::new(b),
+            (s.key_eq)(a, b),
             eq,
             "the grouping key disagrees with eq_non_null {}: {:?} vs {:?}",
             eq,
@@ -354,8 +371,9 @@ fn check(a: &Value, b: &Value) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-#[test]
-fn equality_spellings_agree_over_the_generated_population() {
+/// Runs every law over the fixed-seed population with `spellings`: the number
+/// of pairs run and of pairs equal under `eq`, or the first broken law.
+fn run_population(spellings: &Spellings) -> Result<(u32, u32), String> {
     // The case count is the floor the crate's proptests share (ADR-0268 s3):
     // `PROPTEST_CASES` may raise it, never lower it.
     let config = Config {
@@ -372,20 +390,54 @@ fn equality_spellings_agree_over_the_generated_population() {
     let equal = std::sync::atomic::AtomicU32::new(0);
     let outcome = runner.run(&pair(), |(a, b)| {
         ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if a.eq_non_null(&b) {
+        if (spellings.eq)(&a, &b) {
             equal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        check(&a, &b)?;
-        check(&b, &a)
+        check(spellings, &a, &b)?;
+        check(spellings, &b, &a)
     });
     if let Err(failure) = outcome {
-        panic!("an equality law is broken (seed {SEED:#x}, {cases} cases): {failure}");
+        return Err(format!(
+            "an equality law is broken (seed {SEED:#x}, {cases} cases): {failure}"
+        ));
     }
-    assert_eq!(ran.into_inner(), cases, "the run must execute every case");
-    let equal = equal.into_inner();
+    Ok((ran.into_inner(), equal.into_inner()))
+}
+
+#[test]
+fn equality_spellings_agree_over_the_generated_population() {
+    let (ran, equal) = run_population(&REAL).unwrap_or_else(|failure| panic!("{failure}"));
+    let cases = crate::test_support::config_with_floor(CASES).cases;
+    assert_eq!(ran, cases, "the run must execute every case");
     eprintln!("{equal} of {cases} generated pairs were equal under eq_non_null");
     assert!(
         equal >= cases / 10,
         "only {equal} of {cases} pairs were equal: the pools no longer pair equal values, so the laws hold vacuously"
     );
+}
+
+/// The laws can fail: an `ORDER BY` that separates an `Int` from the `Float`
+/// of the same value, and a `DISTINCT` key that does not, each break a law the
+/// population exercises, and the run reports it.
+#[test]
+fn a_broken_equality_spelling_turns_a_law_red() {
+    let order_splits_numeric_twins = Spellings {
+        order: |a, b| match (a, b) {
+            (Value::Int(_), Value::Float(_)) => Ordering::Less,
+            (Value::Float(_), Value::Int(_)) => Ordering::Greater,
+            _ => a.order_by_cmp(b),
+        },
+        ..REAL
+    };
+    let failure = run_population(&order_splits_numeric_twins)
+        .expect_err("an order that splits 1 from 1.0 must break law 1");
+    assert!(failure.contains("order_by_cmp"), "{failure}");
+
+    let key_never_equal = Spellings {
+        key_eq: |_, _| false,
+        ..REAL
+    };
+    let failure = run_population(&key_never_equal)
+        .expect_err("a grouping key that equals nothing must break law 4");
+    assert!(failure.contains("grouping key"), "{failure}");
 }

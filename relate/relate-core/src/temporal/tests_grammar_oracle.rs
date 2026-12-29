@@ -655,8 +655,8 @@ fn candidate() -> impl Strategy<Value = (Kind, String)> {
     base
 }
 
-fn judge(kind: Kind, text: &str) -> Result<(), TestCaseError> {
-    let theirs = recognize(kind, text);
+fn judge(recognizer: Recognizer, kind: Kind, text: &str) -> Result<(), TestCaseError> {
+    let theirs = recognizer(kind, text);
     let ours = engine_fields(kind, text);
     match (theirs, ours) {
         (None, None) => Ok(()),
@@ -702,8 +702,13 @@ fn judge(kind: Kind, text: &str) -> Result<(), TestCaseError> {
     }
 }
 
-#[test]
-fn the_literal_parser_agrees_with_an_independent_grammar_recognizer() {
+/// The recognizer a run judges the engine against; [`recognize`] is the real
+/// one, the planted-fault test passes a broken one.
+type Recognizer = fn(Kind, &str) -> Option<Fields>;
+
+/// Runs the generated population with `recognizer`: the number of strings run
+/// and the number it accepted, or the first disagreement with the engine.
+fn run_population(recognizer: Recognizer) -> Result<(u32, u32), String> {
     let config = Config {
         cases: CASES,
         rng_seed: RngSeed::Fixed(SEED),
@@ -718,23 +723,54 @@ fn the_literal_parser_agrees_with_an_independent_grammar_recognizer() {
     let accepted = std::sync::atomic::AtomicU32::new(0);
     let outcome = runner.run(&candidate(), |(kind, text)| {
         ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if recognize(kind, &text).is_some() {
+        if recognizer(kind, &text).is_some() {
             accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        judge(kind, &text)
+        judge(recognizer, kind, &text)
     });
     if let Err(failure) = outcome {
-        panic!("the literal parser and the grammar recognizer disagree (seed {SEED:#x}, {CASES} cases): {failure}");
+        return Err(format!(
+            "the literal parser and the grammar recognizer disagree (seed {SEED:#x}, {CASES} cases): {failure}"
+        ));
     }
-    assert_eq!(
-        ran.into_inner(),
-        CASES,
-        "the run must execute the recorded case count"
-    );
-    let accepted = accepted.into_inner();
+    Ok((ran.into_inner(), accepted.into_inner()))
+}
+
+#[test]
+fn the_literal_parser_agrees_with_an_independent_grammar_recognizer() {
+    let (ran, accepted) = run_population(recognize).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(ran, CASES, "the run must execute the recorded case count");
     eprintln!("{accepted} of {CASES} strings were accepted by the recognizer");
     assert!(
         (CASES / 5..=CASES * 4 / 5).contains(&accepted),
         "{accepted} of {CASES} strings accepted: the population no longer mixes valid and invalid text"
+    );
+}
+
+/// The comparison can fail: a recognizer that rejects everything, and one
+/// that reads a date's day one too high, each disagree with the engine over
+/// the population, and the run says which way.
+#[test]
+fn a_broken_recognizer_disagrees_with_the_engine() {
+    let rejects_all: Recognizer = |_, _| None;
+    let failure = run_population(rejects_all)
+        .expect_err("a recognizer that rejects every text must disagree with the engine");
+    assert!(
+        failure.contains("the grammar rejects it and the engine accepts it"),
+        "{failure}"
+    );
+
+    let day_off_by_one: Recognizer = |kind, text| {
+        let mut fields = recognize(kind, text)?;
+        if let Some((_, _, day)) = fields.date.as_mut() {
+            *day += 1;
+        }
+        Some(fields)
+    };
+    let failure = run_population(day_off_by_one)
+        .expect_err("a recognizer that misreads the day must disagree with the engine");
+    assert!(
+        failure.contains("the engine read other fields than the grammar"),
+        "{failure}"
     );
 }
