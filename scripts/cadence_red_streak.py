@@ -97,6 +97,9 @@ MAX_AGE_DAYS = 35
 MAX_RUNS = 100
 # The whole invocation's `/jobs` reads, across every workflow it judges.
 MAX_TOTAL_READS = 300
+# What a workflow is named in the blind list when the shared budget was spent before
+# its first run was read: nothing of it was judged, so it can hide any streak.
+UNREAD = "(no run read)"
 NO_VERDICT = ("skipped", "cancelled", "")
 TITLE_PREFIX = "Cadence red streak"
 RED, GREEN = "failure", "success"
@@ -178,7 +181,9 @@ def history(
     `current_run` is a run still in progress (the alert job runs inside the run
     it judges): it is read first, its unfinished jobs carry no verdict.
     Returns the jobs and the names of those the window cut off while they had
-    reds and fewer than their threshold's verdicts (see Blind)."""
+    reds and fewer than their threshold's verdicts (see Blind). A workflow whose
+    window ended before its first run was read judged nothing: it is blind as
+    `UNREAD`, never a clean lane."""
     budget = budget or Budget()
     cut: str | None = None
     runs: Iterator[dict] = completed_runs(gh, repo, workflow)
@@ -212,6 +217,12 @@ def history(
             )
         if all(settled(jobs.get(name, []), threshold(workflow, name)) for name in names):
             break
+    if cut and names is None:
+        print(
+            f"::error::cadence_red_streak: {workflow} was not judged: {cut} were spent before its first run was read",
+            file=sys.stderr,
+        )
+        return {}, [UNREAD]
     unsettled = [name for name in sorted(names or ()) if not settled(jobs.get(name, []), threshold(workflow, name))]
     blind = [name for name in unsettled if any(r.conclusion == RED for r in jobs.get(name, []))] if cut else []
     if cut:

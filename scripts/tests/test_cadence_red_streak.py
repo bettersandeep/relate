@@ -295,9 +295,23 @@ class SparseJobs(unittest.TestCase):
                 _, blind = alert.history(gh, "o/r", name, budget=budget)
                 spent.append((gh.job_fetches, blind))
         self.assertEqual(sum(n for n, _ in spent), 5)
-        self.assertEqual(spent[-1], (0, []), "an exhausted budget reads nothing more")
+        self.assertEqual(spent[-1], (0, [alert.UNREAD]), "an exhausted budget reads nothing more, and says so")
         self.assertEqual(spent[0][1], ["Nightly lane"])
         self.assertIn("reads", err.getvalue())
+
+    def test_a_workflow_reached_with_the_budget_already_spent_is_red_not_silent(self):
+        """The budget ran out in the workflows before this one: it was never read, so it was never judged."""
+        runs = six_hourly(10)
+        gh = self.red_then_quiet(runs)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            found, blind = alert.history(gh, "o/r", "w.yml", budget=alert.Budget(left=0))
+        self.assertEqual((gh.job_fetches, found, blind), (0, {}, [alert.UNREAD]))
+        self.assertIn("::error::", err.getvalue())
+        self.assertIn("w.yml was not judged", err.getvalue())
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(alert.history(SeededHistory([], lambda index: []), "o/r", "w.yml", budget=alert.Budget(left=0))[1], [],
+                             "a workflow with no completed run has nothing to hide")
 
     def test_a_blind_alert_fails_after_filing_what_it_could_see(self):
         runs = self.daily(60)
