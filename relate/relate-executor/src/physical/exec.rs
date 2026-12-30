@@ -220,23 +220,36 @@ fn emit_slots(
                 return Ok(BatchFlow::Continue);
             }
             debug_assert!(view.has_no_pending_writes());
-            let node_ids = crate::ctx::phase_seek(|| {
-                Ok(view.base().lookup_single_prop_at(
-                    label.as_ref(),
-                    key.as_ref(),
-                    &val,
-                    view.snapshot_ts(),
-                ))
-            })?;
-            for id in node_ids {
-                view.cancel_tick()?;
-                frame[*out_slot as usize] = SlotValue::Node(id);
-                if matches!(on_slot(frame)?, BatchFlow::Stop) {
-                    return Ok(BatchFlow::Stop);
-                }
-            }
-            Ok(BatchFlow::Continue)
+            emit_probe_ids(
+                view,
+                label.as_ref(),
+                key.as_ref(),
+                &val,
+                *out_slot,
+                frame,
+                on_slot,
+            )
         }
+        PhysicalOp::NodeIndexMultiSeek {
+            label,
+            key,
+            lookup,
+            ordered,
+            out_slot,
+            ..
+        } => node_index_multi_seek(
+            view,
+            params,
+            MultiSeek {
+                label: label.as_ref(),
+                key: key.as_ref(),
+                lookup,
+                ordered: *ordered,
+                out_slot: *out_slot,
+            },
+            frame,
+            on_slot,
+        ),
         PhysicalOp::Filter {
             input,
             slot,
@@ -311,6 +324,103 @@ fn emit_slots(
             "physical slot execution unexpected input operator",
         )),
     }
+}
+
+struct MultiSeek<'a> {
+    label: &'a str,
+    key: &'a str,
+    lookup: &'a super::plan::LookupList,
+    ordered: Option<crate::graph::Extremum>,
+    out_slot: u16,
+}
+
+fn emit_probe_ids(
+    view: &ExecGraph<'_>,
+    label: &str,
+    key: &str,
+    val: &Value,
+    out_slot: u16,
+    frame: &mut [SlotValue],
+    on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
+) -> Result<BatchFlow> {
+    let node_ids = crate::ctx::phase_seek(|| {
+        Ok(view
+            .base()
+            .lookup_single_prop_at(label, key, val, view.snapshot_ts()))
+    })?;
+    for id in node_ids {
+        view.cancel_tick()?;
+        frame[out_slot as usize] = SlotValue::Node(id);
+        if matches!(on_slot(frame)?, BatchFlow::Stop) {
+            return Ok(BatchFlow::Stop);
+        }
+    }
+    Ok(BatchFlow::Continue)
+}
+
+/// Probe a declared RANGE index for each deduplicated indexable member of
+/// `lookup` (ADR-1083 S4). Must be gated by [`PhysicalOp::Choice`] so `lookup`
+/// is verified to resolve to [`ResolvedLookup::Values`] and the view has no
+/// property defaults. When `ordered` is `Some(dir)`, probe values are sorted
+/// by [`Value::order_by_cmp`] in `dir` order so emitted ids already satisfy
+/// `ORDER BY n.k [ASC|DESC]` (ties ascending by id from
+/// `lookup_single_prop_at`).
+fn node_index_multi_seek(
+    view: &ExecGraph<'_>,
+    params: &BTreeMap<String, Value>,
+    spec: MultiSeek<'_>,
+    frame: &mut [SlotValue],
+    on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
+) -> Result<BatchFlow> {
+    let super::plan::ResolvedLookup::Values(vals) = spec.lookup.resolve(params) else {
+        return Err(Error::internal(
+            "NodeIndexMultiSeek opened without a probeable list from Choice",
+        ));
+    };
+    if vals.is_empty() {
+        return Ok(BatchFlow::Continue);
+    }
+    debug_assert!(view.has_no_pending_writes());
+
+    let mut seen_keys = std::collections::HashSet::with_capacity(vals.len());
+    let mut probe_vals: Vec<&Value> = Vec::with_capacity(vals.len());
+    for v in vals {
+        if let Some(gk) = crate::group_key::GroupKey::for_equality_probe(v) {
+            if seen_keys.insert(gk) {
+                probe_vals.push(v);
+            }
+        }
+    }
+    if probe_vals.is_empty() {
+        return Ok(BatchFlow::Continue);
+    }
+    if let Some(dir) = spec.ordered {
+        probe_vals.sort_by(|a, b| {
+            let ord = a.order_by_cmp(b);
+            match dir {
+                crate::graph::Extremum::Min => ord,
+                crate::graph::Extremum::Max => ord.reverse(),
+            }
+        });
+    }
+
+    for val in probe_vals {
+        if matches!(
+            emit_probe_ids(
+                view,
+                spec.label,
+                spec.key,
+                val,
+                spec.out_slot,
+                frame,
+                on_slot
+            )?,
+            BatchFlow::Stop
+        ) {
+            return Ok(BatchFlow::Stop);
+        }
+    }
+    Ok(BatchFlow::Continue)
 }
 
 /// Stream a declared range index's ids in key order, one bounded chunk at a

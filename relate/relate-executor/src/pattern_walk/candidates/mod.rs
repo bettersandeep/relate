@@ -35,6 +35,8 @@ mod fixtures;
 #[cfg(test)]
 mod mixed_base_tests;
 mod seek;
+#[cfg(test)]
+mod seek_tests;
 mod stream;
 #[cfg(test)]
 mod tests;

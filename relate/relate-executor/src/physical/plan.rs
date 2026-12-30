@@ -230,6 +230,139 @@ impl OrderedWindow {
     }
 }
 
+/// A resolved or parameter-bound `IN` list for [`PhysicalOp::NodeIndexMultiSeek`]
+/// (ADR-1083 S4). Never caches parameter values.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LookupList {
+    Literal(Box<[Value]>),
+    Param(Box<str>),
+}
+
+/// Outcome of resolving a [`LookupList`] against statement parameters.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ResolvedLookup<'a> {
+    /// A list whose elements can all be probed via identity-keyed equality.
+    Values(&'a [Value]),
+    /// Missing parameter or non-list value (null, scalar, map): Cypher's
+    /// general `IN` evaluator must run to preserve exact answers and errors.
+    NotAList,
+    /// List contains an element whose equality class is wider than identity
+    /// (e.g. a named-zone DST `DateTime`), so the general evaluator must run.
+    Unprobeable,
+}
+
+impl LookupList {
+    /// Borrow the resolved list elements when the operand is a list whose
+    /// members can be served by identity-keyed equality lookups.
+    pub(crate) fn resolve<'a>(&'a self, params: &'a BTreeMap<String, Value>) -> ResolvedLookup<'a> {
+        let slice = match self {
+            Self::Literal(vals) => vals.as_ref(),
+            Self::Param(name) => match params.get(name.as_ref()) {
+                Some(Value::List(xs)) => xs.as_slice(),
+                _ => return ResolvedLookup::NotAList,
+            },
+        };
+        if slice
+            .iter()
+            .any(crate::group_key::identity_narrower_than_eq)
+        {
+            return ResolvedLookup::Unprobeable;
+        }
+        ResolvedLookup::Values(slice)
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Literal(vals) => {
+                    vals.len() * std::mem::size_of::<Value>()
+                        + vals
+                            .iter()
+                            .map(|v| usize::try_from(v.logical_bytes()).unwrap_or(usize::MAX))
+                            .sum::<usize>()
+                }
+                Self::Param(p) => p.len(),
+            }
+    }
+}
+
+/// Open-time posting-count budget for [`PhysicalOp::NodeIndexMultiSeek`]
+/// (ADR-1083 S4). Stored directly on the seek operator and evaluated once in
+/// [`PhysicalOp::open_arm`] under [`PhysicalOp::ChooseAccess`] so the seek
+/// triple `(label, key, lookup)` is never duplicated and the choice is never
+/// re-decided at execution time.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MultiSeekBudget {
+    /// Unordered `n.k IN <list>` vs label scan: selective quarter of the label
+    /// (`label_rows / 4`, floor 16).
+    Unordered,
+    /// Ordered `n.k IN <list>` under `ORDER BY n.k [ASC|DESC]` vs
+    /// `OrderedIndexScan`: floor 64, and when `LIMIT` is present, bounded by
+    /// `2 * (skip + limit)` clamped to `[64, max(label_rows, 64)]`.
+    Ordered {
+        skip: PageBound,
+        limit: Option<PageBound>,
+    },
+}
+
+impl MultiSeekBudget {
+    fn cap(&self, params: &BTreeMap<String, Value>, label_rows: usize) -> Option<usize> {
+        match self {
+            Self::Unordered => Some((label_rows / 4).max(16)),
+            Self::Ordered { skip, limit } => {
+                let skip_n = skip.resolve(params).ok()?;
+                let limit_n = match limit {
+                    Some(b) => Some(b.resolve(params).ok()?),
+                    None => None,
+                };
+                Some(match limit_n {
+                    Some(lim) => skip_n
+                        .saturating_add(lim)
+                        .saturating_mul(2)
+                        .max(64)
+                        .min(label_rows.max(64)),
+                    None => (label_rows / 4).max(64),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn admits(
+        &self,
+        view: &ExecGraph<'_>,
+        params: &BTreeMap<String, Value>,
+        label: &str,
+        key: &str,
+        lookup: &LookupList,
+    ) -> bool {
+        if !view.has_no_pending_writes() || view.has_property_defaults() {
+            return false;
+        }
+        let ResolvedLookup::Values(vals) = lookup.resolve(params) else {
+            return false;
+        };
+        if vals.is_empty() {
+            return true;
+        }
+        let label_rows = view.base().pattern_label_rows(label) as usize;
+        let Some(cap) = self.cap(params, label_rows) else {
+            return false;
+        };
+        view.lookup_range_in_cardinality_capped(&[label], key, vals, cap)
+            .is_some()
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Unordered => 0,
+                Self::Ordered { skip, limit } => {
+                    skip.estimated_bytes() + limit.as_ref().map_or(0, PageBound::estimated_bytes)
+                }
+            }
+    }
+}
+
 /// Composable physical execution operators over fixed integer slot frames.
 #[derive(Debug)]
 pub(crate) enum PhysicalOp {
@@ -240,6 +373,19 @@ pub(crate) enum PhysicalOp {
         label: Box<str>,
         key: Box<str>,
         lookup: LookupKey,
+        out_slot: u16,
+    },
+    /// Declared RANGE index membership seek (`n.k IN [v1, v2, ...]` or
+    /// `n.k IN $list`, ADR-1083 S4). Priced once at open time by `budget`
+    /// inside [`PhysicalOp::open_arm`] under [`PhysicalOp::ChooseAccess`];
+    /// when `ordered` is `Some(direction)`, probes values in
+    /// `Value::order_by_cmp` order so output satisfies `ORDER BY n.k`.
+    NodeIndexMultiSeek {
+        label: Box<str>,
+        key: Box<str>,
+        lookup: LookupList,
+        ordered: Option<crate::graph::Extremum>,
+        budget: MultiSeekBudget,
         out_slot: u16,
     },
     NodeScan {
@@ -413,34 +559,52 @@ impl PhysicalOp {
             | Self::Limit { input, .. }
             | Self::TopK { input, .. } => input.open_arm(view, params, walks),
             Self::Concat { arms } => arms.iter().all(|arm| arm.open_arm(view, params, walks)),
+            Self::NodeIndexMultiSeek {
+                label,
+                key,
+                lookup,
+                budget,
+                ..
+            } => budget.admits(view, params, label, key, lookup),
             Self::ConstantProject { .. } | Self::NodeIndexSeek { .. } | Self::NodeScan { .. } => {
                 true
             }
         }
     }
 
-    /// Resolve any root `ChooseAccess` and open every ordered walk of the
-    /// chosen arm in one step, borrowing the selected root (zero cloning).
+    /// Resolve any root `ChooseAccess` chain and open every ordered walk of
+    /// the chosen arm in one step, borrowing the selected root (zero cloning).
     fn open<'a>(
         &'a self,
         view: &ExecGraph<'_>,
         params: &BTreeMap<String, Value>,
     ) -> Option<OpenedWalks<'a>> {
-        let open_one = |op: &'a Self, _used_fallback: bool| -> Option<OpenedWalks<'a>> {
-            let mut walks = Vec::new();
-            op.open_arm(view, params, &mut walks).then(|| OpenedWalks {
-                root: op,
-                walks: RefCell::new(walks),
-                #[cfg(test)]
-                used_fallback: _used_fallback,
-            })
-        };
+        self.open_resolved(view, params, false)
+    }
+
+    fn open_resolved<'a>(
+        &'a self,
+        view: &ExecGraph<'_>,
+        params: &BTreeMap<String, Value>,
+        _used_fallback: bool,
+    ) -> Option<OpenedWalks<'a>> {
         match self {
             Self::ChooseAccess {
                 preferred,
                 fallback,
-            } => open_one(preferred, false).or_else(|| open_one(fallback, true)),
-            _ => open_one(self, false),
+            } => preferred
+                .open_resolved(view, params, _used_fallback)
+                .or_else(|| fallback.open_resolved(view, params, true)),
+            _ => {
+                let mut walks = Vec::new();
+                self.open_arm(view, params, &mut walks)
+                    .then(|| OpenedWalks {
+                        root: self,
+                        walks: RefCell::new(walks),
+                        #[cfg(test)]
+                        used_fallback: _used_fallback,
+                    })
+            }
         }
     }
 
@@ -454,6 +618,13 @@ impl PhysicalOp {
                 Self::NodeIndexSeek {
                     label, key, lookup, ..
                 } => label.len() + key.len() + lookup.estimated_bytes(),
+                Self::NodeIndexMultiSeek {
+                    label,
+                    key,
+                    lookup,
+                    budget,
+                    ..
+                } => label.len() + key.len() + lookup.estimated_bytes() + budget.estimated_bytes(),
                 Self::NodeScan { label, .. } => label.as_ref().map_or(0, |l| l.len()),
                 Self::Filter {
                     input, predicate, ..

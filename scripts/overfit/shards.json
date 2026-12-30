@@ -142,33 +142,34 @@
     "relate/relate-executor/src/exec/gpm/emit",
     "relate/relate-executor/src/exec/gpm/group",
     "relate/relate-executor/src/exec/gpm/inline",
-    "relate/relate-executor/src/exec/gpm/mod",
-    "relate/relate-executor/src/exec/gpm/parallel"
+    "relate/relate-executor/src/exec/gpm/middle",
+    "relate/relate-executor/src/exec/gpm/mod"
    ]
   },
   {
-   "id": "executor-exec-gpm-qpp",
+   "id": "executor-exec-gpm-parallel",
    "prefixes": [
+    "relate/relate-executor/src/exec/gpm/parallel",
     "relate/relate-executor/src/exec/gpm/qpp",
     "relate/relate-executor/src/exec/gpm/rel",
-    "relate/relate-executor/src/exec/gpm/selector",
-    "relate/relate-executor/src/exec/gpm/shortest_route/"
+    "relate/relate-executor/src/exec/gpm/selector"
    ]
   },
   {
-   "id": "executor-exec-gpm-sink",
+   "id": "executor-exec-gpm-shortest-route",
    "prefixes": [
-    "relate/relate-executor/src/exec/gpm/sink",
+    "relate/relate-executor/src/exec/gpm/shortest_route/",
+    "relate/relate-executor/src/exec/gpm/sink"
+   ]
+  },
+  {
+   "id": "executor-exec-gpm-walk",
+   "prefixes": [
     "relate/relate-executor/src/exec/gpm/walk",
     "relate/relate-executor/src/exec/graph",
     "relate/relate-executor/src/exec/graph_type_schema/",
     "relate/relate-executor/src/exec/implicit",
-    "relate/relate-executor/src/exec/index"
-   ]
-  },
-  {
-   "id": "executor-exec-join",
-   "prefixes": [
+    "relate/relate-executor/src/exec/index",
     "relate/relate-executor/src/exec/join/"
    ]
   },
@@ -262,13 +263,13 @@
     "relate/relate-executor/src/exec/vector/",
     "relate/relate-executor/src/exec/walk",
     "relate/relate-executor/src/exec/write",
-    "relate/relate-executor/src/frontier",
-    "relate/relate-executor/src/fulltext"
+    "relate/relate-executor/src/frontier"
    ]
   },
   {
-   "id": "executor-function",
+   "id": "executor-fulltext",
    "prefixes": [
+    "relate/relate-executor/src/fulltext",
     "relate/relate-executor/src/function",
     "relate/relate-executor/src/function_registry/",
     "relate/relate-executor/src/graph",
@@ -279,13 +280,13 @@
     "relate/relate-executor/src/graph/adj",
     "relate/relate-executor/src/graph/adjacency",
     "relate/relate-executor/src/graph/apply",
-    "relate/relate-executor/src/graph/build",
-    "relate/relate-executor/src/graph/census"
+    "relate/relate-executor/src/graph/build"
    ]
   },
   {
-   "id": "executor-graph-chain",
+   "id": "executor-graph-census",
    "prefixes": [
+    "relate/relate-executor/src/graph/census",
     "relate/relate-executor/src/graph/chain",
     "relate/relate-executor/src/graph/conflict",
     "relate/relate-executor/src/graph/constraint_keys/",
@@ -398,14 +399,14 @@
     "relate/relate-executor/src/overlay/writes",
     "relate/relate-executor/src/pattern",
     "relate/relate-executor/src/pattern_walk/",
-    "relate/relate-executor/src/physical/",
-    "relate/relate-executor/src/procedure",
-    "relate/relate-executor/src/procedure_registry/"
+    "relate/relate-executor/src/physical/"
    ]
   },
   {
-   "id": "executor-props",
+   "id": "executor-procedure",
    "prefixes": [
+    "relate/relate-executor/src/procedure",
+    "relate/relate-executor/src/procedure_registry/",
     "relate/relate-executor/src/props",
     "relate/relate-executor/src/pull",
     "relate/relate-executor/src/query",
@@ -416,13 +417,13 @@
     "relate/relate-executor/src/shortest/",
     "relate/relate-executor/src/show",
     "relate/relate-executor/src/spatial/",
-    "relate/relate-executor/src/store",
-    "relate/relate-executor/src/store/"
+    "relate/relate-executor/src/store"
    ]
   },
   {
-   "id": "executor-tiered",
+   "id": "executor-store",
    "prefixes": [
+    "relate/relate-executor/src/store/",
     "relate/relate-executor/src/tiered",
     "relate/relate-executor/src/vector",
     "relate/relate-executor/src/vector_similarity/",

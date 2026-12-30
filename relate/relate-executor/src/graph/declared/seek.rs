@@ -170,9 +170,9 @@ impl Graph {
     /// only when the declared range index serves `seek` and its posting-length
     /// upper bound is `<= cap`, stopping early as soon as `cap` is exceeded so
     /// a dense range is never counted to completion.
-    pub(crate) fn range_seek_cardinality_capped(
+    pub(crate) fn range_seek_cardinality_capped<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         seek: &RangeSeek,
         cap: usize,
@@ -180,9 +180,24 @@ impl Graph {
         self.range_seek_cardinality_opt(labels, key, seek, Some(cap))
     }
 
-    fn range_seek_cardinality_opt(
+    /// Bounded `IN` / equality cardinality probe directly over a borrowed
+    /// `&[Value]` slice (used by ADR-1083 S4 open-time pricing).
+    pub(crate) fn range_in_cardinality_capped<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
+        key: &str,
+        values: &[Value],
+        cap: usize,
+    ) -> Option<usize> {
+        let indexable = values
+            .iter()
+            .filter(|v| crate::group_key::GroupKey::for_equality_probe(v).is_some());
+        self.range_values_cardinality_iter(labels, key, indexable, Some(cap))
+    }
+
+    fn range_seek_cardinality_opt<L: AsRef<str>>(
+        &self,
+        labels: &[L],
         key: &str,
         seek: &RangeSeek,
         cap: Option<usize>,
@@ -201,9 +216,9 @@ impl Graph {
     /// `order::prefix_count`): returns `Some(n)` only when a declared range
     /// index serves `prefix` and its posting-length upper bound is `<= cap`,
     /// stopping early on dense prefixes.
-    pub(crate) fn text_prefix_cardinality_capped(
+    pub(crate) fn text_prefix_cardinality_capped<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         prefix: &str,
         cap: usize,
@@ -216,15 +231,26 @@ impl Graph {
 
     /// Work upper bound for one range seek across the indexed labels. `Some(0)`
     /// when any label posts nothing, because the label intersection is empty.
-    fn range_pair_cost(
+    fn range_pair_cost<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         count: impl Fn(&order::RangeIndex) -> Option<usize>,
     ) -> Option<usize> {
-        let (kid, lids) = self.indexed_labels(labels, key, &self.indexes.range_pairs)?;
+        if labels.is_empty() {
+            return None;
+        }
+        let kid = self.interner.key_id(key)?;
+        let mut any = false;
         let mut cost = 0usize;
-        for lid in lids {
+        for label in labels {
+            let Some(lid) = self.interner.label_id(label.as_ref()) else {
+                continue;
+            };
+            if !self.range_serves_pair(lid, kid) {
+                continue;
+            }
+            any = true;
             self.drain_pair(&self.indexes.range_pairs, lid, kid);
             let st = self.indexes.range_pairs.get(&(lid, kid))?;
             let n = count(&st)?;
@@ -233,23 +259,24 @@ impl Graph {
             }
             cost = cost.saturating_add(n);
         }
-        Some(cost)
+        any.then_some(cost)
     }
 
     /// The `=`/`IN` cardinality: declared posting lengths only — the
     /// postings route has no count-without-build (ADR-0614 §6), so it
     /// answers `None` exactly as the scan route does and the caller
     /// keeps the eager probe.
-    fn eq_cardinality_opt(
+    fn eq_cardinality_opt<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         values: &EqualityValues,
         cap: Option<usize>,
     ) -> Option<usize> {
-        match self.values_equality_route(labels, key, values.as_slice()) {
-            EqualityRoute::Declared => self.range_values_cardinality(labels, key, values, cap),
-            EqualityRoute::Postings | EqualityRoute::Scan => None,
+        if self.range_serves_key(labels, key) {
+            self.range_values_cardinality(labels, key, values, cap)
+        } else {
+            None
         }
     }
 
@@ -261,28 +288,40 @@ impl Graph {
     /// True when a declared RANGE index covers `(labels, key)` — the
     /// single-key form of [`Self::range_serves_equality`]'s map form,
     /// the WHERE-form seek's half of the route decision.
-    pub(crate) fn range_serves_key(&self, labels: &[String], key: &str) -> bool {
+    pub(crate) fn range_serves_key<L: AsRef<str>>(&self, labels: &[L], key: &str) -> bool {
         let Some(kid) = self.interner.key_id(key) else {
             return false;
         };
         labels
             .iter()
-            .filter_map(|l| self.interner.label_id(l))
+            .filter_map(|l| self.interner.label_id(l.as_ref()))
             .any(|lid| self.range_serves_pair(lid, kid))
     }
 
-    fn range_values_cardinality(
+    fn range_values_cardinality<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         values: &EqualityValues,
+        cap: Option<usize>,
+    ) -> Option<usize> {
+        self.range_values_cardinality_iter(labels, key, values.indexable_values(), cap)
+    }
+
+    fn range_values_cardinality_iter<'a, L: AsRef<str>>(
+        &self,
+        labels: &[L],
+        key: &str,
+        values: impl Iterator<Item = &'a Value>,
         cap: Option<usize>,
     ) -> Option<usize> {
         // A value that equals nothing (`null`, `NaN`, or a container holding
         // one) has no posting to count: the declared index still answers, and
         // its answer is zero ids.
         let mut total = 0usize;
-        for value in values.indexable_values() {
+        let mut probed = false;
+        for value in values {
+            probed = true;
             let n = self.range_pair_cost(labels, key, |st| {
                 let c = order::equality_count(st, value);
                 cap.map_or(Some(c), |limit| (c <= limit).then_some(c))
@@ -291,6 +330,9 @@ impl Graph {
             if cap.is_some_and(|limit| total > limit) {
                 return None;
             }
+        }
+        if !probed && !self.range_serves_key(labels, key) {
+            return None;
         }
         Some(total)
     }

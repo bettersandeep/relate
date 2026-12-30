@@ -5,11 +5,12 @@ use relate_ir::{BinaryOp, Clause, Expr, PatternElement};
 use relate_names::{NamedToken, PropKeyId, SmallName};
 use relate_planner::LogicalPlan;
 
-use super::compile_ordered::{compile_ordered_root, schema_has_range_index, OrderedShape};
+use super::compile_ordered::{compile_ordered_root, OrderedShape};
 use super::plan::{LookupKey, PageBound, PhysicalExpr, PhysicalOp, PhysicalPlan};
 use crate::eval::bytecode::NodeBytecode;
 use crate::eval::ValueScope;
 use crate::graph::{Graph, SchemaSnapshot};
+use crate::redo::IndexKindSpec;
 
 /// Attempt to lower a logical plan into an immutable cached physical execution plan.
 /// Returns `None` cleanly for any unsupported shape, falling back to the existing
@@ -190,13 +191,41 @@ fn compile_case_b(
         });
     }
 
-    // `USING SCAN` names the label scan: it prunes the index alternative.
-    let indexed_seek = label_box
-        .as_deref()
-        .filter(|_| !node.force_scan)
-        .and_then(|lbl| {
-            select_indexed_seek(lbl, node_var, &mut entries, &mut where_conjuncts, schema)
-        });
+    // `USING SCAN` names the label scan: it prunes every index alternative.
+    let indexable_label = label_box.as_deref().filter(|_| !node.force_scan);
+    let indexed_seek = indexable_label.and_then(|lbl| {
+        select_indexed_seek(lbl, node_var, &mut entries, &mut where_conjuncts, schema)
+    });
+
+    if indexed_seek.is_none() {
+        if let Some((seek_src, scan_src)) = indexable_label.and_then(|lbl| {
+            super::compile_in::unordered_in_sources(
+                lbl,
+                node_var,
+                &entries,
+                &where_conjuncts,
+                schema,
+            )
+        }) {
+            let (columns, phys_items) = compile_node_projections(items, node_var)?;
+            let preferred = project_and_page(
+                seek_src,
+                phys_items.clone(),
+                skip_cnt.clone(),
+                limit_cnt.clone(),
+            );
+            let fallback = project_and_page(scan_src, phys_items, skip_cnt, limit_cnt);
+            return Some(PhysicalPlan {
+                columns: columns.into(),
+                root: PhysicalOp::ChooseAccess {
+                    preferred: Box::new(preferred),
+                    fallback: Box::new(fallback),
+                },
+                return_clause: 1,
+                pattern_prop_params: pattern_prop_params.into_boxed_slice(),
+            });
+        }
+    }
 
     let base_op = if let Some((lbl, key, lookup)) = indexed_seek {
         PhysicalOp::NodeIndexSeek {
@@ -212,9 +241,13 @@ fn compile_case_b(
         }
     };
 
-    let filtered_op = if !entries.is_empty() || !where_conjuncts.is_empty() {
+    let filtered_op = if let Some(var) = node_var {
+        CompiledResiduals::compile(var, &entries, &where_conjuncts, false)?.apply(base_op)
+    } else if entries.is_empty() && where_conjuncts.is_empty() {
+        base_op
+    } else {
         let code = NodeBytecode::compile_entries_and_exprs_in_scope(
-            node_var,
+            None,
             entries,
             where_conjuncts,
             ValueScope::none(),
@@ -224,8 +257,6 @@ fn compile_case_b(
             slot: 0,
             predicate: code,
         }
-    } else {
-        base_op
     };
 
     finish_node_plan(
@@ -236,6 +267,105 @@ fn compile_case_b(
         limit_cnt,
         pattern_prop_params,
     )
+}
+
+/// Whether `(label, prop_key)` is covered by a declared node RANGE index or an
+/// index-backed constraint (range by construction). The kind comes from the
+/// schema's index details, so a TEXT, POINT or other row over the same pair
+/// does not count.
+pub(super) fn schema_has_range_index(schema: &SchemaSnapshot, label: &str, prop_key: &str) -> bool {
+    schema.indexes.iter().any(|idx| {
+        let detail = schema.show.data.index_details.get(&idx.name);
+        let (bare, _) = IndexKindSpec::from_legacy_property(&idx.property);
+        idx.label == label
+            && bare == prop_key
+            && IndexKindSpec::resolve(detail, &idx.property) == IndexKindSpec::Range
+            && detail
+                .is_none_or(|d| !d.relationship && d.labels.len() <= 1 && d.properties.len() <= 1)
+    }) || schema.constraints.iter().any(|c| {
+        !c.relationship
+            && c.is_index_backed()
+            && c.label == label
+            && c.properties.len() == 1
+            && c.properties[0] == prop_key
+    })
+}
+
+type SlotBindings = Box<[(Box<str>, u16)]>;
+
+/// Pre-compiled residual filter chain (`NodeBytecode` plus an optional single
+/// general `FilterExpr` when `allow_general` is true and a conjunct cannot
+/// lower to bytecode). Compiled once and applied to one or more sibling arms
+/// without re-compiling per arm.
+pub(super) struct CompiledResiduals {
+    bytecode: Option<NodeBytecode>,
+    general: Option<(Expr, SlotBindings)>,
+}
+
+impl CompiledResiduals {
+    pub(super) fn compile(
+        node_var: &SmallName,
+        entries: &[(NamedToken<PropKeyId>, &Expr)],
+        conjuncts: &[&Expr],
+        allow_general: bool,
+    ) -> Option<Self> {
+        if entries.is_empty() && conjuncts.is_empty() {
+            return Some(Self {
+                bytecode: None,
+                general: None,
+            });
+        }
+        // Fast path: compile the whole residual set in one pass.
+        if let Some(code) = NodeBytecode::compile_entries_and_exprs_in_scope(
+            Some(node_var),
+            entries.to_vec(),
+            conjuncts.to_vec(),
+            ValueScope::none(),
+        ) {
+            return Some(Self {
+                bytecode: Some(code),
+                general: None,
+            });
+        }
+        if !allow_general {
+            return None;
+        }
+        // Fallback: keep pattern entries on bytecode (declining if they cannot
+        // compile) and run the WHERE conjuncts as a single `FilterExpr` (one
+        // operator, one binding table, one row build).
+        let bytecode = if entries.is_empty() {
+            None
+        } else {
+            Some(NodeBytecode::compile_entries_and_exprs_in_scope(
+                Some(node_var),
+                entries.to_vec(),
+                Vec::new(),
+                ValueScope::none(),
+            )?)
+        };
+        let bindings = slot_bindings(Some(node_var));
+        let general =
+            Expr::conjunction(conjuncts.iter().copied().cloned()).map(|expr| (expr, bindings));
+        Some(Self { bytecode, general })
+    }
+
+    pub(super) fn apply(&self, mut op: PhysicalOp) -> PhysicalOp {
+        if let Some(code) = &self.bytecode {
+            op = PhysicalOp::Filter {
+                input: Box::new(op),
+                slot: 0,
+                predicate: code.clone(),
+            };
+        }
+        if let Some((expr, bindings)) = &self.general {
+            op = PhysicalOp::FilterExpr {
+                input: Box::new(op),
+                expr: expr.clone(),
+                bindings: bindings.clone(),
+            };
+        }
+        op
+    }
 }
 
 /// Compile non-aggregate `RETURN` items over a single node slot.
@@ -382,9 +512,8 @@ fn select_indexed_seek(
     }
 
     if let Some(var) = node_var {
-        let var_name = var.to_string();
         for (idx, c) in where_conjuncts.iter().enumerate() {
-            let Some((prop, lookup)) = is_var_prop_equality(c, &var_name) else {
+            let Some((prop, lookup)) = is_var_prop_equality(c, var) else {
                 continue;
             };
             let declared = schema_has_range_index(schema, lbl, &prop);
@@ -451,34 +580,27 @@ fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn is_var_prop_equality(expr: &Expr, var_name: &str) -> Option<(String, LookupKey)> {
-    if let Expr::Binary {
+fn is_var_prop_equality(expr: &Expr, node_var: &SmallName) -> Option<(String, LookupKey)> {
+    let Expr::Binary {
         op: BinaryOp::Eq,
         left,
         right,
     } = expr
-    {
-        if let Some(prop) = extract_prop_access(left, var_name) {
-            if let Some(lookup) = extract_lookup_key(right) {
-                return Some((prop, lookup));
-            }
-        }
-        if let Some(prop) = extract_prop_access(right, var_name) {
-            if let Some(lookup) = extract_lookup_key(left) {
-                return Some((prop, lookup));
-            }
-        }
-    }
-    None
+    else {
+        return None;
+    };
+    extract_prop_access(left, node_var)
+        .zip(extract_lookup_key(right))
+        .or_else(|| extract_prop_access(right, node_var).zip(extract_lookup_key(left)))
 }
 
-fn extract_prop_access(expr: &Expr, var_name: &str) -> Option<String> {
+pub(super) fn extract_prop_access(expr: &Expr, node_var: &SmallName) -> Option<String> {
     if let Expr::Property {
         expr: inner, key, ..
     } = expr
     {
         if let Expr::Variable(v) = inner.as_ref() {
-            if v == var_name {
+            if v == node_var {
                 return Some(key.to_string());
             }
         }

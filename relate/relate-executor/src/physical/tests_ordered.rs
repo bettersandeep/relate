@@ -3,93 +3,16 @@
 //! eligibility and PROFILE plan shape. Every execution test compares the
 //! physical answer with the interpreter's over the same pin.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use relate_core::{Result, Value};
-use relate_front::parse_and_lower;
-use relate_planner::{plan_with_tokens, LogicalPlan, NoPatternStats};
+use relate_core::Value;
 
 use super::plan::{PageBound, PhysicalOp};
-use super::{try_compile_physical, PhysicalPlan};
+use super::test_support::{any_op, compile, plan_query, run_at, run_both};
+use super::PhysicalPlan;
 use crate::exec::test_support::exec_autocommit;
-use crate::exec::{execute_read_at, ExecRequest, QueryResult, ReadAdmission};
+use crate::exec::{execute_read_at, ExecRequest, ReadAdmission};
 use crate::graph::Graph;
-use crate::metrics::{ClauseMetricsRecord, PlanMetricsSink, StatementMemoRecord};
-
-#[derive(Default)]
-struct CaptureSink {
-    clauses: RefCell<Vec<ClauseMetricsRecord>>,
-}
-
-impl PlanMetricsSink for CaptureSink {
-    fn record_clause(&self, record: ClauseMetricsRecord) {
-        self.clauses.borrow_mut().push(record);
-    }
-
-    fn record_statement_memos(&self, _record: StatementMemoRecord) {}
-}
-
-/// The statement planned the way the engine plans it: names resolved to the
-/// store's tokens, so a key the store never interned is `Token::Absent`.
-fn plan_query(g: &Graph, cypher: &str) -> LogicalPlan {
-    let q = parse_and_lower(cypher).expect("parse and lower");
-    plan_with_tokens(q, &mut |_| false, &NoPatternStats, g).expect("plan")
-}
-
-fn compile(g: &Graph, q: &str) -> Option<PhysicalPlan> {
-    try_compile_physical(&plan_query(g, q), g, &g.schema_snapshot())
-}
-
-/// One run of `q` at snapshot `ts`: the physical plan when `physical`, else
-/// the interpreter. The metrics are the clause records of the run.
-fn run_at(
-    g: &Graph,
-    ts: u64,
-    q: &str,
-    params: &BTreeMap<String, Value>,
-    physical: bool,
-) -> (Result<QueryResult>, Vec<ClauseMetricsRecord>) {
-    let lp = plan_query(g, q);
-    let schema = g.schema_snapshot();
-    let phys = physical
-        .then(|| try_compile_physical(&lp, g, &schema).expect("must lower"))
-        .map(Box::new);
-    let sink = CaptureSink::default();
-    let res = execute_read_at(&ReadAdmission {
-        graph: g,
-        snapshot_ts: ts,
-        schema: &schema,
-        request: ExecRequest {
-            plan: &lp,
-            params,
-            query_text: q,
-            principal: None,
-            batch_commit: None,
-            plan_metrics: Some(&sink),
-            tx_registry: None,
-            query_progress: None,
-            physical: phys.as_deref(),
-        },
-        cancel: None,
-        ontology_document: None,
-    });
-    (res, sink.clauses.into_inner())
-}
-
-fn run_both(g: &Graph, q: &str, params: &BTreeMap<String, Value>) -> Vec<Vec<Value>> {
-    let pin = g.pin_now().unwrap();
-    let (on, _) = run_at(g, pin.ts(), q, params, true);
-    let (off, _) = run_at(g, pin.ts(), q, params, false);
-    let (on, off) = (on.expect("physical"), off.expect("interpreter"));
-    assert_eq!(on.columns, off.columns, "{q}");
-    assert_eq!(on.rows, off.rows, "{q}");
-    on.rows
-}
-
-fn no_params() -> BTreeMap<String, Value> {
-    BTreeMap::new()
-}
 
 fn items_graph(null_count: usize) -> Graph {
     let g = Graph::default();
@@ -242,7 +165,11 @@ fn ordered_answers_match_the_interpreter_across_shapes() {
         ] {
             run_both(&g, q, &params);
         }
-        let rows = run_both(&g, "MATCH (n:Item) RETURN n.k ORDER BY n.k", &no_params());
+        let rows = run_both(
+            &g,
+            "MATCH (n:Item) RETURN n.k ORDER BY n.k",
+            &BTreeMap::new(),
+        );
         let ks = ints(&rows);
         assert_eq!(ks.len(), 12 + nulls);
         assert!(ks[..12].windows(2).all(|w| w[0] <= w[1]));
@@ -253,7 +180,7 @@ fn ordered_answers_match_the_interpreter_across_shapes() {
         let rows = run_both(
             &g,
             "MATCH (n:Item) RETURN n.k ORDER BY n.k DESC",
-            &no_params(),
+            &BTreeMap::new(),
         );
         assert!(
             ints(&rows)[..nulls].iter().all(Option::is_none),
@@ -266,32 +193,19 @@ fn ordered_answers_match_the_interpreter_across_shapes() {
 fn residual_the_bytecode_cannot_express_runs_as_filter_expr() {
     let g = items_graph(2);
     let q = "MATCH (n:Item) WHERE n.v = 3 OR n.k = 5 RETURN n.k ORDER BY n.k";
-    let phys = compile(&g, q).expect("lowers");
-    fn has_filter_expr(op: &PhysicalOp) -> bool {
-        match op {
-            PhysicalOp::FilterExpr { .. } => true,
-            PhysicalOp::Filter { input, .. }
-            | PhysicalOp::Project { input, .. }
-            | PhysicalOp::Limit { input, .. } => has_filter_expr(input),
-            PhysicalOp::Concat { arms } => arms.iter().any(has_filter_expr),
-            PhysicalOp::ChooseAccess {
-                preferred,
-                fallback,
-            } => has_filter_expr(preferred) && has_filter_expr(fallback),
-            PhysicalOp::TopK { input, .. } => has_filter_expr(input),
-            _ => false,
-        }
-    }
-    run_both(&g, q, &no_params());
+    compile(&g, q).expect("lowers");
+    run_both(&g, q, &BTreeMap::new());
     // `size(toString(n.v)) = 1` has no bytecode form: it runs as FilterExpr.
     let q2 = "MATCH (n:Item) WHERE size(toString(n.v)) = 1 RETURN n.k ORDER BY n.k";
     let phys2 = compile(&g, q2).expect("lowers");
     assert!(
-        has_filter_expr(&phys2.root),
+        any_op(&phys2.root, &|op| matches!(
+            op,
+            PhysicalOp::FilterExpr { .. }
+        )),
         "general residual lowers to FilterExpr"
     );
-    run_both(&g, q2, &no_params());
-    let _ = phys;
+    run_both(&g, q2, &BTreeMap::new());
 }
 
 #[test]
@@ -313,13 +227,13 @@ fn tied_buckets_stream_in_chunks_and_resume_across_chunk_boundaries() {
         "MATCH (n:Tie) RETURN n.id ORDER BY n.k SKIP 1024 LIMIT 1100",
         "MATCH (n:Tie) RETURN n.id ORDER BY n.k DESC SKIP 2040 LIMIT 600",
     ] {
-        run_both(&g, q, &no_params());
+        run_both(&g, q, &BTreeMap::new());
     }
     // One tied key's chunks together are exactly the key's ids, ascending.
     let rows = run_both(
         &g,
         "MATCH (n:Tie) WHERE n.k = 5 RETURN id(n) ORDER BY n.k",
-        &no_params(),
+        &BTreeMap::new(),
     );
     let ids = ints(&rows);
     assert!(ids.windows(2).all(|w| w[0] < w[1]));
@@ -331,7 +245,7 @@ fn the_first_page_reads_only_what_the_index_serves_and_never_opens_the_null_arm(
     let g = items_graph(0);
     let pin = g.pin_now().unwrap();
     let q = "MATCH (n:Item) RETURN n.k ORDER BY n.k SKIP 1 LIMIT 2";
-    let (res, recs) = run_at(&g, pin.ts(), q, &no_params(), true);
+    let (res, recs) = run_at(&g, pin.ts(), q, &BTreeMap::new(), true);
     assert_eq!(res.unwrap().rows.len(), 2);
     assert_eq!(recs[0].served_by, vec![":Item(k)".to_string()]);
     let base_reads = recs[0].reads.node_reads;
@@ -344,7 +258,7 @@ fn the_first_page_reads_only_what_the_index_serves_and_never_opens_the_null_arm(
     // A null node beyond the page changes nothing the page reads.
     exec_autocommit(&g, "CREATE (:Item {v: 1000})").unwrap();
     let pin = g.pin_now().unwrap();
-    let (res, recs) = run_at(&g, pin.ts(), q, &no_params(), true);
+    let (res, recs) = run_at(&g, pin.ts(), q, &BTreeMap::new(), true);
     assert_eq!(res.unwrap().rows.len(), 2);
     assert_eq!(recs[0].reads.node_reads, base_reads);
 
@@ -353,7 +267,7 @@ fn the_first_page_reads_only_what_the_index_serves_and_never_opens_the_null_arm(
         &g,
         pin.ts(),
         "MATCH (n:Item) RETURN n.k ORDER BY n.k SKIP 10 LIMIT 5",
-        &no_params(),
+        &BTreeMap::new(),
         true,
     );
     assert_eq!(res.unwrap().rows.len(), 3);
@@ -364,7 +278,7 @@ fn the_first_page_reads_only_what_the_index_serves_and_never_opens_the_null_arm(
         &g,
         pin.ts(),
         "MATCH (n:Item) RETURN n.k ORDER BY n.k DESC LIMIT 1",
-        &no_params(),
+        &BTreeMap::new(),
         true,
     );
     assert_eq!(res.unwrap().rows, vec![vec![Value::Null]]);
@@ -381,7 +295,7 @@ fn a_ten_thousand_tie_first_bucket_reads_at_most_one_chunk() {
         &g,
         pin.ts(),
         "MATCH (n:Wide) RETURN n.k ORDER BY n.k LIMIT 2",
-        &no_params(),
+        &BTreeMap::new(),
         true,
     );
     assert_eq!(res.unwrap().rows.len(), 2);
@@ -456,7 +370,7 @@ fn an_unorderable_key_column_declines_at_open_with_the_interpreters_answer() {
                 schema: &schema,
                 request: ExecRequest {
                     plan: &lp,
-                    params: &no_params(),
+                    params: &BTreeMap::new(),
                     query_text: q,
                     principal: None,
                     batch_commit: None,
@@ -501,7 +415,7 @@ fn an_older_pin_after_an_unpostable_value_is_overwritten_keeps_the_interpreters_
             schema: &schema,
             request: ExecRequest {
                 plan: &lp,
-                params: &no_params(),
+                params: &BTreeMap::new(),
                 query_text: q,
                 principal: None,
                 batch_commit: None,
@@ -548,7 +462,7 @@ fn profile_shape_is_identical_across_syntactic_perturbations() {
     };
     let base = shape(
         "MATCH (n:Item) RETURN n.k ORDER BY n.k LIMIT 2",
-        &no_params(),
+        &BTreeMap::new(),
     );
     assert_eq!(base.1, vec![":Item(k)".to_string()]);
     assert!(base.2 <= 2, "page reads are the page: {}", base.2);
@@ -568,7 +482,7 @@ fn profile_shape_is_identical_across_syntactic_perturbations() {
         &g,
         pin.ts(),
         "MATCH (n:Item) RETURN n.k ORDER BY n.k DESC LIMIT 2",
-        &no_params(),
+        &BTreeMap::new(),
         true,
     );
     assert!(recs[0].served_by.is_empty());
@@ -600,7 +514,7 @@ fn a_commit_between_admission_and_open_declines_to_the_interpreter() {
     assert!(!phys
         .open(
             &ExecGraph::read_at(&g, admitted.ts()).with_schema(&schema),
-            &no_params(),
+            &BTreeMap::new(),
         )
         .expect("opens")
         .used_fallback());
@@ -609,14 +523,14 @@ fn a_commit_between_admission_and_open_declines_to_the_interpreter() {
     assert!(
         phys.open(
             &ExecGraph::read_at(&g, admitted.ts()).with_schema(&schema),
-            &no_params(),
+            &BTreeMap::new(),
         )
         .expect("falls back to TopK")
         .used_fallback(),
         "stale snapshot switches to in-plan TopK fallback before any row flows"
     );
-    let (on, _) = run_at(&g, admitted.ts(), q, &no_params(), true);
-    let (off, _) = run_at(&g, admitted.ts(), q, &no_params(), false);
+    let (on, _) = run_at(&g, admitted.ts(), q, &BTreeMap::new(), true);
+    let (off, _) = run_at(&g, admitted.ts(), q, &BTreeMap::new(), false);
     assert_eq!(on.unwrap().rows, off.unwrap().rows);
 }
 
@@ -631,7 +545,7 @@ fn using_scan_prunes_the_equality_seek_too() {
     .unwrap();
     let pin = g.pin_now().unwrap();
     let served = |q: &str| {
-        let (res, recs) = run_at(&g, pin.ts(), q, &no_params(), true);
+        let (res, recs) = run_at(&g, pin.ts(), q, &BTreeMap::new(), true);
         assert_eq!(res.unwrap().rows.len(), 1, "{q}");
         (recs[0].served_by.clone(), recs[0].reads.node_reads)
     };
@@ -661,7 +575,7 @@ fn a_property_default_added_after_the_plan_compiled_declines_at_open() {
     assert!(!phys
         .open(
             &ExecGraph::read_at(&g, before.ts()).with_schema(&schema),
-            &no_params(),
+            &BTreeMap::new(),
         )
         .expect("opens")
         .used_fallback());
@@ -675,14 +589,14 @@ fn a_property_default_added_after_the_plan_compiled_declines_at_open() {
     assert!(
         phys.open(
             &ExecGraph::read_at(&g, after.ts()).with_schema(&schema),
-            &no_params(),
+            &BTreeMap::new(),
         )
         .expect("falls back to TopK")
         .used_fallback(),
         "the cached plan cannot know of the default; open switches to TopK fallback"
     );
-    let (on, _) = run_at(&g, after.ts(), q, &no_params(), true);
-    let (off, _) = run_at(&g, after.ts(), q, &no_params(), false);
+    let (on, _) = run_at(&g, after.ts(), q, &BTreeMap::new(), true);
+    let (off, _) = run_at(&g, after.ts(), q, &BTreeMap::new(), false);
     assert_eq!(on.unwrap().rows, off.unwrap().rows);
 }
 
@@ -733,8 +647,8 @@ fn non_null_guard_and_not_is_null_elide_concat_and_null_arm() {
             !debug.contains("Concat"),
             "non-null guard must elide Concat/null arm for {q}: {debug}"
         );
-        let (on, recs) = run_at(&g, pin.ts(), q, &no_params(), true);
-        let (off, _) = run_at(&g, pin.ts(), q, &no_params(), false);
+        let (on, recs) = run_at(&g, pin.ts(), q, &BTreeMap::new(), true);
+        let (off, _) = run_at(&g, pin.ts(), q, &BTreeMap::new(), false);
         assert_eq!(on.unwrap().rows, off.unwrap().rows, "{q}");
         assert_eq!(recs[0].served_by, vec![":Item(k)".to_string()], "{q}");
     }
@@ -749,8 +663,8 @@ fn bounded_ordered_window_starts_at_bound_and_stops_at_far_bound() {
     let pin = g.pin_now().unwrap();
 
     let q_lit = "MATCH (n:Item) WHERE n.k >= 40 AND n.k <= 45 RETURN n.k ORDER BY n.k LIMIT 20";
-    let (on, recs) = run_at(&g, pin.ts(), q_lit, &no_params(), true);
-    let (off, _) = run_at(&g, pin.ts(), q_lit, &no_params(), false);
+    let (on, recs) = run_at(&g, pin.ts(), q_lit, &BTreeMap::new(), true);
+    let (off, _) = run_at(&g, pin.ts(), q_lit, &BTreeMap::new(), false);
     let on_rows = on.unwrap().rows;
     assert_eq!(on_rows.len(), 6);
     assert_eq!(on_rows, off.unwrap().rows);
@@ -765,7 +679,7 @@ fn bounded_ordered_window_starts_at_bound_and_stops_at_far_bound() {
 
     let q_param =
         "MATCH (n:Item) WHERE n.k >= $lo AND n.k <= $hi RETURN n.k ORDER BY n.k DESC LIMIT 20";
-    let mut params = no_params();
+    let mut params = BTreeMap::new();
     params.insert("lo".into(), Value::Int(40));
     params.insert("hi".into(), Value::Int(45));
     let (on_p, recs_p) = run_at(&g, pin.ts(), q_param, &params, true);
@@ -797,7 +711,7 @@ fn topk_exercises_bounded_eviction_and_unbounded_fallback() {
         "MATCH (n:Tag) USING SCAN n:Tag RETURN n.k, n.v ORDER BY n.k ASC LIMIT 3",
         "MATCH (n:Tag) USING SCAN n:Tag RETURN n.k, n.v ORDER BY n.k DESC SKIP 1 LIMIT 3",
     ] {
-        run_both(&g, q, &no_params());
+        run_both(&g, q, &BTreeMap::new());
     }
     // Unindexed unbounded ORDER BY stays on the general sort (declines).
     assert!(compile(&g, "MATCH (n:Tag) USING SCAN n:Tag RETURN n.k ORDER BY n.k").is_none());
@@ -808,9 +722,9 @@ fn topk_exercises_bounded_eviction_and_unbounded_fallback() {
     let plan = compile(&g, q_unbounded).expect("indexed unbounded ORDER BY lowers");
     let pin = g.pin_now().unwrap();
     let view = crate::overlay::ExecGraph::read_at(&g, pin.ts());
-    let opened = plan.open(&view, &no_params()).expect("opens fallback");
+    let opened = plan.open(&view, &BTreeMap::new()).expect("opens fallback");
     assert!(opened.used_fallback());
-    run_both(&g, q_unbounded, &no_params());
+    run_both(&g, q_unbounded, &BTreeMap::new());
 }
 
 #[test]

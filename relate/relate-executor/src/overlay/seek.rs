@@ -212,43 +212,53 @@ impl<'a> ExecGraph<'a> {
         key: &str,
         seek: &RangeSeek,
     ) -> Option<usize> {
-        if self.overlay_changes_node_membership() {
-            return None;
-        }
-        self.base.range_seek_cardinality(labels, key, seek)
+        self.clean_base()?.range_seek_cardinality(labels, key, seek)
+    }
+
+    fn clean_base(&self) -> Option<&crate::graph::Graph> {
+        (!self.overlay_changes_node_membership()).then_some(self.base)
     }
 
     /// Bounded variant of [`Self::lookup_range_cardinality`]: declines when
     /// the write overlay changed node membership or the posting upper bound
-    /// exceeds `cap` (stopping early on dense intervals).
-    pub(crate) fn lookup_range_cardinality_capped(
+    /// exceeds `cap` (stopping early on dense intervals). Generic over
+    /// `L: AsRef<str>` so single-label callers pass `&[label]` without allocating.
+    pub(crate) fn lookup_range_cardinality_capped<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         seek: &RangeSeek,
         cap: usize,
     ) -> Option<usize> {
-        if self.overlay_changes_node_membership() {
-            return None;
-        }
-        self.base
+        self.clean_base()?
             .range_seek_cardinality_capped(labels, key, seek, cap)
+    }
+
+    /// Bounded `IN` / equality cardinality probe directly over a borrowed
+    /// `&[Value]` slice, declining when the write overlay changed node
+    /// membership or the posting upper bound exceeds `cap`.
+    pub(crate) fn lookup_range_in_cardinality_capped<L: AsRef<str>>(
+        &self,
+        labels: &[L],
+        key: &str,
+        values: &[Value],
+        cap: usize,
+    ) -> Option<usize> {
+        self.clean_base()?
+            .range_in_cardinality_capped(labels, key, values, cap)
     }
 
     /// Bounded prefix-posting upper bound over a declared RANGE index,
     /// declining when the write overlay changed node membership or the bound
     /// exceeds `cap`.
-    pub(crate) fn lookup_text_prefix_cardinality_capped(
+    pub(crate) fn lookup_text_prefix_cardinality_capped<L: AsRef<str>>(
         &self,
-        labels: &[String],
+        labels: &[L],
         key: &str,
         prefix: &str,
         cap: usize,
     ) -> Option<usize> {
-        if self.overlay_changes_node_membership() {
-            return None;
-        }
-        self.base
+        self.clean_base()?
             .text_prefix_cardinality_capped(labels, key, prefix, cap)
     }
 
@@ -261,11 +271,10 @@ impl<'a> ExecGraph<'a> {
         key: &str,
         seek: &RangeSeek,
     ) -> relate_core::Result<Option<usize>> {
-        if self.overlay_changes_node_membership() {
+        let Some(base) = self.clean_base() else {
             return Ok(None);
-        }
-        self.base
-            .count_range_seek_arms(arms, key, seek, self.snapshot_ts(), || self.cancel_tick())
+        };
+        base.count_range_seek_arms(arms, key, seek, self.snapshot_ts(), || self.cancel_tick())
     }
 
     pub(crate) fn lookup_spatial(
