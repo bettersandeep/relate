@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn mixed_property_node_account_is_pinned() {
-        const PINNED: u64 = 443; // 451 before the label ids became a set id (ADR-0900)
+        const PINNED: u64 = 475; // 443 before Norm::Temporal was boxed (48 B NormTemporal + 8 B ptr)
         let (interner, props, charge) = mixed_fixture();
         let n = Node::new(
             1,

@@ -109,9 +109,11 @@ fn an_ascending_bulk_post_appends_and_matches_a_shuffled_one() {
 
 #[test]
 fn a_bucket_entry_is_a_key_word_and_a_slot_word() {
-    // The point of the slot: a unique key pays no `Vec` header.
+    // The point of the slot: a unique key pays no `Vec` header, and a boxed
+    // `GroupKey` keeps `PairPostings::others` entries at 32 bytes (24 + 8).
     assert_eq!(std::mem::size_of::<Slot>(), 8);
     assert_eq!(std::mem::size_of::<(i64, Slot)>(), 16);
+    assert_eq!(std::mem::size_of::<(GroupKey, Slot)>(), 32);
     let slab = Slab::default();
     assert_eq!(Slot::one(1).ids(&slab), &[1]);
 }

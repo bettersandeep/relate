@@ -16,7 +16,7 @@
 //! * the index entry: the key tuple (24 bytes), its 8-byte hash and the
 //!   8-byte table slot, under the reservation model's doubling;
 //! * the key's heap: nothing for a word key (null, integer, node id, …),
-//!   one 64-byte tree plus its payload for a string/list/map/NaN part, and
+//!   one 24-byte tree plus its payload for a string/list/map/NaN part, and
 //!   16 bytes a part for a multi-part key's slice;
 //! * the seed: the first-seen key values the items read and the kept
 //!   first-row columns, 24 bytes each plus any payload the group solely

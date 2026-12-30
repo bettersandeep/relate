@@ -234,10 +234,10 @@ fn property_index_key_shares_the_grouping_tree() {
     // The concrete bucket: UTC nanos of day plus the offset.
     assert_eq!(
         GroupKey::for_property_index(&time(12, 0, 0)),
-        Some(GroupKey(Norm::Temporal(NormTemporal::Time {
+        Some(GroupKey(Norm::Temporal(Box::new(NormTemporal::Time {
             utc_nanos: 12 * 3_600 * 1_000_000_000,
             offset: 0,
-        })))
+        }))))
     );
     assert_ne!(
         GroupKey::for_property_index(&time(12, 0, 0)),
@@ -480,5 +480,27 @@ fn property_index_bytes_prices_a_packed_read_as_the_key_does() {
             GroupKey::property_index_bytes(&ValueRef::from(&values[i])),
             GroupKey::for_property_index(&values[i]).map(|k| k.logical_bytes()),
         );
+    }
+}
+
+#[test]
+fn group_key_layout_stays_compact_and_uuid_order_matches_u128() {
+    assert_eq!(size_of::<GroupKey>(), 24);
+    assert_eq!(align_of::<GroupKey>(), 8);
+
+    let samples = [
+        0u128,
+        1,
+        0xff,
+        0x0100,
+        0x0001_0000_0000_0000_0000_0000_0000_0000,
+        u128::MAX - 1,
+        u128::MAX,
+    ];
+    for pair in samples.windows(2) {
+        let a = GroupKey::new(&Value::Uuid(pair[0]));
+        let b = GroupKey::new(&Value::Uuid(pair[1]));
+        assert!(a < b, "expected {} < {}", pair[0], pair[1]);
+        assert_ne!(a, b);
     }
 }

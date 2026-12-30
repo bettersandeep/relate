@@ -93,7 +93,7 @@ impl Kind {
             Fulltext => 251.0,
             Point => 162.0,
             Vector => 67.5,
-            UniqueConstraint => 390.5,
+            UniqueConstraint => 350.5,
         }
     }
 

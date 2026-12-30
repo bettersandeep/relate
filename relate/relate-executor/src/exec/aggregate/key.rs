@@ -1,7 +1,7 @@
 //! The grouped aggregate's compact group key.
 //!
 //! A grouping's key arity is fixed, so a group's key is a fixed-size tuple
-//! of [`KeySlot`]s, not a heap `Vec<GroupKey>` of 64-byte trees. A slot is
+//! of [`KeySlot`]s, not a heap `Vec<GroupKey>` of 24-byte trees. A slot is
 //! 16 bytes for the dominant keys (null, an integer, a node or
 //! relationship id, a boolean, float bits) and boxes the full [`GroupKey`]
 //! only for a key that has no word form (strings, lists, maps, temporals,

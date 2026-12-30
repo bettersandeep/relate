@@ -44,7 +44,7 @@
       "rows": 1,
       "db_hits": 2185,
       "allocs": 4524,
-      "alloc_bytes": 227534
+      "alloc_bytes": 227134
     },
     {
       "qid": 6,
@@ -92,7 +92,7 @@
       "rows": 1,
       "db_hits": 4841,
       "allocs": 15902,
-      "alloc_bytes": 1494558
+      "alloc_bytes": 1453518
     },
     {
       "qid": 12,
@@ -140,7 +140,7 @@
       "rows": 1,
       "db_hits": 938,
       "allocs": 4707,
-      "alloc_bytes": 429278
+      "alloc_bytes": 414238
     },
     {
       "qid": 18,
@@ -156,7 +156,7 @@
       "rows": 1,
       "db_hits": 16389,
       "allocs": 735,
-      "alloc_bytes": 587267
+      "alloc_bytes": 585587
     },
     {
       "qid": 20,
