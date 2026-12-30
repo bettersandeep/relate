@@ -36,7 +36,7 @@ axes of lanes:
   gate on recovery (against a frozen server the kernel still completes the TCP handshake
   into the process's backlog, so the probe dies at the driver's 5s connection timeout —
   bounded, never a hang) — and the fault-evidence checker fails the run unless every
-  fault fired and every recovery came back. jepsen is pinned at 0.3.15 (0.3.12–0.3.14's
+  fault fired and every recovery came back. jepsen is pinned at 0.3.17 (0.3.12–0.3.14's
   `grepkill!` made kill nemeses silent no-ops).
 
 ## The lanes
@@ -534,7 +534,7 @@ Output lands here in the repo (the control container bind-mounts it):
 
 | Path | What |
 | --- | --- |
-| `deps.edn` | jepsen 0.3.15, elle 0.2.8, neo4j-java-driver 5.28.5, data.json 2.5.1; `:run`, `:test`, and `:granularity` aliases (all `-Djava.awt.headless=true` — requiring elle loads rhizome.viz, whose top-level AWT def is guarded by exactly that property) |
+| `deps.edn` | jepsen 0.3.17, elle 0.2.9, neo4j-java-driver 5.28.5, data.json 2.5.1; `:run`, `:test`, and `:granularity` aliases (all `-Djava.awt.headless=true` — requiring elle loads rhizome.viz, whose top-level AWT def is guarded by exactly that property) |
 | `docker-compose.yml` | control + DB node (stock product image, lane env, /data volume); `neo4j` reference behind the `compare` profile; every identifier env-parameterized for lane isolation |
 | `docker-compose.lazyfs.yml` | power-off lane override: DB node on the lazyfs rig (privileged, /dev/fuse) |
 | `control.Dockerfile` | control image: JVM 26 + Clojure CLI + gnuplot/graphviz/docker CLI |

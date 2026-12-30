@@ -79,7 +79,7 @@ same change that logged them.
 | Driver 5.x identity gate: every current Java driver refuses the default `Relate/…` agent | surface, Blocker for Bolt clients | LABS-649 | fixed: `serve --bolt-identity` (ADR-0293) |
 | No Java driver speaks the HTTP Query API | surface fact | LABS-655 | documented: the HTTP lane speaks the wire directly |
 | Concurrent lanes shared one compose project — a sibling's wipe destroyed a run's store (202 acked writes lost to the wrong owner) | harness | — | fixed: `JEPSEN_SUFFIX` isolation, verified (not exit-code-trusted) volume wipe |
-| jepsen 0.3.12–0.3.14 `grepkill!` made kill nemeses silent no-ops | harness/tooling | — | fixed: jepsen 0.3.15 pin |
+| jepsen 0.3.12–0.3.14 `grepkill!` made kill nemeses silent no-ops | harness/tooling | — | fixed: jepsen 0.3.15 pin, now 0.3.17 |
 
 Nothing found so far touches durability or isolation: zero acknowledged
 writes lost in `full` mode across every fault family, and no curated Elle
@@ -148,7 +148,7 @@ property — but it bounds what any run can say.
 ## The harness
 
 - **Topology**: Docker Compose with two containers. The control container
-  runs JVM 21, the Clojure CLI, and jepsen 0.3.15 (0.3.12..0.3.14's
+  runs JVM 21, the Clojure CLI, and jepsen 0.3.17 (0.3.12..0.3.14's
   `grepkill!` made kill nemeses silent no-ops). The single DB node is the
   **stock product image** that `make docker` builds, so the binary under
   test is the binary that ships. The power-off lane swaps in

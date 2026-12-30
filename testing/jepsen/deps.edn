@@ -1,18 +1,19 @@
 {:paths ["src"]
- :deps  {;; Jepsen pinned at 0.3.15, the grepkill! floor: jepsen
+ :deps  {;; Jepsen pinned at 0.3.17 (above the 0.3.15 grepkill! floor): jepsen
          ;; 0.3.12-0.3.14's control.util/grepkill! silently did nothing,
          ;; so kill/pause nemeses built on it were no-ops for three
          ;; releases (jepsen CHANGELOG). This harness verifies every
          ;; fault fired from the client side (nemesis.clj) regardless,
          ;; but it never runs on a version with that bug class baked in.
-         jepsen/jepsen {:mvn/version "0.3.15"}
+         jepsen/jepsen {:mvn/version "0.3.17"}
 
          ;; Elle, for the transactional lanes (LABS-652: counter as
          ;; list-append, bank as rw-registers, both gated on the
          ;; curated anomaly set — SI/strong-session models as the G2
          ;; whitelist, serializable as the workload-shape gate,
-         ;; strict-serializable as discovery).
-         elle/elle {:mvn/version "0.2.8"}
+         ;; strict-serializable as discovery). 0.2.9 is the Elle the
+         ;; jepsen 0.3.17 pom resolves; the pin keeps the pair explicit.
+         elle/elle {:mvn/version "0.2.9"}
 
          ;; The official Java driver, pinned to the LABS-649 smoke's
          ;; version (surfaces/relate-bolt/tests/java_driver_smoke):
