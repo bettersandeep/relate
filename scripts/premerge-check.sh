@@ -263,7 +263,7 @@ is_commit "$head_rev" || fail "$head_rev is not a commit (fetch it first)"
 # commit is an error, never reinterpreted as a branch name. Assigns
 # `base_ref` in the caller's shell, so `fail` owns the exit status directly.
 resolve_base() {
-    local given=$1 ref remote_url
+    local given=$1 ref remote_url attempt
     case $given in
         origin/*) given=${given#origin/} ;;
         refs/remotes/origin/*) given=${given#refs/remotes/origin/} ;;
@@ -281,9 +281,19 @@ resolve_base() {
         || fail "cannot read the origin remote:" "$scratch/fetch.err"
     ref="refs/premerge/base-$$"
     private_ref=$ref
-    if ! git -C "$REPO" fetch --no-tags "$remote_url" "+refs/heads/$given:$ref" >/dev/null 2>"$scratch/fetch.err"; then
-        fail "cannot fetch base branch $given:" "$scratch/fetch.err"
-    fi
+    # Another process fetching the same new commit into this repository (a
+    # sibling run, a watcher) can leave its commit visible before its tree
+    # and blobs are all written; this fetch's connectivity check then reads
+    # that half-written closure and fails with "did not send all necessary
+    # objects" for a ref it did not make. The objects land within
+    # milliseconds, so the fetch is tried again, a bounded three times; the
+    # last attempt's error is the one reported.
+    attempt=1
+    until git -C "$REPO" fetch --no-tags "$remote_url" "+refs/heads/$given:$ref" >/dev/null 2>"$scratch/fetch.err"; do
+        [ "$attempt" -lt 3 ] || fail "cannot fetch base branch $given (after $attempt attempts):" "$scratch/fetch.err"
+        attempt=$((attempt + 1))
+        sleep "0.$((attempt * 2))"
+    done
     if ! is_commit "$ref"; then
         fail "fetching $given did not produce a commit at $ref, refusing to merge against an unverified base"
     fi

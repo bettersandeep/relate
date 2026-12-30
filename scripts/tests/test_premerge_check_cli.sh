@@ -117,6 +117,56 @@ origin="$sandbox/origin.git"
 git clone -q --bare "$repo" "$origin"
 git -C "$repo" remote add origin "$origin"
 git -C "$repo" fetch -q origin
+# The base fetch is tried again, a bounded three times, when git fails it:
+# a sibling process writing the same new commit can leave it half there for
+# a few milliseconds (the race below, seen once in CI as "bad object
+# refs/premerge/base-<pid>"). A git stub fails the first STUB_FAILS base
+# fetches and counts them; everything else is the real git.
+real_git=$(command -v git)
+mkdir "$sandbox/stubbin"
+cat >"$sandbox/stubbin/git" <<STUB
+#!/bin/sh
+case " \$* " in
+*" fetch --no-tags "*)
+	n=\$(cat "$sandbox/fetchcount" 2>/dev/null || echo 0)
+	n=\$((n + 1))
+	echo "\$n" >"$sandbox/fetchcount"
+	if [ "\$n" -le "\${STUB_FAILS:-0}" ]; then
+		echo "stub fetch failure \$n" >&2
+		exit 1
+	fi
+	;;
+esac
+exec "$real_git" "\$@"
+STUB
+chmod +x "$sandbox/stubbin/git"
+stub_run() {
+	rm -f "$sandbox/fetchcount"
+	out=$(STUB_FAILS=$1 PATH="$sandbox/stubbin:$PATH" "$repo/scripts/premerge-check.sh" "$side" main 2>&1 >/dev/null)
+	status=$?
+	fetches=$(cat "$sandbox/fetchcount" 2>/dev/null || echo 0)
+}
+stub_run 2
+case $out in
+*"the merge CONFLICTS"*) found=0 ;;
+*) found=1 ;;
+esac
+if [ "$status" -eq 1 ] && [ "$found" -eq 0 ] && [ "$fetches" -eq 3 ]; then
+	tap_ok "two failed base fetches are retried and the run reaches the conflict verdict"
+else
+	tap_not_ok "retry arm (status $status, fetches $fetches; got: $out)"
+fi
+stub_run 99
+case $out in
+*"cannot fetch base branch main (after 3 attempts)"*"stub fetch failure 3"*) found=0 ;;
+*) found=1 ;;
+esac
+if [ "$status" -eq 2 ] && [ "$found" -eq 0 ] && [ "$fetches" -eq 3 ]; then
+	tap_ok "a base fetch that keeps failing stops after three attempts and reports the last error"
+else
+	tap_not_ok "give-up arm (status $status, fetches $fetches; got: $out)"
+fi
+
 pusher="$sandbox/pusher"
 git clone -q "$origin" "$pusher"
 git -C "$pusher" config user.email t@example.invalid
