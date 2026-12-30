@@ -138,3 +138,57 @@ fn distinct_count_profile_plan_shape_and_perturbations() {
         assert!(find_node(t, "NodeByLabelScan").is_some());
     }
 }
+
+#[test]
+fn profile_counting_queries_use_stats_counter_like_plain_runs() {
+    let mut conn = connection();
+    conn.query(
+        "UNWIND range(1, 20) AS i \
+         CREATE (a:Account {id: i}), (b:Account {id: i + 100}) \
+         CREATE (a)-[:FOLLOWS]->(b)",
+    )
+    .unwrap();
+
+    // Plain and PROFILE runs must share the O(1) stats short-circuit:
+    // zero store node/rel reads on committed state across all perturbations.
+    for (query, expected) in [
+        ("MATCH ()-[r:FOLLOWS]->() RETURN count(r)", 20i64),
+        ("MATCH ()-[r:FOLLOWS]->() RETURN count(*)", 20),
+        (
+            "MATCH (:Account)-[r:FOLLOWS]->(:Account) RETURN count(r)",
+            20,
+        ),
+        ("MATCH ()<-[r:FOLLOWS]-() RETURN count(r)", 20),
+        ("MATCH (n:Account) RETURN count(n)", 40),
+    ] {
+        let plain = conn.query(query).expect(query);
+        let profiled = conn
+            .query(&format!("PROFILE {query}"))
+            .expect("PROFILE query");
+        assert_eq!(plain.rows, vec![vec![Value::Int(expected)]], "{query}");
+        assert_eq!(profiled.rows, plain.rows, "PROFILE matches plain: {query}");
+
+        let tree = plan(&profiled);
+        let total_hits = common::plan::tree_metric(tree, |n| n.db_hits);
+        assert_eq!(
+            total_hits, 1,
+            "{query}: PROFILE should report 1 O(1) count-store hit, not scan"
+        );
+    }
+
+    // Inside an open write transaction (overlay present), PROFILE declines
+    // the stats counter and reports real store reads.
+    conn.begin().unwrap();
+    conn.query("CREATE (:Account)-[:FOLLOWS]->(:Account)")
+        .unwrap();
+    let in_tx = conn
+        .query("PROFILE MATCH ()-[r:FOLLOWS]->() RETURN count(r)")
+        .unwrap();
+    assert_eq!(in_tx.rows, vec![vec![Value::Int(21)]]);
+    let in_tx_reads = common::plan::tree_metric(plan(&in_tx), |n| n.db_hits);
+    assert!(
+        in_tx_reads > 1,
+        "open-tx PROFILE must fall back to scanning and report real reads (got {in_tx_reads})"
+    );
+    conn.rollback().unwrap();
+}

@@ -52,7 +52,7 @@ use super::project::{
     TerminalProjection,
 };
 use super::scope::{scope_names_before_call, ExecScope, Scope};
-use super::stats_short_circuit::stats_short_circuit;
+use super::stats_short_circuit::stats_short_circuit_profiled;
 use super::stream::RowStream;
 use super::unwind::unwind_feed;
 use super::QueryResult;
@@ -176,10 +176,10 @@ fn run_clauses_mode(
     // runs the part; a filter a closed `false` conjunct kills runs as
     // `WHERE false`. Judged once per part, ahead of every dispatch branch.
     let clauses = &*check_part_closed_conjuncts(ctx, clauses)?;
+    if let Some(result) = stats_short_circuit_profiled(ctx, clauses, &rows, scope, profile)? {
+        return Ok((Vec::new(), Some(result)));
+    }
     if profile.is_none() {
-        if let Some(result) = stats_short_circuit(ctx, clauses, &rows, scope)? {
-            return Ok((Vec::new(), Some(result)));
-        }
         if let Some(head) = generator_seeded_tail(clauses) {
             return run_generator_batches(mode, ctx.at_clause_offset(1), head, rows, qctx, scope);
         }

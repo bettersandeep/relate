@@ -7,7 +7,7 @@ use relate_core::{Error, Result, Value};
 use super::plan::{PhysicalOp, PhysicalPlan, SlotValue};
 use crate::consumer::{BatchFlow, SinkStep, StreamSink, BATCH_ROWS};
 use crate::ctx::ExecCtx;
-use crate::exec::profile_tick::{profile_tick, record_fused_clauses};
+use crate::exec::profile_tick::profile_tick;
 use crate::exec::QueryResult;
 use crate::graph::QueryStats;
 use crate::metrics::{PlanMetricsSink, PlanMetricsSite};
@@ -18,12 +18,6 @@ pub(crate) enum PhysicalTerminal<'a, 'b> {
     Materialize,
     Stream(&'a mut StreamSink<'b>),
     Profile(&'a dyn PlanMetricsSink),
-}
-
-fn values_logical_bytes(rows: &[Vec<Value>]) -> u64 {
-    rows.iter()
-        .flat_map(|row| row.iter())
-        .fold(0u64, |acc, v| acc.saturating_add(v.logical_bytes()))
 }
 
 /// Execute a read-only physical plan over `view` (inside the caller's
@@ -101,14 +95,7 @@ pub(crate) fn execute_physical_read(
             };
             emit_rows(&plan.root, view, params, &mut on_row, &mut matched_rows)?;
             if let Some((site, tick)) = profiling {
-                let out_rows = rows.len() as u64;
-                let mem = values_logical_bytes(&rows);
-                if plan.return_clause > 0 {
-                    tick.record_values(0, matched_rows, 0);
-                    record_fused_clauses(site, 1, plan.return_clause, Some(out_rows), mem);
-                } else {
-                    tick.record_values(0, out_rows, mem);
-                }
+                tick.record_folded_values(Some(matched_rows), plan.return_clause, &rows);
                 site.sink
                     .record_statement_memos(view.construct_memo_record());
             }

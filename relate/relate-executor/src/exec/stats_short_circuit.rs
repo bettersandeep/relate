@@ -9,11 +9,13 @@ use relate_core::Result;
 use relate_ir::Clause;
 
 use crate::ctx::ExecCtx;
+use crate::metrics::PlanMetricsSite;
 use crate::row::Row;
 
 use super::count_stats::count_only_stats_result;
 use super::index_aggregates::index_aggregates_result;
 use super::label_set_groups::label_set_groups_result;
+use super::profile_tick::profile_tick;
 use super::scope::Scope;
 use super::seeded_count::seeded_count_result;
 use super::QueryResult;
@@ -62,8 +64,8 @@ impl<'a> SeedShape<'a> {
 /// The statistics short-circuits, one ladder: the count-only operator
 /// (LABS-370), the label-set groups (ADR-0589), and the index-backed
 /// aggregates over one labeled property (ADR-0611) — tried in order behind
-/// one eligibility gate. Only invoked without a PROFILE site attached, and
-/// only over a whole-population seed (one unbound row) or a single bound
+/// one eligibility gate, shared by both plain and `PROFILE` runs (REL8-4290),
+/// over a whole-population seed (one unbound row) or a single bound
 /// `CALL (x) { … }` seed row (ADR-0689).
 ///
 /// `Ok(None)` = no rung took the statement (or the view or seed is not
@@ -80,7 +82,11 @@ pub(super) fn stats_short_circuit(
     // before the call, `resolve_seed_names`).
     if let SeedShape::Bound(seed) = SeedShape::of(seed_rows) {
         return if ctx.graph.sees_exact_base_stats() {
-            seeded_count_result(ctx, clauses, seed)
+            let answer = seeded_count_result(ctx, clauses, seed)?;
+            if answer.is_some() {
+                crate::ctx::count_node_reads(1);
+            }
+            Ok(answer)
         } else {
             Ok(None)
         };
@@ -89,10 +95,39 @@ pub(super) fn stats_short_circuit(
         return Ok(None);
     }
     if let Some(answer) = count_only_stats_result(ctx.graph, clauses)? {
+        // Charge one O(1) count-store hit (matching Neo4j's
+        // NodeCountFromCountStore / RelationshipCountFromCountStore DbHits=1).
+        crate::ctx::count_node_reads(1);
         return Ok(Some(answer));
     }
     if let Some(answer) = label_set_groups_result(ctx, clauses, scope)? {
+        crate::ctx::count_node_reads(1);
         return Ok(Some(answer));
     }
     index_aggregates_result(ctx, clauses, scope)
+}
+
+/// Run [`stats_short_circuit`] and, when `profile` is attached and the
+/// short-circuit answers, narrate the folded clauses through the canonical
+/// [`ProfileTick::record_folded_values`] path (REL8-4290). Eligibility is
+/// checked before arming `ProfileTick` so ineligible views never touch
+/// profiling guards.
+pub(super) fn stats_short_circuit_profiled(
+    ctx: ExecCtx<'_>,
+    clauses: &[Clause],
+    seed_rows: &[Row],
+    scope: Scope<'_>,
+    profile: Option<PlanMetricsSite<'_>>,
+) -> Result<Option<QueryResult>> {
+    if !ctx.graph.sees_exact_base_stats() || matches!(SeedShape::of(seed_rows), SeedShape::Other) {
+        return Ok(None);
+    }
+    let tick = profile.map(|site| profile_tick(ctx.graph, site));
+    let Some(result) = stats_short_circuit(ctx, clauses, seed_rows, scope)? else {
+        return Ok(None);
+    };
+    if let Some(tick) = tick {
+        tick.record_folded_values(None, clauses.len().saturating_sub(1), &result.rows);
+    }
+    Ok(Some(result))
 }

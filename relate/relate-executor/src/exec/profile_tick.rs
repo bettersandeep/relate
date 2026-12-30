@@ -166,11 +166,33 @@ impl ProfileTick<'_> {
         self.record_facts(clause, own, rows, memory_bytes, ladder);
     }
 
-    /// Record a clause whose output is already held as `Vec<Vec<Value>>`
-    /// (physical-plan execution, ADR-0914) without materializing `Row` maps.
-    pub(crate) fn record_values(&self, clause: usize, rows: u64, memory_bytes: u64) {
+    /// Record a folded multi-clause or single-clause run whose output is
+    /// already materialized as `Vec<Vec<Value>>` (physical-plan execution,
+    /// ADR-0914, or statistics short-circuit, REL8-4290).
+    ///
+    /// When `terminal_clause > 0`, clause `0` records `head_rows` (`None` when
+    /// bindings were not individually scanned, ADR-0866) with zero retained
+    /// memory, and `1..=terminal_clause` are recorded as fused clauses carrying
+    /// `out_rows.len()` and their logical bytes. When `terminal_clause == 0`,
+    /// clause `0` itself carries `out_rows.len()` and their logical bytes.
+    pub(crate) fn record_folded_values(
+        self,
+        head_rows: Option<u64>,
+        terminal_clause: usize,
+        out_rows: &[Vec<relate_core::Value>],
+    ) {
+        let count = out_rows.len() as u64;
+        let mem = out_rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .fold(0u64, |acc, v| acc.saturating_add(v.logical_bytes()));
         let own = DeltaSnapshot::now(self.graph).since(self.start);
-        self.record_facts(clause, own, Some(rows), memory_bytes, None);
+        if terminal_clause > 0 {
+            self.record_facts(0, own, head_rows, 0, None);
+            record_fused_clauses(self.site, 1, terminal_clause, Some(count), mem);
+        } else {
+            self.record_facts(0, own, Some(count), mem, None);
+        }
     }
 
     fn record_facts(

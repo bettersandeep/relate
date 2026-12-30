@@ -426,15 +426,19 @@ fn profile_relationship_folds_record_the_matched_bindings() {
         "MATCH (a:P), (b:P) WHERE a.id <= 40 AND b.id <= 5 AND a.id <> b.id CREATE (a)-[:F]->(b)",
     )
     .unwrap();
+    // Unfiltered `MATCH (a:P)-[:F]->(b:P) RETURN count(*)` is answered by the
+    // O(1) stats short-circuit under both plain and PROFILE runs (REL8-4290);
+    // `WHERE a.id > 0` matches all 195 edges while exercising the folded-match
+    // scan path.
     let cases: [(&str, &str, u64, u64); 6] = [
         (
-            "MATCH (a:P)-[:F]->(b:P) RETURN count(*) AS n",
+            "MATCH (a:P)-[:F]->(b:P) WHERE a.id > 0 RETURN count(*) AS n",
             "count(*)",
             195,
             1,
         ),
         (
-            "MATCH (a:P)-[:F]->(b:P) RETURN count(a) AS n",
+            "MATCH (a:P)-[:F]->(b:P) WHERE a.id > 0 RETURN count(a) AS n",
             "count(a)",
             195,
             1,
