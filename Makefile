@@ -842,7 +842,7 @@ test-scripts: test-compare-loadtest test-install-sh test-release-dryrun test-rel
 	test-release-scripts test-front-bench-scripts test-opencode-review-post test-corpus-candidates test-corpus-monthly \
 	test-stamp-swift-package \
 	test-build-xcframework test-rename-residuals test-merge-test-binaries \
-	test-makefile-targets test-premerge-check test-premerge-arms \
+	test-makefile-targets test-premerge-check test-premerge-arms test-clippy-all-features test-clippy-wasm32 \
 	test-load-perf-scripts test-perf-det-scripts test-pr-classify test-pr-review-map \
 	test-unchecked-invariants-scripts test-overfit-scripts test-overfit-lane test-loadtest-pair-inputs test-ci-tool-scripts
 include mk/test-tools.mk

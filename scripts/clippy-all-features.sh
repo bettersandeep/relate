@@ -3,9 +3,21 @@
 # a stage command line, because the feature list is a command substitution
 # and the stage runner does no shell expansion. Run as `bash` from the
 # workspace root.
+#
+# CLIPPY_WORKSPACE_ROOT (optional, unset in CI): lint the workspace in that
+# directory instead of the current one. The seeded test
+# (scripts/tests/test_clippy_all_features_seeded.sh) points it at a scratch
+# workspace to prove the gate goes red on a lint behind a non-default
+# feature; every CI call leaves it unset and runs exactly as before.
 set -euo pipefail
 
-features="$(python3 scripts/non_vortex_features.py)"
+features_tool=scripts/non_vortex_features.py
+if [ -n "${CLIPPY_WORKSPACE_ROOT:-}" ]; then
+    features_tool="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/non_vortex_features.py"
+    cd "$CLIPPY_WORKSPACE_ROOT"
+fi
+
+features="$(python3 "$features_tool")"
 rc=0
 cargo clippy --workspace --all-targets --exclude relate-python \
     --features "$features" -- -D warnings || rc=$?

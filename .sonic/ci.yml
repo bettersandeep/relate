@@ -203,9 +203,15 @@ stages:
     environment:
       <<: *cargo-env
       CARGO_TARGET_DIR: /cargo-target/lint-features
+      # The seeded proof below skips without clippy elsewhere; this lane owns
+      # the gate, so a missing tool is a failure here.
+      RELATE_REQUIRE_TOOLS: "1"
     volumes: *cargo-cache
     commands:
       - bash scripts/clippy-all-features.sh
+      # The gate's seeded proof: a scratch workspace with a lint behind a
+      # non-default feature must go red, the same without it green.
+      - make test-clippy-all-features
 
   test:
     runner: sonic-rust
@@ -545,6 +551,7 @@ stages:
     environment:
       <<: *cargo-env
       CARGO_TARGET_DIR: /cargo-target/wasm
+      RELATE_REQUIRE_TOOLS: "1"
     volumes: *cargo-cache
     commands:
       # ADR-0988: clippy for the target (it subsumes `cargo check`), the
@@ -555,6 +562,11 @@ stages:
         cargo clippy -p relate -p relate-executor -p relate-core -p relate-parser -p relate-storage --lib --target wasm32-unknown-unknown -- -D warnings \
           && cargo clippy -p relate-wasm --lib --tests --target wasm32-unknown-unknown -- -D warnings \
           || { printf '%s\n' '' '---- lint (wasm32 target) failed ----' 'Why it is a rule: ADR-0988: code behind cfg(target_arch = "wasm32") is never compiled by the host lint.' 'How to fix: fix the lint at the file named above; reproduce with the two commands in .sonic/ci.yml (rustup target add wasm32-unknown-unknown first). Never allow the lint to pass.' 'Escalate when: a lint that cannot be fixed is escalated to the human driver.' 'All gates: docs/testing/verification-gates.md' >&2; exit 1; }
+      # The gate's seeded proof (a scratch workspace with a wasm32-only lint
+      # must go red, the same without it green). This stage installs the
+      # wasm32 target, so RELATE_REQUIRE_TOOLS (environment above) makes a
+      # missing target a failure here instead of a skip.
+      - make test-clippy-wasm32
 
   npm-smoke:
     runner: sonic-polyglot
