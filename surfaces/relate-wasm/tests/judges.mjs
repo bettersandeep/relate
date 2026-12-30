@@ -1,5 +1,5 @@
-// The verdict logic of the wasm host-stack and dead-module tests (ADR-0982,
-// ADR-0990), kept apart from the child processes that need a built bundle so
+// The verdict logic of the wasm host-stack, dead-module and memory-flatness
+// tests (ADR-0982, ADR-0990, ADR-1062), kept apart from the child processes that need a built bundle so
 // a seeded fixture can prove each judge goes red (judges.test.mjs). Every
 // failure ends with the remediation block: why it is a rule, how to fix, who
 // decides (the shape of scripts/remediation.py, the shared helper).
@@ -17,6 +17,13 @@ export function remediation(gate, rule, fix, escalate) {
     "All gates: docs/testing/verification-gates.md",
   ].join("\n");
 }
+
+export const FLAT_BLOCK = remediation(
+  "wasm memory flatness",
+  "ADR-1062: a wasm call gives back what it took; linear memory only grows, in whole pages, so growth across rounds of the same work after a warm-up is memory a call kept",
+  "fix what the call retains (a handle `free` skips, a structure the call leaves behind); never widen the allowance (it is zero) or drop a case.",
+  "a leak you cannot fix is escalated to the human driver.",
+);
 
 export const LATCH_BLOCK = remediation(
   "wasm dead-module latch",
@@ -68,4 +75,19 @@ export function assertConstructBudget(name, { cap, pinned, clean, deepest }) {
   assert.ok(refusedByBudget(pastCap), `${name} at ${cap + 1}: ${pastCap}${HOST_STACK_BLOCK}`);
   const atDeepest = clean(deepest);
   assert.ok(refusedByBudget(atDeepest), `${name} at ${deepest}: ${atDeepest}${HOST_STACK_BLOCK}`);
+}
+
+/** Linear-memory bytes gained between the first and the last round. */
+export const growth = (readings) => readings[readings.length - 1] - readings[0];
+
+/** One line per case whose linear memory moved: `measured` maps a case name to its per-round readings. */
+export function flatnessFailures(measured) {
+  return Object.entries(measured)
+    .filter(([, readings]) => growth(readings) !== 0)
+    .map(([name, readings]) => `${name}: linear memory grew ${growth(readings)} B, readings ${JSON.stringify(readings)}`);
+}
+
+/** Every case's linear memory is flat across its rounds, or the failing cases are named with the block. */
+export function assertFlat(measured) {
+  assert.deepEqual(flatnessFailures(measured), [], `${flatnessFailures(measured).join("\n")}${FLAT_BLOCK}`);
 }

@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { assertFlat, growth } from "./judges.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const pkg = resolve(process.env.RELATE_WASM_PKG ?? join(repo, "surfaces/relate-wasm/pkg"));
@@ -44,8 +45,6 @@ function series(cycle) {
   return readings;
 }
 
-const growth = (readings) => readings[readings.length - 1] - readings[0];
-
 const CASES = {
   "open, query and free a database": () => {
     const d = new RelateDb();
@@ -59,7 +58,8 @@ const CASES = {
 };
 
 test("the judge reads a seeded leak red", () => {
-  // A database that is never freed keeps its store: linear memory must grow.
+  // A database that is never freed keeps its store: linear memory must grow,
+  // and the flatness judge must name the case that did it.
   const kept = [];
   const leaky = series(() => {
     const d = new RelateDb();
@@ -67,21 +67,18 @@ test("the judge reads a seeded leak red", () => {
     kept.push(d);
   });
   assert.ok(growth(leaky) > 0, "the seeded leak did not move linear memory: the judge is blind");
+  assert.throws(
+    () => assertFlat({ "a database that is never freed": leaky }),
+    (err) => String(err.message).includes("a database that is never freed: linear memory grew") && String(err.message).includes("---- wasm memory flatness failed ----"),
+  );
   for (const d of kept) d.free();
 });
 
 test("linear memory stays flat across rounds of the same work", () => {
-  const failures = [];
+  const measured = {};
   for (const [name, cycle] of Object.entries(CASES)) {
-    const readings = series(cycle);
-    const g = growth(readings);
-    console.log(`${name}: growth ${g} B over ${ROUNDS} rounds of ${CYCLES_PER_ROUND} cycles`);
-    if (g !== 0) failures.push(`${name}: linear memory grew ${g} B, readings ${JSON.stringify(readings)}`);
+    measured[name] = series(cycle);
+    console.log(`${name}: growth ${growth(measured[name])} B over ${ROUNDS} rounds of ${CYCLES_PER_ROUND} cycles`);
   }
-  assert.deepEqual(
-    failures,
-    [],
-    `${failures.join("\n")}\nA wasm call keeps memory after its work finished (ADR-1062). Fix what the call retains; ` +
-      "never widen the allowance or drop a case; a leak you cannot fix is escalated to the human driver.",
-  );
+  assertFlat(measured);
 });

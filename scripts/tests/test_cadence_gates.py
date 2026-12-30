@@ -105,7 +105,7 @@ class ManualRunSelectsLanes(unittest.TestCase):
 
     def test_the_input_offers_each_single_lane_job(self):
         options = workflow("background-cadences.yml")[ON_KEY]["workflow_dispatch"]["inputs"]["only"]["options"]
-        self.assertEqual(options, ["", "mutation", "corpus-candidates", "bug-corpus"])
+        self.assertEqual(options, ["", "mutation", "corpus-candidates", "bug-corpus", "wasm"])
 
     def test_only_corpus_candidates_runs_the_miner_and_nothing_else(self):
         ran = ran_for("workflow_dispatch", "corpus-candidates")
@@ -113,6 +113,9 @@ class ManualRunSelectsLanes(unittest.TestCase):
 
     def test_only_bug_corpus_runs_the_monthly_lane_and_nothing_else(self):
         self.assertEqual(ran_for("workflow_dispatch", "bug-corpus"), {"bug-corpus"})
+
+    def test_only_wasm_runs_the_full_wasm_lane_and_nothing_else(self):
+        self.assertEqual(ran_for("workflow_dispatch", "wasm"), {"wasm-full"})
 
     def test_only_mutation_runs_the_mutation_lane_and_its_verdict_alone(self):
         ran = ran_for("workflow_dispatch", "mutation")

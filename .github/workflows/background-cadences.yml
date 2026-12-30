@@ -43,15 +43,16 @@ on:
   # exercises every lane on a feature branch before merge. `only: mutation`
   # runs the weekly mutation lane alone (a full run is hours of runner time);
   # `only: corpus-candidates` runs the weekly bug-corpus miner alone;
-  # `only: bug-corpus` runs the monthly bug-corpus lane alone (about two hours).
+  # `only: bug-corpus` runs the monthly bug-corpus lane alone (about two hours);
+  # `only: wasm` runs the full wasm lane alone (about an hour).
   workflow_dispatch:
     inputs:
       only:
-        description: "Run one lane only: `mutation`, `corpus-candidates` or `bug-corpus`; empty runs every lane"
+        description: "Run one lane only: `mutation`, `corpus-candidates`, `bug-corpus` or `wasm`; empty runs every lane"
         required: false
         default: ""
         type: choice
-        options: ["", "mutation", "corpus-candidates", "bug-corpus"]
+        options: ["", "mutation", "corpus-candidates", "bug-corpus", "wasm"]
 
 # CI is not a user session: the CLI's anonymous usage metrics
 # (ADR-0079) are opted out on every relate spawn a lane of this
@@ -665,7 +666,7 @@ jobs:
   # the wasm32 cargo checks.
   wasm-full:
     name: WASM full (browser smokes + release bundle)
-    if: (github.event_name == 'workflow_dispatch' && inputs.only == '') || github.event.schedule == '17 */6 * * *'
+    if: (github.event_name == 'workflow_dispatch' && (inputs.only == '' || inputs.only == 'wasm')) || github.event.schedule == '17 */6 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 65
     # Checkout plus the wasm-toolchain release download the
