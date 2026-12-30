@@ -685,3 +685,116 @@ fn pattern_prop_param_rejects_non_storable_value() {
         "expected InvalidPropertyType, got {err}"
     );
 }
+
+#[test]
+fn physical_profile_narrates_scan_seek_filter_limit_and_constant_project() {
+    use std::cell::RefCell;
+
+    use crate::metrics::{ClauseMetricsRecord, PlanMetricsSink, StatementMemoRecord};
+
+    #[derive(Default)]
+    struct CaptureSink {
+        clauses: RefCell<Vec<ClauseMetricsRecord>>,
+        memos: RefCell<usize>,
+    }
+
+    impl PlanMetricsSink for CaptureSink {
+        fn record_clause(&self, record: ClauseMetricsRecord) {
+            self.clauses.borrow_mut().push(record);
+        }
+
+        fn record_statement_memos(&self, _record: StatementMemoRecord) {
+            *self.memos.borrow_mut() += 1;
+        }
+    }
+
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE RANGE INDEX user_id FOR (u:User) ON (u.id)").unwrap();
+    exec_autocommit(
+        &g,
+        "UNWIND range(1, 20) AS i CREATE (:User {id: i, name: 'u' + toString(i)})",
+    )
+    .unwrap();
+    let schema = g.schema_snapshot();
+    let pin = g.pin_now().unwrap();
+    let empty = BTreeMap::new();
+
+    let run_profiled = |q: &str| -> (crate::exec::QueryResult, Vec<ClauseMetricsRecord>) {
+        let lp = plan_query(q);
+        let phys = try_compile_physical(&lp, &g, &schema).expect("must lower to physical plan");
+        let sink = CaptureSink::default();
+        let res = execute_read_at(&ReadAdmission {
+            graph: &g,
+            snapshot_ts: pin.ts(),
+            schema: &schema,
+            request: ExecRequest {
+                plan: &lp,
+                params: &empty,
+                query_text: q,
+                principal: None,
+                batch_commit: None,
+                plan_metrics: Some(&sink),
+                tx_registry: None,
+                query_progress: None,
+                physical: Some(&phys),
+            },
+            cancel: None,
+            ontology_document: None,
+        })
+        .unwrap();
+        assert_eq!(*sink.memos.borrow(), 1);
+        (res, sink.clauses.into_inner())
+    };
+
+    // 1. Indexed point seek: narrates MATCH (clause 0) with served_by + real node_reads
+    // and RETURN (clause 1) with output rows + memory_bytes.
+    let (res_seek, recs_seek) = run_profiled("MATCH (u:User {id: 7}) RETURN u.name");
+    assert_eq!(res_seek.rows.len(), 1);
+    assert_eq!(recs_seek.len(), 2);
+    assert_eq!(
+        (recs_seek[0].stage, recs_seek[0].part, recs_seek[0].clause),
+        (1, 0, 0)
+    );
+    assert_eq!(recs_seek[0].rows, Some(1));
+    assert!(recs_seek[0].reads.node_reads >= 1);
+    assert!(recs_seek[0].reads.node_reads <= 2);
+    assert_eq!(recs_seek[0].served_by, vec![":User(id)".to_string()]);
+    assert_eq!(
+        (recs_seek[1].stage, recs_seek[1].part, recs_seek[1].clause),
+        (1, 0, 1)
+    );
+    assert_eq!(recs_seek[1].rows, Some(1));
+    assert!(recs_seek[1].memory_bytes > 0);
+
+    // 2. Filtered scan with LIMIT: early-stops and records exact touched node_reads.
+    let (res_scan, recs_scan) =
+        run_profiled("MATCH (u:User) WHERE u.id > 5 RETURN u.id SKIP 1 LIMIT 3");
+    assert_eq!(res_scan.rows.len(), 3);
+    assert_eq!(recs_scan.len(), 2);
+    assert_eq!(recs_scan[0].rows, Some(4));
+    assert!(recs_scan[0].reads.node_reads >= 4);
+    assert!(recs_scan[0].reads.node_reads < 20);
+    assert_eq!(recs_scan[1].rows, Some(3));
+
+    // 2b. Unfiltered scan with LIMIT 2 charges only 2 node_reads, not a full chunk.
+    let (res_lim, recs_lim) = run_profiled("MATCH (u:User) RETURN u.id LIMIT 2");
+    assert_eq!(res_lim.rows.len(), 2);
+    assert_eq!(recs_lim[0].rows, Some(2));
+    assert_eq!(recs_lim[0].reads.node_reads, 2);
+    assert_eq!(recs_lim[1].rows, Some(2));
+
+    // 3. Bare ConstantProject RETURN: single clause (1, 0, 0).
+    let (res_const, recs_const) = run_profiled("RETURN 42 AS x");
+    assert_eq!(res_const.rows.len(), 1);
+    assert_eq!(recs_const.len(), 1);
+    assert_eq!(
+        (
+            recs_const[0].stage,
+            recs_const[0].part,
+            recs_const[0].clause
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(recs_const[0].rows, Some(1));
+    assert!(recs_const[0].memory_bytes > 0);
+}

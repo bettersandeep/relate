@@ -98,7 +98,7 @@ mod match_arm;
 // public types re-exported below (one public path).
 mod plan_grade;
 mod profile_chain;
-mod profile_tick;
+pub(crate) mod profile_tick;
 mod read;
 // Composable HashJoin and SemiMasker SIP (subsuming hub_join).
 pub(crate) mod join;

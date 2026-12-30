@@ -7,5 +7,5 @@ mod plan;
 mod tests;
 
 pub use compile::try_compile_physical;
-pub(crate) use exec::execute_physical_read;
+pub(crate) use exec::{execute_physical_read, PhysicalTerminal};
 pub use plan::PhysicalPlan;

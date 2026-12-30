@@ -211,6 +211,10 @@ impl PhysicalOp {
 pub struct PhysicalPlan {
     pub columns: Arc<[String]>,
     pub(crate) root: PhysicalOp,
+    /// Clause index of the terminal `RETURN` inside the compiled single part
+    /// (`0` for `[RETURN]`, `1` for `[MATCH, RETURN]`), stamped at compile time
+    /// for `PROFILE` narration.
+    pub(crate) return_clause: usize,
     /// Parameters referenced inside inline node pattern property maps
     /// (`MATCH (n:L {p: $x})`) that must satisfy [`crate::props::check_property_value`]
     /// at execution entry (LABS-668).

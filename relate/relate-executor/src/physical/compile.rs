@@ -92,6 +92,7 @@ fn compile_case_a(ret: &Clause) -> Option<PhysicalPlan> {
     Some(PhysicalPlan {
         columns: columns.into(),
         root,
+        return_clause: 0,
         pattern_prop_params: Box::new([]),
     })
 }
@@ -228,6 +229,7 @@ fn compile_case_b(
     Some(PhysicalPlan {
         columns: columns.into(),
         root,
+        return_clause: 1,
         pattern_prop_params: pattern_prop_params.into_boxed_slice(),
     })
 }

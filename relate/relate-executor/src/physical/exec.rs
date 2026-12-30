@@ -2,80 +2,122 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::{Error, QueryClockGuard, Result, Value};
+use relate_core::{Error, Result, Value};
 
 use super::plan::{PhysicalOp, PhysicalPlan, SlotValue};
 use crate::consumer::{BatchFlow, SinkStep, StreamSink, BATCH_ROWS};
 use crate::ctx::ExecCtx;
-use crate::eval::MembershipIndexGuard;
+use crate::exec::profile_tick::{profile_tick, record_fused_clauses};
 use crate::exec::QueryResult;
 use crate::graph::QueryStats;
+use crate::metrics::{PlanMetricsSink, PlanMetricsSite};
 use crate::overlay::ExecGraph;
 
-/// Execute a read-only physical plan over `view`.
+/// Exclusive terminal mode for physical-plan read execution.
+pub(crate) enum PhysicalTerminal<'a, 'b> {
+    Materialize,
+    Stream(&'a mut StreamSink<'b>),
+    Profile(&'a dyn PlanMetricsSink),
+}
+
+fn values_logical_bytes(rows: &[Vec<Value>]) -> u64 {
+    rows.iter()
+        .flat_map(|row| row.iter())
+        .fold(0u64, |acc, v| acc.saturating_add(v.logical_bytes()))
+}
+
+/// Execute a read-only physical plan over `view` (inside the caller's
+/// `begin_statement_entry` / `finish_statement` boundary).
 pub(crate) fn execute_physical_read(
     view: &ExecGraph<'_>,
     plan: &PhysicalPlan,
     params: &BTreeMap<String, Value>,
-    sink: Option<&mut StreamSink<'_>>,
+    terminal: PhysicalTerminal<'_, '_>,
 ) -> Result<QueryResult> {
     debug_assert!(view.has_no_pending_writes());
-    view.check_cancelled()?;
     for name in plan.pattern_prop_params.iter() {
         let val = params
             .get(name.as_ref())
             .ok_or_else(|| Error::parameters_missing([name.as_ref()]))?;
         crate::props::check_property_value(val)?;
     }
-    let _clock = QueryClockGuard::within(view.transaction_clock());
-    let _membership_index = MembershipIndexGuard::enter();
 
-    if let Some(sink) = sink {
-        let flush_at = sink.flush_threshold();
-        let mut columns_sent = false;
-        let mut batch = Vec::new();
-        let mut on_row = |row: Vec<Value>| -> Result<BatchFlow> {
-            batch.push(row);
-            if batch.len() >= flush_at {
+    match terminal {
+        PhysicalTerminal::Stream(sink) => {
+            let flush_at = sink.flush_threshold();
+            let mut columns_sent = false;
+            let mut batch = Vec::new();
+            let mut matched_rows = 0u64;
+            let mut on_row = |row: Vec<Value>| -> Result<BatchFlow> {
+                batch.push(row);
+                if batch.len() >= flush_at {
+                    view.check_cancelled()?;
+                    let chunk = std::mem::take(&mut batch);
+                    view.check_result_expansion(&chunk)?;
+                    if !columns_sent {
+                        sink.columns(&plan.columns)?;
+                        columns_sent = true;
+                    }
+                    match sink.batch_step(chunk)? {
+                        SinkStep::Continue => {}
+                        SinkStep::CapReached => return Ok(BatchFlow::Stop),
+                        SinkStep::Cancelled => return Err(Error::cancelled()),
+                    }
+                }
+                Ok(BatchFlow::Continue)
+            };
+            emit_rows(&plan.root, view, params, &mut on_row, &mut matched_rows)?;
+            if !columns_sent {
+                sink.columns(&plan.columns)?;
+            }
+            if !batch.is_empty() {
                 view.check_cancelled()?;
-                let chunk = std::mem::take(&mut batch);
-                view.check_result_expansion(&chunk)?;
-                if !columns_sent {
-                    sink.columns(&plan.columns)?;
-                    columns_sent = true;
-                }
-                match sink.batch_step(chunk)? {
-                    SinkStep::Continue => {}
-                    SinkStep::CapReached => return Ok(BatchFlow::Stop),
-                    SinkStep::Cancelled => return Err(Error::cancelled()),
+                view.check_result_expansion(&batch)?;
+                if matches!(sink.batch_step(batch)?, SinkStep::Cancelled) {
+                    return Err(Error::cancelled());
                 }
             }
-            Ok(BatchFlow::Continue)
-        };
-        emit_rows(&plan.root, view, params, &mut on_row)?;
-        if !columns_sent {
-            sink.columns(&plan.columns)?;
+            Ok(QueryResult::new(
+                plan.columns.to_vec(),
+                Vec::new(),
+                QueryStats::default(),
+            ))
         }
-        if !batch.is_empty() {
-            view.check_cancelled()?;
-            view.check_result_expansion(&batch)?;
-            if matches!(sink.batch_step(batch)?, SinkStep::Cancelled) {
-                return Err(Error::cancelled());
+        PhysicalTerminal::Materialize | PhysicalTerminal::Profile(_) => {
+            let profiling = match terminal {
+                PhysicalTerminal::Profile(sink) => {
+                    let site = PlanMetricsSite::at(sink, 1, 0);
+                    Some((site, profile_tick(view, site)))
+                }
+                PhysicalTerminal::Materialize | PhysicalTerminal::Stream(_) => None,
+            };
+            let mut matched_rows = 0u64;
+            let mut rows = Vec::new();
+            let mut retained = view.retain_bytes(0)?;
+            let mut on_row = |row: Vec<Value>| -> Result<BatchFlow> {
+                retained.add_row(view, &row)?;
+                rows.push(row);
+                Ok(BatchFlow::Continue)
+            };
+            emit_rows(&plan.root, view, params, &mut on_row, &mut matched_rows)?;
+            if let Some((site, tick)) = profiling {
+                let out_rows = rows.len() as u64;
+                let mem = values_logical_bytes(&rows);
+                if plan.return_clause > 0 {
+                    tick.record_values(0, matched_rows, 0);
+                    record_fused_clauses(site, 1, plan.return_clause, Some(out_rows), mem);
+                } else {
+                    tick.record_values(0, out_rows, mem);
+                }
+                site.sink
+                    .record_statement_memos(view.construct_memo_record());
             }
+            Ok(QueryResult::new(
+                plan.columns.to_vec(),
+                rows,
+                QueryStats::default(),
+            ))
         }
-        let result = QueryResult::new(plan.columns.to_vec(), Vec::new(), QueryStats::default());
-        crate::exec::finish_statement(result, view, false)
-    } else {
-        let mut rows = Vec::new();
-        let mut retained = view.retain_bytes(0)?;
-        let mut on_row = |row: Vec<Value>| -> Result<BatchFlow> {
-            retained.add_row(view, &row)?;
-            rows.push(row);
-            Ok(BatchFlow::Continue)
-        };
-        emit_rows(&plan.root, view, params, &mut on_row)?;
-        let result = QueryResult::new(plan.columns.to_vec(), rows, QueryStats::default());
-        crate::exec::finish_statement(result, view, false)
     }
 }
 
@@ -84,6 +126,7 @@ fn emit_rows(
     view: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
     on_row: &mut dyn FnMut(Vec<Value>) -> Result<BatchFlow>,
+    matched_rows: &mut u64,
 ) -> Result<BatchFlow> {
     match op {
         PhysicalOp::ConstantProject { items } => {
@@ -101,6 +144,7 @@ fn emit_rows(
             const STACK_SLOTS: usize = 8;
             let count = *slot_count as usize;
             let mut on_slot = |f: &[SlotValue]| -> Result<BatchFlow> {
+                *matched_rows = matched_rows.saturating_add(1);
                 let mut row = Vec::with_capacity(items.len());
                 for item in items.iter() {
                     row.push(item.eval(view, params, f)?);
@@ -133,7 +177,7 @@ fn emit_rows(
                 }
                 Ok(flow)
             };
-            emit_rows(input, view, params, &mut on_inner)
+            emit_rows(input, view, params, &mut on_inner, matched_rows)
         }
         _ => Err(Error::internal(
             "physical execution expects root operator producing rows",
@@ -163,12 +207,14 @@ fn emit_slots(
                 return Ok(BatchFlow::Continue);
             }
             debug_assert!(view.has_no_pending_writes());
-            let node_ids = view.base().lookup_single_prop_at(
-                label.as_ref(),
-                key.as_ref(),
-                &val,
-                view.snapshot_ts(),
-            );
+            let node_ids = crate::ctx::phase_seek(|| {
+                Ok(view.base().lookup_single_prop_at(
+                    label.as_ref(),
+                    key.as_ref(),
+                    &val,
+                    view.snapshot_ts(),
+                ))
+            })?;
             for id in node_ids {
                 view.cancel_tick()?;
                 frame[*out_slot as usize] = SlotValue::Node(id);
@@ -213,15 +259,20 @@ fn scan_nodes(
     use std::ops::ControlFlow;
     let mut flow = BatchFlow::Continue;
     let mut emit_chunk = |chunk: &[relate_core::NodeId]| -> Result<ControlFlow<()>> {
-        crate::ctx::count_node_reads(chunk.len() as u64);
+        let mut touched = 0u64;
         for &id in chunk {
+            touched += 1;
             frame[out_slot as usize] = SlotValue::Node(id);
             if matches!(on_slot(frame)?, BatchFlow::Stop) {
                 flow = BatchFlow::Stop;
-                return Ok(ControlFlow::Break(()));
+                break;
             }
         }
-        Ok(ControlFlow::Continue(()))
+        crate::ctx::count_node_reads(touched);
+        Ok(match flow {
+            BatchFlow::Continue => ControlFlow::Continue(()),
+            BatchFlow::Stop => ControlFlow::Break(()),
+        })
     };
     match label {
         Some(lbl) => {
