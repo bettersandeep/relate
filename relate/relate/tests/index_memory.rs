@@ -297,7 +297,14 @@ fn churn_series(kind: Kind) -> Vec<i64> {
 }
 
 fn drop_create_series(kind: Kind) -> Vec<i64> {
-    let db = Database::open(":memory:").unwrap();
+    // Open on a tempdir rather than `:memory:`: `:memory:` keeps its WAL in a
+    // `MemoryVfs` `Vec<u8>` on the heap until ADR-1013's auto-checkpoint cap,
+    // so kinds whose `load(SMALL)` just crossed that cap start with an empty
+    // WAL buffer whose normal doubling looks like a per-cycle index leak.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let uri = relate_test_support::uri(&path).to_string();
+    let db = Database::open(&uri).unwrap();
     let mut c = db.connect().unwrap();
     run(&mut c, &kind.load(SMALL));
     sample(DROP_CREATE_ROUNDS, |_| {
@@ -325,12 +332,6 @@ fn reopen_series(kind: Kind) -> Vec<i64> {
     })
 }
 
-/// Kinds whose drop/create series is known to keep memory every cycle (a
-/// relationship range index and a vector index each keep a little per cycle,
-/// ticketed as REL8-4486). The list only shrinks: a listed kind that reads flat fails the
-/// run until it is removed here, and an unlisted kind that grows fails it.
-const KNOWN_DROP_CREATE_LEAK: [Kind; 2] = [RangeRel, Vector];
-
 const FIX: &str = "Fix: find what the index keeps after DROP INDEX, a rewrite or a close (an entry map, a cache, a handle) and release it; a real per-entry saving lowers `Kind::baseline` in index_memory.rs in the same change. Escalate to the human driver before raising a budget or a baseline: it only goes down (ADR-1062).";
 
 #[test]
@@ -344,22 +345,13 @@ fn indexes_stay_bounded_and_flat() {
         if let Err(e) = judge_cost(cost, baseline) {
             failures.push(format!("{kind:?} cost: {e}"));
         }
-        for (name, series, may_leak) in [
-            ("churn", churn_series(kind), false),
-            (
-                "drop/create",
-                drop_create_series(kind),
-                KNOWN_DROP_CREATE_LEAK.contains(&kind),
-            ),
-            ("reopen", reopen_series(kind), false),
+        for (name, series) in [
+            ("churn", churn_series(kind)),
+            ("drop/create", drop_create_series(kind)),
+            ("reopen", reopen_series(kind)),
         ] {
-            let known = may_leak;
-            match (flat(&series, FLAT_BUDGET), known) {
-                (Err(e), false) => failures.push(format!("{kind:?} {name}: {e}")),
-                (Ok(()), true) => failures.push(format!(
-                    "{kind:?} {name} no longer leaks: remove it from KNOWN_DROP_CREATE_LEAK"
-                )),
-                (Ok(()), false) | (Err(_), true) => {}
+            if let Err(e) = flat(&series, FLAT_BUDGET) {
+                failures.push(format!("{kind:?} {name}: {e}"));
             }
             table.push(format!("{kind:?} {name}: growth {} B", growth(&series)));
         }
