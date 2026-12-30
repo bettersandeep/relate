@@ -8,7 +8,7 @@
 use crate::exec::test_support::{exec_autocommit, exec_cypher, metered_peak, try_exec_cypher};
 use crate::graph::Graph;
 use crate::test_support::{assert_pool_refusal, capped_ledger};
-use relate_core::tokens::{workspace_meter, LedgerGuard};
+use relate_core::tokens::{with_installed_ledger, workspace_meter};
 
 fn chain(n: i64) -> Graph {
     let g = Graph::default();
@@ -80,19 +80,18 @@ fn assert_unbounded_walk_refused(statement: &str) {
     let g = chain(100);
     let cap = 4096;
     let mut ledger = capped_ledger(cap);
-    let guard = LedgerGuard::install(&mut ledger);
+    with_installed_ledger(&mut ledger, || {
+        let err = try_exec_cypher(&g, statement)
+            .err()
+            .expect("expected workspace limit refusal");
+        assert_pool_refusal(err);
 
-    let err = try_exec_cypher(&g, statement)
-        .err()
-        .expect("expected workspace limit refusal");
-    assert_pool_refusal(err);
-
-    let (current, _, _) = workspace_meter().expect("a ledger is installed");
-    assert_eq!(
-        current, 0,
-        "workspace charge must be cleanly released after refusal"
-    );
-    drop(guard);
+        let (current, _, _) = workspace_meter().expect("a ledger is installed");
+        assert_eq!(
+            current, 0,
+            "workspace charge must be cleanly released after refusal"
+        );
+    });
 }
 
 #[test]

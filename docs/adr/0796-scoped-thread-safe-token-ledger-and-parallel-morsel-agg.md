@@ -88,3 +88,13 @@ scoped `TokenLedger` and parallel `MorselAgg` execution:
   `mem::forget` on worker threads, and worker panics release held
   `WorkspaceCharge` reservations cleanly on unwind.
 - `DISTINCT` and `collect(...)` aggregations remain serial and deterministic.
+
+## Later references
+
+- The coordinator-side guard this decision names, `LedgerGuard`, is replaced
+  by the closure-scoped `with_installed_ledger` (and `with_optional_ledger`)
+  in `relate-core`: the guard value could be forgotten or dropped out of
+  order in safe code and leave the thread-local slot pointing at a freed
+  ledger. The requirement on `with_active_ledger_scope` is unchanged: the
+  installed scope must outlive the closure. `WorkerLedgerRef`,
+  `with_active_ledger_scope` and `with_worker_ledger` are as decided.

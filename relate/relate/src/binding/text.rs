@@ -2,7 +2,9 @@
 //! `String` with the same bytes as the value form, rows encoded one at a
 //! time and the text charged to the statement's workspace ledger as it grows.
 
-use relate_core::tokens::{charged_growth_target, GrowthRefused, LedgerGuard, WorkspaceCharge};
+use relate_core::tokens::{
+    charged_growth_target, with_optional_ledger, GrowthRefused, WorkspaceCharge,
+};
 use relate_model::wire::{self, StreamedResponseEnvelope};
 
 use super::{
@@ -73,24 +75,25 @@ pub fn run_script_wire_text(
     params_json: Option<&str>,
 ) -> Vec<String> {
     // The script's accumulated texts are workspace too: a script's total is
-    // bounded by the limit, not each text alone. The guard is declared before
-    // the charge, which drops first, so the release lands on this ledger.
+    // bounded by the limit, not each text alone. The charge lives inside the
+    // installed scope and drops first, so the release lands on this ledger.
     let mut ledger = match conn.reserve_floor_ledger() {
         Ok(ledger) => ledger,
         Err(e) => return vec![located_error_envelope(&e).to_string()],
     };
-    let _installed = ledger.as_mut().map(LedgerGuard::install);
-    let mut charge = WorkspaceCharge::empty();
-    run_script(conn, script, params_json, |result| {
-        let (text, failed) = statement_envelope_outcome(result);
-        // Charged at the capacity the text holds, the one measure the
-        // statement's own text charge uses.
-        match charge.grow(text.capacity() as u64) {
-            Ok(()) => (text, failed),
-            Err(e) => (located_error_envelope(&e).to_string(), true),
-        }
+    with_optional_ledger(ledger.as_mut(), || {
+        let mut charge = WorkspaceCharge::empty();
+        run_script(conn, script, params_json, |result| {
+            let (text, failed) = statement_envelope_outcome(result);
+            // Charged at the capacity the text holds, the one measure the
+            // statement's own text charge uses.
+            match charge.grow(text.capacity() as u64) {
+                Ok(()) => (text, failed),
+                Err(e) => (located_error_envelope(&e).to_string(), true),
+            }
+        })
+        .unwrap_or_else(|refusal| vec![refusal.to_string()])
     })
-    .unwrap_or_else(|refusal| vec![refusal.to_string()])
 }
 
 /// The charge a streamed text extends before each growth of its buffer,
@@ -134,27 +137,28 @@ impl ChargedText {
 /// (`concurrent-logical-workspace-limit`) lands before the memory is taken.
 pub fn query_result_to_wire_text(mut result: QueryResult) -> crate::Result<String> {
     let mut ledger = result._retained_ledger.take();
-    // The charge is declared after the guard and drops first.
-    let _installed = ledger.as_deref_mut().map(LedgerGuard::install);
-    let mut growth = ChargedText {
-        charge: WorkspaceCharge::empty(),
-    };
-    let result = &result;
-    let head: StreamedResponseEnvelope<'_> = envelope_head(result)?;
-    let mut out = String::new();
-    wire::write_response_envelope(&mut out, head, |out| {
-        let reported = wire::reported_row_count(&result.header.columns, &result.rows);
-        for index in 0..reported {
-            let row = query_result_row_to_cypher(result, index);
-            let json = wire::row_to_wire_json(&result.header.columns, &row).to_string();
-            // The row and, past the first, its comma.
-            growth.ensure(out, out.len() + 1 + json.len())?;
-            if index > 0 {
-                out.push(',');
+    // The charge lives inside the installed scope and drops first.
+    with_optional_ledger(ledger.as_deref_mut(), || {
+        let mut growth = ChargedText {
+            charge: WorkspaceCharge::empty(),
+        };
+        let result = &result;
+        let head: StreamedResponseEnvelope<'_> = envelope_head(result)?;
+        let mut out = String::new();
+        wire::write_response_envelope(&mut out, head, |out| {
+            let reported = wire::reported_row_count(&result.header.columns, &result.rows);
+            for index in 0..reported {
+                let row = query_result_row_to_cypher(result, index);
+                let json = wire::row_to_wire_json(&result.header.columns, &row).to_string();
+                // The row and, past the first, its comma.
+                growth.ensure(out, out.len() + 1 + json.len())?;
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json);
             }
-            out.push_str(&json);
-        }
-        Ok::<(), Error>(())
-    })?;
-    Ok(out)
+            Ok::<(), Error>(())
+        })?;
+        Ok(out)
+    })
 }

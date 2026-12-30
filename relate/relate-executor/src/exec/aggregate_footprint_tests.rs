@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger};
+use relate_core::tokens::{with_installed_ledger, workspace_meter, TokenLedger};
 use relate_core::Value;
 use relate_ir::{Expr, Projection};
 
@@ -329,41 +329,42 @@ fn a_collect_reserves_its_operands_on_the_workspace_ledger() {
     let pool = Arc::new(PeakPoolDouble::new(u64::MAX / 4));
     assert!(relate_core::tokens::PeakPool::try_grow(pool.as_ref(), 1));
     let mut ledger = TokenLedger::new(u64::MAX / 4, 1, pool);
-    let _guard = LedgerGuard::install(&mut ledger);
-    let items = [item(
-        Expr::Function {
-            name: "collect".into(),
-            distinct: false,
-            args: vec![Expr::Variable("x".into())],
-        },
-        "xs",
-    )];
-    let order = OrderKeys::new(&graph, &[], &items, KeyScope::ImplicitAggregate);
-    let params = BTreeMap::new();
-    let mut aggregation = Aggregation::open(
-        &graph,
-        &[],
-        &items,
-        &relate_ir::GroupBy::Infer,
-        &params,
-        GroupSubclauses::bare(&order),
-    )
-    .expect("opened");
-    let opened = workspace_meter().expect("ledger installed").0;
-    let payload = "p".repeat(64);
-    let rows = 16u64;
-    for i in 0..rows {
-        let mut row = Row::new();
-        row.insert("x".into(), Value::String(format!("{payload}{i}").into()));
-        aggregation.offer(&graph, row).expect("offered");
-    }
-    let current = workspace_meter().expect("ledger installed").0;
-    assert!(
-        current >= opened + rows * payload.len() as u64,
-        "collect reserved {current} bytes after an open of {opened}, under {} of payload",
-        rows * payload.len() as u64
-    );
-    assert_eq!(current, aggregation.billed_bytes());
-    drop(aggregation);
-    assert_eq!(workspace_meter().expect("ledger installed").0, 0);
+    with_installed_ledger(&mut ledger, || {
+        let items = [item(
+            Expr::Function {
+                name: "collect".into(),
+                distinct: false,
+                args: vec![Expr::Variable("x".into())],
+            },
+            "xs",
+        )];
+        let order = OrderKeys::new(&graph, &[], &items, KeyScope::ImplicitAggregate);
+        let params = BTreeMap::new();
+        let mut aggregation = Aggregation::open(
+            &graph,
+            &[],
+            &items,
+            &relate_ir::GroupBy::Infer,
+            &params,
+            GroupSubclauses::bare(&order),
+        )
+        .expect("opened");
+        let opened = workspace_meter().expect("ledger installed").0;
+        let payload = "p".repeat(64);
+        let rows = 16u64;
+        for i in 0..rows {
+            let mut row = Row::new();
+            row.insert("x".into(), Value::String(format!("{payload}{i}").into()));
+            aggregation.offer(&graph, row).expect("offered");
+        }
+        let current = workspace_meter().expect("ledger installed").0;
+        assert!(
+            current >= opened + rows * payload.len() as u64,
+            "collect reserved {current} bytes after an open of {opened}, under {} of payload",
+            rows * payload.len() as u64
+        );
+        assert_eq!(current, aggregation.billed_bytes());
+        drop(aggregation);
+        assert_eq!(workspace_meter().expect("ledger installed").0, 0);
+    });
 }

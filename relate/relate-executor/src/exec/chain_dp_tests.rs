@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger, CHARGE_QUANTUM_BYTES};
+use relate_core::tokens::{
+    with_installed_ledger, workspace_meter, TokenLedger, CHARGE_QUANTUM_BYTES,
+};
 use relate_core::{with_query_threads, CancelToken, Error, Value};
 use relate_front::parse_and_lower;
 use relate_ir::{Clause, MatchMode};
@@ -509,42 +511,44 @@ fn u64_weight_overflow_declines_cleanly_without_leaking() {
     let before = chain_dp_engagements();
 
     {
-        let _guard = LedgerGuard::install(&mut ledger);
-        let view = ExecGraph::read(&graph);
-        let fold_ctx = FoldCtx {
-            graph: &view,
-            rows: &entering,
-            clauses,
-            params: &params,
-            patterns,
-            where_clause: where_clause.as_ref(),
-            match_mode: MatchMode::RepeatableElements,
-            tail,
-            value_scope: crate::eval::ValueScope::none(),
-        };
-        let entry = CountEntry::open_any_mode(&fold_ctx).expect("count entry");
-        let contract = entry.chain().expect("chain contract");
-        let exec = entry.exec_ctx();
+        with_installed_ledger(&mut ledger, || {
+            let view = ExecGraph::read(&graph);
+            let fold_ctx = FoldCtx {
+                graph: &view,
+                rows: &entering,
+                clauses,
+                params: &params,
+                patterns,
+                where_clause: where_clause.as_ref(),
+                match_mode: MatchMode::RepeatableElements,
+                tail,
+                value_scope: crate::eval::ValueScope::none(),
+            };
+            let entry = CountEntry::open_any_mode(&fold_ctx).expect("count entry");
+            let contract = entry.chain().expect("chain contract");
+            let exec = entry.exec_ctx();
 
-        let serial = with_query_threads(1, || {
-            try_chain_dp_count(exec, &entry, &contract, MatchMode::RepeatableElements).unwrap()
-        });
-        assert_eq!(
-            serial, None,
-            "serial DP must decline cleanly on u64 overflow"
-        );
-        assert_eq!(workspace_meter().unwrap().0, 0);
-
-        let parallel = with_min_parallel_work_units(1, || {
-            with_query_threads(4, || {
+            let serial = with_query_threads(1, || {
                 try_chain_dp_count(exec, &entry, &contract, MatchMode::RepeatableElements).unwrap()
-            })
+            });
+            assert_eq!(
+                serial, None,
+                "serial DP must decline cleanly on u64 overflow"
+            );
+            assert_eq!(workspace_meter().unwrap().0, 0);
+
+            let parallel = with_min_parallel_work_units(1, || {
+                with_query_threads(4, || {
+                    try_chain_dp_count(exec, &entry, &contract, MatchMode::RepeatableElements)
+                        .unwrap()
+                })
+            });
+            assert_eq!(
+                parallel, None,
+                "parallel DP must decline cleanly on u64 overflow"
+            );
+            assert_eq!(workspace_meter().unwrap().0, 0);
         });
-        assert_eq!(
-            parallel, None,
-            "parallel DP must decline cleanly on u64 overflow"
-        );
-        assert_eq!(workspace_meter().unwrap().0, 0);
     }
 
     assert_eq!(chain_dp_engagements(), before);
@@ -600,13 +604,14 @@ fn tight_token_ledger_declines_dp_and_falls_back_to_streaming_with_zero_leaks() 
     let mut ledger = TokenLedger::new(cap, 0, pool.clone());
     let before = chain_dp_engagements();
     {
-        let _guard = LedgerGuard::install(&mut ledger);
-        let view = ExecGraph::read(&graph);
-        let res =
-            with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
-                .unwrap();
-        assert_eq!(res.rows, expected.rows);
-        assert_eq!(workspace_meter().unwrap().0, 0);
+        with_installed_ledger(&mut ledger, || {
+            let view = ExecGraph::read(&graph);
+            let res =
+                with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
+                    .unwrap();
+            assert_eq!(res.rows, expected.rows);
+            assert_eq!(workspace_meter().unwrap().0, 0);
+        });
     }
     assert_eq!(
         chain_dp_engagements(),

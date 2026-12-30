@@ -194,14 +194,16 @@ fn a_match_after_a_write_clause_sees_every_node() {
 #[test]
 fn a_reader_over_a_stream_with_no_pending_writes_still_streams() {
     let mut ledger = batches_ledger(6, 1);
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let g = Graph::default();
-    let result = exec_autocommit(
-        &g,
-        &format!("UNWIND range(1, {STREAMED_ROWS}) AS i MERGE (:M {{i: 0}}) RETURN count(*) AS c"),
-    )
-    .unwrap();
-    drop(guard);
+    let result = relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let g = Graph::default();
+        exec_autocommit(
+            &g,
+            &format!(
+                "UNWIND range(1, {STREAMED_ROWS}) AS i MERGE (:M {{i: 0}}) RETURN count(*) AS c"
+            ),
+        )
+        .unwrap()
+    });
     assert_eq!(count_of(&result), STREAMED_ROWS as i64);
 }
 
@@ -215,18 +217,18 @@ fn a_reader_over_a_stream_with_no_pending_writes_still_streams() {
 #[test]
 fn a_reader_over_pending_writes_refuses_past_the_pool() {
     let mut ledger = batches_ledger(10, 1);
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let g = Graph::default();
-    let error = exec_autocommit(
-        &g,
-        &format!(
-            "UNWIND range(1, {STREAMED_ROWS}) AS x MERGE (:M {{x: 0}}) \
+    let error = relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let g = Graph::default();
+        exec_autocommit(
+            &g,
+            &format!(
+                "UNWIND range(1, {STREAMED_ROWS}) AS x MERGE (:M {{x: 0}}) \
              MERGE (:M2 {{y: 0}}) RETURN count(*) AS c"
-        ),
-    )
-    .err()
-    .expect("the eager drain must refuse past the pool");
-    drop(guard);
+            ),
+        )
+        .err()
+        .expect("the eager drain must refuse past the pool")
+    });
     assert_pool_refusal(error);
 }
 
@@ -404,9 +406,9 @@ fn writes_of_disjoint_names_keep_streaming() {
     ] {
         let g = one_t();
         let mut ledger = batches_ledger(10, 1);
-        let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-        let result = exec_autocommit(&g, &statement);
-        drop(guard);
+        let result = relate_core::tokens::with_installed_ledger(&mut ledger, || {
+            exec_autocommit(&g, &statement)
+        });
         let result = result.unwrap_or_else(|error| panic!("{statement}: {error}"));
         assert_eq!(count_of(&result), STREAMED_ROWS as i64, "{statement}");
     }
@@ -418,17 +420,17 @@ fn writes_of_disjoint_names_keep_streaming() {
 fn a_conflicting_write_refuses_past_the_pool() {
     let g = Graph::default();
     let mut ledger = batches_ledger(10, 1);
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let error = exec_autocommit(
-        &g,
-        &format!(
-            "UNWIND range(1, {STREAMED_ROWS}) AS i MERGE (n:P {{id: 0}}) \
+    let error = relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        exec_autocommit(
+            &g,
+            &format!(
+                "UNWIND range(1, {STREAMED_ROWS}) AS i MERGE (n:P {{id: 0}}) \
              SET n.id = null RETURN count(*) AS c"
-        ),
-    )
-    .err()
-    .expect("the eager drain must refuse past the pool");
-    drop(guard);
+            ),
+        )
+        .err()
+        .expect("the eager drain must refuse past the pool")
+    });
     assert_pool_refusal(error);
 }
 

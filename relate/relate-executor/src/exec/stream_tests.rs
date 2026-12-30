@@ -34,33 +34,33 @@ fn the_write_barrier_holds_one_batch_not_the_whole_input() {
     let batches = 4;
     let rows: Vec<Row> = (0..batches * BATCH_ROWS).map(|_| Row::new()).collect();
     let mut ledger = crate::test_support::roomy_ledger();
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let stream = RowStream::held(rows);
-    let mut widths = Vec::new();
-    let mut out = stream.write_barrier(
-        |batch| {
-            widths.push(batch.len());
-            Ok(batch)
-        },
-        None,
-    );
-    let mut emitted = 0usize;
-    while let Some(batch) = out.next_batch().expect("the held stream is infallible") {
-        emitted += batch.into_vec().len();
-    }
-    drop(out);
-    assert_eq!(widths, vec![BATCH_ROWS; batches]);
-    assert_eq!(emitted, batches * BATCH_ROWS);
-    let one_batch = crate::workspace::retained_rows_bytes(BATCH_ROWS, 0);
-    let (_, peak, _) = relate_core::tokens::workspace_meter().expect("a ledger is installed");
-    // The input batch is in flight while the write runs; the emitted
-    // batch is the stream's one row container. Both are one batch —
-    // never the whole input beside the whole answer.
-    assert!(
-        peak <= 2 * one_batch,
-        "the barrier billed {peak} bytes, more than one batch in flight plus one emitted"
-    );
-    drop(guard);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let stream = RowStream::held(rows);
+        let mut widths = Vec::new();
+        let mut out = stream.write_barrier(
+            |batch| {
+                widths.push(batch.len());
+                Ok(batch)
+            },
+            None,
+        );
+        let mut emitted = 0usize;
+        while let Some(batch) = out.next_batch().expect("the held stream is infallible") {
+            emitted += batch.into_vec().len();
+        }
+        drop(out);
+        assert_eq!(widths, vec![BATCH_ROWS; batches]);
+        assert_eq!(emitted, batches * BATCH_ROWS);
+        let one_batch = crate::workspace::retained_rows_bytes(BATCH_ROWS, 0);
+        let (_, peak, _) = relate_core::tokens::workspace_meter().expect("a ledger is installed");
+        // The input batch is in flight while the write runs; the emitted
+        // batch is the stream's one row container. Both are one batch —
+        // never the whole input beside the whole answer.
+        assert!(
+            peak <= 2 * one_batch,
+            "the barrier billed {peak} bytes, more than one batch in flight plus one emitted"
+        );
+    });
 }
 
 /// The write's transformed output streams: a write over more answer
@@ -70,18 +70,18 @@ fn the_write_barrier_holds_one_batch_not_the_whole_input() {
 #[test]
 fn the_write_barrier_streams_an_answer_past_the_pool() {
     let mut ledger = batches_ledger(3, 0);
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let rows: Vec<Row> = (0..4 * BATCH_ROWS).map(|_| Row::new()).collect();
-    let mut stream = RowStream::held(rows).write_barrier(Ok, None);
-    let mut emitted = 0usize;
-    while let Some(batch) = stream
-        .next_batch()
-        .expect("a streamed answer never crosses the pool")
-    {
-        emitted += batch.into_vec().len();
-    }
-    assert_eq!(emitted, 4 * BATCH_ROWS);
-    drop(guard);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let rows: Vec<Row> = (0..4 * BATCH_ROWS).map(|_| Row::new()).collect();
+        let mut stream = RowStream::held(rows).write_barrier(Ok, None);
+        let mut emitted = 0usize;
+        while let Some(batch) = stream
+            .next_batch()
+            .expect("a streamed answer never crosses the pool")
+        {
+            emitted += batch.into_vec().len();
+        }
+        assert_eq!(emitted, 4 * BATCH_ROWS);
+    });
 }
 
 /// A produced sequence materializes through the charged batch loop:
@@ -90,14 +90,14 @@ fn the_write_barrier_streams_an_answer_past_the_pool() {
 #[test]
 fn materialize_refuses_a_produced_answer_past_the_pool() {
     let mut ledger = batches_ledger(3, 0);
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let rows = (0..4 * BATCH_ROWS).map(|_| Ok::<Row, relate_core::Error>(Row::new()));
-    assert_pool_refusal(
-        RowStream::emitting(rows)
-            .materialize()
-            .expect_err("an answer past the pool must refuse"),
-    );
-    drop(guard);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let rows = (0..4 * BATCH_ROWS).map(|_| Ok::<Row, relate_core::Error>(Row::new()));
+        assert_pool_refusal(
+            RowStream::emitting(rows)
+                .materialize()
+                .expect_err("an answer past the pool must refuse"),
+        );
+    });
 }
 
 #[test]

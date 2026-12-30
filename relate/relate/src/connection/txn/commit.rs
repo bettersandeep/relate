@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use std::cell::RefCell;
 
-use relate_core::tokens::{LedgerGuard, TokenLedger};
+use relate_core::tokens::{with_optional_ledger, TokenLedger};
 use relate_core::{Error, Result};
 use relate_executor::{RedoOp, SnapshotPin, WriteScratch};
 
@@ -239,13 +239,12 @@ impl Connection {
         } = drained;
         let snapshot_ts = scratch.borrow().snapshot_ts();
         let ticket = self.rewriting_deadline(token, || self.inner.commit_gate.enter(token))?;
-        let redo = {
-            let _installed = ledger.as_mut().map(LedgerGuard::install);
+        let redo = with_optional_ledger(ledger.as_mut(), || {
             self.rewriting_deadline(token, || {
                 let view = self.statement_view(self.inner.graph.get(&pin), Some(&scratch));
                 ticket.admit(&self.inner, &pin, &view, snapshot_ts, ops)
-            })?
-        };
+            })
+        })?;
         // The pin, the reservation and the polled sources (deadline, cancel slot) cover the check only:
         // the flush is the commit's point of no return.
         drop((pin, ledger, _polled));
@@ -280,8 +279,9 @@ impl Connection {
         }
         let scanned = self.rewriting_deadline(token, || {
             let mut ledger = self.reserve_floor_ledger()?;
-            let _installed = ledger.as_mut().map(LedgerGuard::install);
-            relate_executor::validate_deferred_existence(&graph)
+            with_optional_ledger(ledger.as_mut(), || {
+                relate_executor::validate_deferred_existence(&graph)
+            })
         });
         match scanned {
             Ok(()) => Recheck::Ran(Ok(())),

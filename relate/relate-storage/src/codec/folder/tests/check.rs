@@ -182,7 +182,7 @@ fn need_reads_and_guards_only_the_named_files() {
 /// a budget too small for them refuses the check.
 #[test]
 fn the_check_charges_the_files_it_reads() {
-    use relate_core::tokens::{LedgerGuard, TokenLedger};
+    use relate_core::tokens::{with_installed_ledger, TokenLedger};
     use relate_test_support::peak_pool::FixedPool;
 
     let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
@@ -209,12 +209,12 @@ fn the_check_charges_the_files_it_reads() {
         0,
         std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
     );
-    let installed = LedgerGuard::install(&mut ledger);
-    let mut charge = WorkspaceCharge::empty();
-    crate::check_folder_commit(&target, &pending, &CancelToken::new(), &mut charge).unwrap();
-    assert_eq!(charge.bytes(), files, "each file read is charged its size");
-    drop(charge);
-    drop(installed);
+    with_installed_ledger(&mut ledger, || {
+        let mut charge = WorkspaceCharge::empty();
+        crate::check_folder_commit(&target, &pending, &CancelToken::new(), &mut charge).unwrap();
+        assert_eq!(charge.bytes(), files, "each file read is charged its size");
+        drop(charge);
+    });
 
     let pool = Arc::new(FixedPool::new(files - 1));
     let mut ledger = TokenLedger::new(
@@ -222,15 +222,16 @@ fn the_check_charges_the_files_it_reads() {
         0,
         std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
     );
-    let _installed = LedgerGuard::install(&mut ledger);
-    let err = crate::check_folder_commit(
-        &target,
-        &pending,
-        &CancelToken::new(),
-        &mut WorkspaceCharge::empty(),
-    )
-    .unwrap_err();
-    assert!(matches!(err, Error::ResourceLimit { .. }), "{err:?}");
+    with_installed_ledger(&mut ledger, || {
+        let err = crate::check_folder_commit(
+            &target,
+            &pending,
+            &CancelToken::new(),
+            &mut WorkspaceCharge::empty(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit { .. }), "{err:?}");
+    });
 }
 
 #[test]

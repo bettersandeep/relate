@@ -629,7 +629,7 @@ pub(crate) fn reserve_result_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relate_core::tokens::{LedgerGuard, WorkspaceCharge, CHARGE_QUANTUM_BYTES};
+    use relate_core::tokens::{with_installed_ledger, WorkspaceCharge, CHARGE_QUANTUM_BYTES};
 
     /// One reservation quantum. Pool sizes in these tests are quanta times Q.
     const Q: u64 = CHARGE_QUANTUM_BYTES;
@@ -822,14 +822,14 @@ mod tests {
         let budget = limits(true, 16 * Q);
         let statement = key(1, "MATCH (n) RETURN n", 800);
         let mut ledger = budget.reserve(Q).unwrap().unwrap();
-        let _guard = LedgerGuard::install(&mut ledger);
-        let held = WorkspaceCharge::retain(3 * Q).unwrap();
-        let err = WorkspaceCharge::retain(20 * Q).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("concurrent-logical-workspace-limit"));
-        drop(held);
-        drop(_guard);
+        with_installed_ledger(&mut ledger, || {
+            let held = WorkspaceCharge::retain(3 * Q).unwrap();
+            let err = WorkspaceCharge::retain(20 * Q).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("concurrent-logical-workspace-limit"));
+            drop(held);
+        });
         let peak = ledger
             .receipt(TokenOutcome::CapacityExceeded)
             .peak_logical_bytes;
@@ -839,16 +839,16 @@ mod tests {
         assert_eq!(budget.admission_cost(&statement), peak);
 
         let mut further = budget.reserve(peak).unwrap().unwrap();
-        let _guard = LedgerGuard::install(&mut further);
-        let held = WorkspaceCharge::retain(3 * Q).unwrap();
-        let grown = WorkspaceCharge::retain(2 * Q).unwrap();
-        let err = WorkspaceCharge::retain(20 * Q).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("concurrent-logical-workspace-limit"));
-        drop(grown);
-        drop(held);
-        drop(_guard);
+        with_installed_ledger(&mut further, || {
+            let held = WorkspaceCharge::retain(3 * Q).unwrap();
+            let grown = WorkspaceCharge::retain(2 * Q).unwrap();
+            let err = WorkspaceCharge::retain(20 * Q).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains("concurrent-logical-workspace-limit"));
+            drop(grown);
+            drop(held);
+        });
         let higher = further
             .receipt(TokenOutcome::CapacityExceeded)
             .peak_logical_bytes;
@@ -869,29 +869,30 @@ mod tests {
             record.lock().unwrap().push(pool.reserved);
         });
         let mut ledger = budget.reserve(Q).unwrap().unwrap();
-        let _guard = LedgerGuard::install(&mut ledger);
-        let mut held = WorkspaceCharge::retain(ceiling).unwrap();
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "the ceiling itself is not the tail"
-        );
-        held.resize(ceiling + Q).unwrap();
-        assert_eq!(seen.lock().unwrap().as_slice(), &[ceiling + Q]);
-        held.resize(capacity).unwrap();
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            1,
-            "staying in the tail is one crossing"
-        );
-        drop(held);
-        drop(_guard);
+        with_installed_ledger(&mut ledger, || {
+            let mut held = WorkspaceCharge::retain(ceiling).unwrap();
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "the ceiling itself is not the tail"
+            );
+            held.resize(ceiling + Q).unwrap();
+            assert_eq!(seen.lock().unwrap().as_slice(), &[ceiling + Q]);
+            held.resize(capacity).unwrap();
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                1,
+                "staying in the tail is one crossing"
+            );
+            drop(held);
+        });
         drop(ledger);
         assert_eq!(budget.snapshot().unwrap().reserved, 0);
 
         let mut again = budget.reserve(Q).unwrap().unwrap();
-        let _guard = LedgerGuard::install(&mut again);
-        let mut held = WorkspaceCharge::retain(ceiling).unwrap();
-        held.resize(ceiling + Q).unwrap();
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        with_installed_ledger(&mut again, || {
+            let mut held = WorkspaceCharge::retain(ceiling).unwrap();
+            held.resize(ceiling + Q).unwrap();
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        });
     }
 }

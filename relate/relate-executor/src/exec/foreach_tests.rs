@@ -242,15 +242,15 @@ fn a_row_local_list_streams_through_the_barrier() {
         let g = Graph::default();
         exec_autocommit(&g, "CREATE (:T {v: 0})").unwrap();
         let mut ledger = batches_ledger(6, 1);
-        let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-        let result = exec_autocommit(
-            &g,
-            &format!(
-                "MATCH (t:T) UNWIND range(1, {STREAMED_ROWS}) AS i \
+        let result = relate_core::tokens::with_installed_ledger(&mut ledger, || {
+            exec_autocommit(
+                &g,
+                &format!(
+                    "MATCH (t:T) UNWIND range(1, {STREAMED_ROWS}) AS i \
                  FOREACH (x IN {list} | MERGE (:M {{i: 0}})) RETURN count(*) AS c"
-            ),
-        );
-        drop(guard);
+                ),
+            )
+        });
         assert_eq!(
             count_of(&result.expect(list)),
             STREAMED_ROWS as i64,
@@ -266,18 +266,18 @@ fn a_row_local_list_streams_through_the_barrier() {
 fn an_isolated_list_refuses_past_the_pool() {
     let g = Graph::default();
     let mut ledger = batches_ledger(10, 1);
-    let guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let error = exec_autocommit(
-        &g,
-        &format!(
-            "UNWIND range(1, {STREAMED_ROWS}) AS i \
+    let error = relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        exec_autocommit(
+            &g,
+            &format!(
+                "UNWIND range(1, {STREAMED_ROWS}) AS i \
              FOREACH (x IN COLLECT {{ MATCH (k:K) RETURN k }} | MERGE (:K)) \
              RETURN count(*) AS c"
-        ),
-    )
-    .err()
-    .expect("the isolating hold must refuse past the pool");
-    drop(guard);
+            ),
+        )
+        .err()
+        .expect("the isolating hold must refuse past the pool")
+    });
     assert_pool_refusal(error);
 }
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use relate_core::tokens::LedgerGuard;
+use relate_core::tokens::with_installed_ledger;
 use relate_core::Value;
 use relate_front::parse_and_lower;
 use relate_ir::{BinaryOp, Expr};
@@ -541,19 +541,20 @@ fn value_carrying_with_and_terminal_still_stream() {
 fn order_by_limit_keeps_top_k_under_a_tight_ledger() {
     let g = Graph::default();
     let mut ledger = batches_ledger(8, 3);
-    let _guard = LedgerGuard::install(&mut ledger);
-    let bounded = exec_cypher(
-        &g,
-        "VALUE x = 5 UNWIND range(1, 100000) AS i WITH i + x AS y RETURN y ORDER BY y DESC LIMIT 3",
-    );
-    assert_eq!(
-        bounded.rows,
-        vec![
-            vec![Value::Int(100005)],
-            vec![Value::Int(100004)],
-            vec![Value::Int(100003)],
-        ]
-    );
+    with_installed_ledger(&mut ledger, || {
+        let bounded = exec_cypher(
+            &g,
+            "VALUE x = 5 UNWIND range(1, 100000) AS i WITH i + x AS y RETURN y ORDER BY y DESC LIMIT 3",
+        );
+        assert_eq!(
+            bounded.rows,
+            vec![
+                vec![Value::Int(100005)],
+                vec![Value::Int(100004)],
+                vec![Value::Int(100003)],
+            ]
+        );
+    });
 }
 
 /// The compiler-level proof: a VALUE scope constant compiles into a

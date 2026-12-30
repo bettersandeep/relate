@@ -9,7 +9,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use relate_core::tokens::{LedgerGuard, TokenLedger, WorkspaceCharge};
+use relate_core::tokens::{with_installed_ledger, TokenLedger, WorkspaceCharge};
 use relate_core::{Error, Value};
 use relate_executor::RedoOp;
 use relate_storage::EncodedOps;
@@ -106,17 +106,18 @@ fn concurrent_oversized_commits_peak_within_the_limit_plus_one_step() {
                 let encoded_together = Arc::clone(&encoded_together);
                 scope.spawn(move || {
                     let mut ledger = TokenLedger::new(LIMIT, 0, pool);
-                    let _installed = LedgerGuard::install(&mut ledger);
-                    let mut charge = WorkspaceCharge::empty();
-                    let encoded =
-                        EncodedOps::encode(ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES);
-                    // Hold every success until all attempts have finished,
-                    // as the commit slots hold theirs until the waiter
-                    // completes.
-                    encoded_together.wait();
-                    encoded.map(|encoded| {
-                        assert_eq!(charge.bytes(), encoded.reservation_bytes());
-                        charge.bytes()
+                    with_installed_ledger(&mut ledger, || {
+                        let mut charge = WorkspaceCharge::empty();
+                        let encoded =
+                            EncodedOps::encode(ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES);
+                        // Hold every success until all attempts have finished,
+                        // as the commit slots hold theirs until the waiter
+                        // completes.
+                        encoded_together.wait();
+                        encoded.map(|encoded| {
+                            assert_eq!(charge.bytes(), encoded.reservation_bytes());
+                            charge.bytes()
+                        })
                     })
                 })
             })

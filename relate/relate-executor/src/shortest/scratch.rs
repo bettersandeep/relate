@@ -527,7 +527,7 @@ pub(crate) fn take_bfs_scratch_stats() -> (u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use relate_core::tokens::LedgerGuard;
+    use relate_core::tokens::with_installed_ledger;
 
     use super::*;
     use crate::test_support::capped_ledger;
@@ -571,36 +571,36 @@ mod tests {
         let _ = take_bfs_scratch_stats();
         // Pool smaller than a 4096-node DensePair (4096 * 48 = 196_608 bytes).
         let mut ledger = capped_ledger(4096);
-        let _guard = LedgerGuard::install(&mut ledger);
+        with_installed_ledger(&mut ledger, || {
+            let mut scratch = BfsScratch::default();
+            {
+                let borrow = scratch.prepare_bidir(4096, true);
+                assert!(
+                    matches!(borrow.front_tree, TreeView::Sparse(_)),
+                    "expected sparse fallback under tight pool"
+                );
+                assert!(matches!(borrow.back_tree, TreeView::Sparse(_)));
+            }
+            scratch.finish_bidir(10);
 
-        let mut scratch = BfsScratch::default();
-        {
-            let borrow = scratch.prepare_bidir(4096, true);
+            // Speculative refusal must NOT latch the ledger's sticky error.
             assert!(
-                matches!(borrow.front_tree, TreeView::Sparse(_)),
-                "expected sparse fallback under tight pool"
+                relate_core::tokens::poll().is_ok(),
+                "dense fallback must not poison the token ledger"
             );
-            assert!(matches!(borrow.back_tree, TreeView::Sparse(_)));
-        }
-        scratch.finish_bidir(10);
+            let (reuses, promotions, resets) = take_bfs_scratch_stats();
+            assert_eq!((reuses, promotions, resets), (0, 0, 0));
 
-        // Speculative refusal must NOT latch the ledger's sticky error.
-        assert!(
-            relate_core::tokens::poll().is_ok(),
-            "dense fallback must not poison the token ledger"
-        );
-        let (reuses, promotions, resets) = take_bfs_scratch_stats();
-        assert_eq!((reuses, promotions, resets), (0, 0, 0));
-
-        // Subsequent run reuses the sparse maps cleanly.
-        {
-            let borrow = scratch.prepare_bidir(4096, true);
-            assert!(matches!(borrow.front_tree, TreeView::Sparse(_)));
-        }
-        scratch.finish_bidir(10);
-        assert!(relate_core::tokens::poll().is_ok());
-        let (reuses, promotions, resets) = take_bfs_scratch_stats();
-        assert_eq!((reuses, promotions, resets), (1, 0, 0));
+            // Subsequent run reuses the sparse maps cleanly.
+            {
+                let borrow = scratch.prepare_bidir(4096, true);
+                assert!(matches!(borrow.front_tree, TreeView::Sparse(_)));
+            }
+            scratch.finish_bidir(10);
+            assert!(relate_core::tokens::poll().is_ok());
+            let (reuses, promotions, resets) = take_bfs_scratch_stats();
+            assert_eq!((reuses, promotions, resets), (1, 0, 0));
+        });
     }
 
     #[test]
@@ -657,27 +657,28 @@ mod tests {
         const CAP: u64 = 1 << 20;
         let mut ledger = capped_ledger(CAP);
         {
-            let _guard = LedgerGuard::install(&mut ledger);
-            {
-                let mut scratch = BfsScratch::default();
-                let mut borrow = scratch.prepare_bidir(SMALL_DENSE_SPAN * 4, false);
-                assert!(matches!(borrow.front_tree, TreeView::Sparse(_)));
-                borrow.front_tree.insert_root(0).unwrap();
-                for i in 1..=2000i64 {
-                    assert!(borrow
-                        .front_tree
-                        .try_insert_with(i, 1, Some((0, i)), || Ok(true))
-                        .unwrap());
+            with_installed_ledger(&mut ledger, || {
+                {
+                    let mut scratch = BfsScratch::default();
+                    let mut borrow = scratch.prepare_bidir(SMALL_DENSE_SPAN * 4, false);
+                    assert!(matches!(borrow.front_tree, TreeView::Sparse(_)));
+                    borrow.front_tree.insert_root(0).unwrap();
+                    for i in 1..=2000i64 {
+                        assert!(borrow
+                            .front_tree
+                            .try_insert_with(i, 1, Some((0, i)), || Ok(true))
+                            .unwrap());
+                    }
+                    assert!(
+                        relate_core::tokens::current_statement_peak_working_set_bytes() > 64 * 1024,
+                        "expected sparse BFS tree to charge workspace ledger"
+                    );
                 }
-                assert!(
-                    relate_core::tokens::current_statement_peak_working_set_bytes() > 64 * 1024,
-                    "expected sparse BFS tree to charge workspace ledger"
-                );
-            }
-            // Dropping `scratch` must have released its charge so the full cap
-            // is available again.
-            let _full = WorkspaceCharge::retain(CAP)
-                .expect("dropping BfsScratch must release its sparse workspace charge");
+                // Dropping `scratch` must have released its charge so the full cap
+                // is available again.
+                let _full = WorkspaceCharge::retain(CAP)
+                    .expect("dropping BfsScratch must release its sparse workspace charge");
+            });
         }
         assert!(
             ledger.peak_logical_bytes() > 64 * 1024,

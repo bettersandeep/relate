@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use relate_core::tokens::{LedgerGuard, TokenLedger, CHARGE_QUANTUM_BYTES};
+use relate_core::tokens::{with_installed_ledger, TokenLedger, CHARGE_QUANTUM_BYTES};
 use relate_core::{Node, PointValue, PropertyMap, Relationship, Temporal, Value};
 use relate_test_support::rng::Rng;
 use relate_test_support::temporal::dst_overlap_half;
@@ -198,50 +198,52 @@ fn row_arity_zero_one_two_and_a_mixed_star_sequence() {
 #[test]
 fn summed_deltas_equal_the_bytes_oracle_across_promotions() {
     let mut ledger = roomy_ledger();
-    let _guard = LedgerGuard::install(&mut ledger);
-    let mut set = DistinctSet::default();
-    let offers: Vec<Vec<Value>> = (0..40)
-        .map(|i| vec![int(i)])
-        .chain([vec![Value::Bool(true)], vec![node(3)], vec![rel(3)]])
-        .chain((0..20).map(|i| vec![Value::Float(i as f64 + 0.5)]))
-        .chain((0..20).map(|i| vec![Value::String(format!("s{i}").into())]))
-        .chain((0..20).map(|i| vec![int(i), int(i % 3)]))
-        .chain([vec![], vec![Value::Null], vec![nan()]])
-        .collect();
-    for (step, row) in offers.iter().enumerate() {
-        set.insert_row(row).unwrap();
-        assert_eq!(set.retained_bytes(), set.bytes(), "after offer {step}");
-        // Every NaN is its own key, so a NaN row's re-offer is *new* (and
-        // may pay a delta); any other re-offer is a duplicate that adds
-        // nothing.
-        let before = set.retained_bytes();
-        let nan_row = row
-            .iter()
-            .any(|v| matches!(v, Value::Float(f) if f.is_nan()));
-        assert_eq!(set.insert_row(row).unwrap(), nan_row);
-        if !nan_row {
-            assert_eq!(set.retained_bytes(), before);
+    with_installed_ledger(&mut ledger, || {
+        let mut set = DistinctSet::default();
+        let offers: Vec<Vec<Value>> = (0..40)
+            .map(|i| vec![int(i)])
+            .chain([vec![Value::Bool(true)], vec![node(3)], vec![rel(3)]])
+            .chain((0..20).map(|i| vec![Value::Float(i as f64 + 0.5)]))
+            .chain((0..20).map(|i| vec![Value::String(format!("s{i}").into())]))
+            .chain((0..20).map(|i| vec![int(i), int(i % 3)]))
+            .chain([vec![], vec![Value::Null], vec![nan()]])
+            .collect();
+        for (step, row) in offers.iter().enumerate() {
+            set.insert_row(row).unwrap();
+            assert_eq!(set.retained_bytes(), set.bytes(), "after offer {step}");
+            // Every NaN is its own key, so a NaN row's re-offer is *new* (and
+            // may pay a delta); any other re-offer is a duplicate that adds
+            // nothing.
+            let before = set.retained_bytes();
+            let nan_row = row
+                .iter()
+                .any(|v| matches!(v, Value::Float(f) if f.is_nan()));
+            assert_eq!(set.insert_row(row).unwrap(), nan_row);
+            if !nan_row {
+                assert_eq!(set.retained_bytes(), before);
+            }
         }
-    }
-    assert!(set.words_promoted());
+        assert!(set.words_promoted());
+    });
 }
 
 #[test]
 fn promotion_costs_no_delta() {
     let mut ledger = roomy_ledger();
-    let _guard = LedgerGuard::install(&mut ledger);
-    let mut set = DistinctSet::default();
-    for i in 0..16 {
-        insert(&mut set, &int(i));
-    }
-    let inline = set.retained_bytes();
-    assert_eq!(inline, crate::workspace::word_set_bytes(16));
-    insert(&mut set, &int(16));
-    assert_eq!(
-        set.retained_bytes() - inline,
-        crate::workspace::word_insert_delta(16),
-        "the 17th word pays buffer_growth(16, 17, 8) only"
-    );
+    with_installed_ledger(&mut ledger, || {
+        let mut set = DistinctSet::default();
+        for i in 0..16 {
+            insert(&mut set, &int(i));
+        }
+        let inline = set.retained_bytes();
+        assert_eq!(inline, crate::workspace::word_set_bytes(16));
+        insert(&mut set, &int(16));
+        assert_eq!(
+            set.retained_bytes() - inline,
+            crate::workspace::word_insert_delta(16),
+            "the 17th word pays buffer_growth(16, 17, 8) only"
+        );
+    });
 }
 
 /// The refusal contract at a given offer: `len`, membership and `bytes()`
@@ -258,8 +260,9 @@ fn assert_refused_unchanged(
     let (len, bytes) = (set.len(), set.bytes());
     {
         let mut ledger = refusing_ledger();
-        let _guard = LedgerGuard::install(&mut ledger);
-        assert!(offer(set).is_err(), "the budget refuses");
+        with_installed_ledger(&mut ledger, || {
+            assert!(offer(set).is_err(), "the budget refuses");
+        });
     }
     assert_eq!(set.len(), len);
     assert_eq!(set.bytes(), bytes);
@@ -316,35 +319,37 @@ fn refused_charge_leaves_state_unchanged_in_every_tier() {
 #[test]
 fn clone_charge_semantics() {
     let mut ledger = roomy_ledger();
-    let guard = LedgerGuard::install(&mut ledger);
-    let empty = DistinctSet::default();
-    assert_eq!(
-        empty.try_clone().unwrap().retained_bytes(),
-        0,
-        "an empty clone reserves nothing"
-    );
-    let mut set = DistinctSet::default();
-    for i in 0..20 {
-        insert(&mut set, &int(i));
-    }
-    insert(&mut set, &Value::String("s".into()));
-    set.insert_row(&[int(1), int(2)]).unwrap();
-    let copy = set.try_clone().unwrap();
-    assert_eq!(
-        copy.retained_bytes(),
-        set.bytes(),
-        "a filled clone retains bytes()"
-    );
-    assert_eq!(copy.len(), set.len());
-    drop(guard);
+    let set = with_installed_ledger(&mut ledger, || {
+        let empty = DistinctSet::default();
+        assert_eq!(
+            empty.try_clone().unwrap().retained_bytes(),
+            0,
+            "an empty clone reserves nothing"
+        );
+        let mut set = DistinctSet::default();
+        for i in 0..20 {
+            insert(&mut set, &int(i));
+        }
+        insert(&mut set, &Value::String("s".into()));
+        set.insert_row(&[int(1), int(2)]).unwrap();
+        let copy = set.try_clone().unwrap();
+        assert_eq!(
+            copy.retained_bytes(),
+            set.bytes(),
+            "a filled clone retains bytes()"
+        );
+        assert_eq!(copy.len(), set.len());
+        set
+    });
     // A refused retain propagates; the consumer's fallback (DistinctAcc's
     // contract) is the uncharged contents copy.
     let mut refusing = refusing_ledger();
-    let _guard = LedgerGuard::install(&mut refusing);
-    assert!(set.try_clone().is_err());
-    let fallback = set.clone_contents();
-    assert_eq!(fallback.retained_bytes(), 0);
-    assert_eq!(fallback.len(), set.len());
+    with_installed_ledger(&mut refusing, || {
+        assert!(set.try_clone().is_err());
+        let fallback = set.clone_contents();
+        assert_eq!(fallback.retained_bytes(), 0);
+        assert_eq!(fallback.len(), set.len());
+    });
 }
 
 #[test]
@@ -424,60 +429,61 @@ fn random_value(rng: &mut Rng, k: u64, int_only: bool) -> Value {
 #[test]
 fn differential_against_the_reference_sets() {
     let mut ledger = roomy_ledger();
-    let _guard = LedgerGuard::install(&mut ledger);
-    let mut rng = Rng(0x852_d15f_1ac7_5e7d);
-    for k in 0..=128u64 {
-        for int_only in [true, false] {
-            // Values. The callers emit the offers the set admits, so the
-            // per-offer record pins first-seen order on top of each
-            // decision.
-            let mut set = DistinctSet::default();
-            let mut reference: HashSet<GroupKey> = HashSet::new();
-            // One record per offer: (offered value, new per the set, new
-            // per the reference) — the two emitted streams are filters of
-            // it, never pushed under separate conditions.
-            let mut offers: Vec<(String, bool, bool)> = Vec::new();
-            for step in 0..(3 * k + 8) {
-                let v = random_value(&mut rng, k, int_only);
-                let key = GroupKey::new(&v);
-                let expected = !reference.contains(&key) && reference.insert(key);
-                let got = set.insert_value(&v).unwrap();
-                assert_eq!(got, expected, "k={k} int_only={int_only} step={step} {v:?}");
-                assert_eq!(set.len(), reference.len());
-                assert_eq!(set.retained_bytes(), set.bytes());
-                offers.push((format!("{v:?}"), got, expected));
-            }
-            let emitted: Vec<&str> = offers
-                .iter()
-                .filter(|(_, got, _)| *got)
-                .map(|(v, _, _)| v.as_str())
-                .collect();
-            let expected_emitted: Vec<&str> = offers
-                .iter()
-                .filter(|(_, _, expected)| *expected)
-                .map(|(v, _, _)| v.as_str())
-                .collect();
-            assert_eq!(emitted, expected_emitted, "k={k} first-seen order");
-            // Rows of arity 0-3, mixed in one sequence (the `*` shape).
-            let mut set = DistinctSet::default();
-            let mut reference: HashSet<Vec<GroupKey>> = HashSet::new();
-            for step in 0..(3 * k + 8) {
-                let arity = rng.below(4);
-                let row: Vec<Value> = (0..arity)
-                    .map(|_| random_value(&mut rng, k, int_only))
+    with_installed_ledger(&mut ledger, || {
+        let mut rng = Rng(0x852_d15f_1ac7_5e7d);
+        for k in 0..=128u64 {
+            for int_only in [true, false] {
+                // Values. The callers emit the offers the set admits, so the
+                // per-offer record pins first-seen order on top of each
+                // decision.
+                let mut set = DistinctSet::default();
+                let mut reference: HashSet<GroupKey> = HashSet::new();
+                // One record per offer: (offered value, new per the set, new
+                // per the reference) — the two emitted streams are filters of
+                // it, never pushed under separate conditions.
+                let mut offers: Vec<(String, bool, bool)> = Vec::new();
+                for step in 0..(3 * k + 8) {
+                    let v = random_value(&mut rng, k, int_only);
+                    let key = GroupKey::new(&v);
+                    let expected = !reference.contains(&key) && reference.insert(key);
+                    let got = set.insert_value(&v).unwrap();
+                    assert_eq!(got, expected, "k={k} int_only={int_only} step={step} {v:?}");
+                    assert_eq!(set.len(), reference.len());
+                    assert_eq!(set.retained_bytes(), set.bytes());
+                    offers.push((format!("{v:?}"), got, expected));
+                }
+                let emitted: Vec<&str> = offers
+                    .iter()
+                    .filter(|(_, got, _)| *got)
+                    .map(|(v, _, _)| v.as_str())
                     .collect();
-                let key = row_key(&row);
-                let expected = !reference.contains(&key) && reference.insert(key);
-                let got = set.insert_row(&row).unwrap();
-                assert_eq!(
-                    got, expected,
-                    "k={k} int_only={int_only} step={step} {row:?}"
-                );
-                assert_eq!(set.len(), reference.len());
-                assert_eq!(set.retained_bytes(), set.bytes());
+                let expected_emitted: Vec<&str> = offers
+                    .iter()
+                    .filter(|(_, _, expected)| *expected)
+                    .map(|(v, _, _)| v.as_str())
+                    .collect();
+                assert_eq!(emitted, expected_emitted, "k={k} first-seen order");
+                // Rows of arity 0-3, mixed in one sequence (the `*` shape).
+                let mut set = DistinctSet::default();
+                let mut reference: HashSet<Vec<GroupKey>> = HashSet::new();
+                for step in 0..(3 * k + 8) {
+                    let arity = rng.below(4);
+                    let row: Vec<Value> = (0..arity)
+                        .map(|_| random_value(&mut rng, k, int_only))
+                        .collect();
+                    let key = row_key(&row);
+                    let expected = !reference.contains(&key) && reference.insert(key);
+                    let got = set.insert_row(&row).unwrap();
+                    assert_eq!(
+                        got, expected,
+                        "k={k} int_only={int_only} step={step} {row:?}"
+                    );
+                    assert_eq!(set.len(), reference.len());
+                    assert_eq!(set.retained_bytes(), set.bytes());
+                }
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -506,14 +512,15 @@ fn charge_tracks_the_ledger() {
     // The set's own reservation is what the ledger sees.
     let pool = Arc::new(PeakPoolDouble::new(1000 * CHARGE_QUANTUM_BYTES));
     let mut ledger = TokenLedger::new(1000 * CHARGE_QUANTUM_BYTES, 0, pool);
-    let _guard = LedgerGuard::install(&mut ledger);
-    let mut set = DistinctSet::default();
-    for i in 0..100 {
-        insert(&mut set, &int(i));
-    }
-    let (current, _, _) = relate_core::tokens::workspace_meter().unwrap();
-    assert_eq!(current, set.bytes());
-    drop(set);
-    let (current, _, _) = relate_core::tokens::workspace_meter().unwrap();
-    assert_eq!(current, 0, "dropping the set releases its charge");
+    with_installed_ledger(&mut ledger, || {
+        let mut set = DistinctSet::default();
+        for i in 0..100 {
+            insert(&mut set, &int(i));
+        }
+        let (current, _, _) = relate_core::tokens::workspace_meter().unwrap();
+        assert_eq!(current, set.bytes());
+        drop(set);
+        let (current, _, _) = relate_core::tokens::workspace_meter().unwrap();
+        assert_eq!(current, 0, "dropping the set releases its charge");
+    });
 }

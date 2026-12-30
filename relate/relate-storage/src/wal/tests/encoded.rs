@@ -309,16 +309,17 @@ fn the_charge_follows_the_buffer_and_is_released_with_it() {
         0,
         std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
     );
-    let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let ops = [big_string_op(300_000)];
-    let mut charge = WorkspaceCharge::empty();
-    let encoded = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap();
-    // Doubling from 64 KiB: 512 KiB holds the 300 kB record.
-    assert_eq!(encoded.reservation_bytes(), 512 * 1024);
-    assert_eq!(charge.bytes(), encoded.reservation_bytes());
-    assert_eq!(pool.reserved(), charge.bytes());
-    drop(charge);
-    assert_eq!(pool.reserved(), 0);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let ops = [big_string_op(300_000)];
+        let mut charge = WorkspaceCharge::empty();
+        let encoded = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap();
+        // Doubling from 64 KiB: 512 KiB holds the 300 kB record.
+        assert_eq!(encoded.reservation_bytes(), 512 * 1024);
+        assert_eq!(charge.bytes(), encoded.reservation_bytes());
+        assert_eq!(pool.reserved(), charge.bytes());
+        drop(charge);
+        assert_eq!(pool.reserved(), 0);
+    });
 }
 
 #[test]
@@ -329,25 +330,26 @@ fn a_refused_charge_aborts_the_encoding_and_releases_what_it_held() {
         0,
         std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
     );
-    let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let mut charge = WorkspaceCharge::empty();
-    let err = EncodedOps::encode(
-        &[big_string_op(1 << 20)],
-        &mut charge,
-        Error::WAL_PAYLOAD_CAP_BYTES,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::ResourceLimit { name, .. } if name == Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT
-        ),
-        "{err:?}"
-    );
-    // The refused growth never raised the charge past a step it was granted.
-    assert!(charge.bytes() <= pool.capacity, "{}", charge.bytes());
-    drop(charge);
-    assert_eq!(pool.reserved(), 0);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let mut charge = WorkspaceCharge::empty();
+        let err = EncodedOps::encode(
+            &[big_string_op(1 << 20)],
+            &mut charge,
+            Error::WAL_PAYLOAD_CAP_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::ResourceLimit { name, .. } if name == Error::CONCURRENT_LOGICAL_WORKSPACE_LIMIT
+            ),
+            "{err:?}"
+        );
+        // The refused growth never raised the charge past a step it was granted.
+        assert!(charge.bytes() <= pool.capacity, "{}", charge.bytes());
+        drop(charge);
+        assert_eq!(pool.reserved(), 0);
+    });
 }
 
 #[test]
@@ -361,22 +363,23 @@ fn the_payload_cap_refuses_before_any_charge_for_the_crossing_growth() {
         0,
         std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
     );
-    let _installed = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let base = reference_count(u64::MAX, u64::MAX, &[big_string_op(0)], u64::MAX).unwrap();
-    let ops = [big_string_op((cap - base) as usize + 1)];
-    let crossed = reference_count(u64::MAX, u64::MAX, &ops, cap).unwrap_err();
-    let mut charge = WorkspaceCharge::empty();
-    let err = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap_err();
-    assert_eq!(
-        err,
-        Error::Capacity {
-            used: crossed,
-            limit: cap,
-            kind: CapacityKind::WalPayload,
-        }
-    );
-    drop(charge);
-    assert_eq!(pool.reserved(), 0);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let base = reference_count(u64::MAX, u64::MAX, &[big_string_op(0)], u64::MAX).unwrap();
+        let ops = [big_string_op((cap - base) as usize + 1)];
+        let crossed = reference_count(u64::MAX, u64::MAX, &ops, cap).unwrap_err();
+        let mut charge = WorkspaceCharge::empty();
+        let err = EncodedOps::encode(&ops, &mut charge, Error::WAL_PAYLOAD_CAP_BYTES).unwrap_err();
+        assert_eq!(
+            err,
+            Error::Capacity {
+                used: crossed,
+                limit: cap,
+                kind: CapacityKind::WalPayload,
+            }
+        );
+        drop(charge);
+        assert_eq!(pool.reserved(), 0);
+    });
 }
 
 #[test]

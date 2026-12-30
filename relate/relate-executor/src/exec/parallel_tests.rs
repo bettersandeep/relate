@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger, CHARGE_QUANTUM_BYTES};
+use relate_core::tokens::{
+    with_installed_ledger, workspace_meter, TokenLedger, CHARGE_QUANTUM_BYTES,
+};
 use relate_core::{with_query_threads, CancelToken, Error, Value};
 use relate_front::parse_and_lower;
 use relate_planner::plan;
@@ -730,14 +732,15 @@ fn parallel_zero_hop_exists_count_parity_tombstones_overlay_pool_and_cancel() {
     let pool = TestPool::new(tight_cap);
     let mut ledger = TokenLedger::new(tight_cap, 0, pool.clone());
     {
-        let _guard = LedgerGuard::install(&mut ledger);
-        let view = ExecGraph::read(&graph);
-        let expected = with_query_threads(1, || execute(&view, &req)).unwrap();
-        let actual =
-            with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
-                .unwrap();
-        assert_eq!(actual.rows, expected.rows);
-        assert_eq!(workspace_meter().unwrap().0, 0);
+        with_installed_ledger(&mut ledger, || {
+            let view = ExecGraph::read(&graph);
+            let expected = with_query_threads(1, || execute(&view, &req)).unwrap();
+            let actual =
+                with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
+                    .unwrap();
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(workspace_meter().unwrap().0, 0);
+        });
     }
     drop(ledger);
     assert_eq!(pool.reserved(), 0);

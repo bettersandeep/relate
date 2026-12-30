@@ -89,20 +89,23 @@ impl StatementLedger {
         }
     }
 
-    pub(super) fn install(
-        &mut self,
-    ) -> (LedgerState, Option<relate_core::tokens::LedgerGuard<'_>>) {
+    pub(super) fn state(&self) -> LedgerState {
         match self {
-            Self::Admitted(res) => (
-                LedgerState::Admitted,
-                Some(relate_core::tokens::LedgerGuard::install(&mut res.ledger)),
-            ),
-            Self::ProfileTracking(ledger) => (
-                LedgerState::Tracking,
-                Some(relate_core::tokens::LedgerGuard::install(ledger)),
-            ),
-            Self::None => (LedgerState::None, None),
+            Self::Admitted(_) => LedgerState::Admitted,
+            Self::ProfileTracking(_) => LedgerState::Tracking,
+            Self::None => LedgerState::None,
         }
+    }
+
+    /// Run `f` with this statement's ledger installed on the thread, if it
+    /// owns one; the install ends when `f` returns or unwinds.
+    pub(super) fn run_installed<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let ledger = match self {
+            Self::Admitted(res) => Some(&mut res.ledger),
+            Self::ProfileTracking(ledger) => Some(ledger),
+            Self::None => None,
+        };
+        relate_core::tokens::with_optional_ledger(ledger, f)
     }
 
     pub(super) fn settle(self, outcome: &mut QueryOutcome) {
@@ -116,7 +119,8 @@ impl StatementLedger {
 /// when the token ledger poll fails, and stamp the plan root's peak-workspace
 /// estimate from the same receipt. Stays a free function (with
 /// [`retain_result_rows`]) because both act on the thread-local ledger while
-/// `LedgerGuard` holds an exclusive borrow on the [`StatementLedger`] owner.
+/// [`StatementLedger::run_installed`] holds an exclusive borrow on the
+/// [`StatementLedger`] owner.
 pub(super) fn attach_receipt(outcome: &mut QueryOutcome) {
     if let Err(error) = relate_core::tokens::poll() {
         outcome.result = Err(error);

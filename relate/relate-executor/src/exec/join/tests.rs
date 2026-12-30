@@ -459,7 +459,7 @@ fn the_join_streams_a_fan_out_independent_of_the_hub_index() {
     use crate::overlay::ExecGraph;
     use crate::row::{Row, RowNames};
     use crate::UsedSet;
-    use relate_core::tokens::{workspace_meter, LedgerGuard};
+    use relate_core::tokens::{with_installed_ledger, workspace_meter};
     use relate_ir::{Clause, MatchMode, PathPattern};
 
     const SIDE_A_ROWS: usize = 128;
@@ -494,30 +494,30 @@ fn the_join_streams_a_fan_out_independent_of_the_hub_index() {
         let base = Row::new();
         let residual = Residual::empty();
         let mut ledger = crate::test_support::roomy_ledger();
-        let guard = LedgerGuard::install(&mut ledger);
-        let _ = take_hash_join_engagements();
-        let mut stream = try_hash_join(
-            ctx,
-            &patterns,
-            MatchMode::DifferentRelationships,
-            &base,
-            &a_rows,
-            &residual,
-        )
-        .expect("the join runs infallibly")
-        .expect("the join takes the pair");
-        assert_eq!(take_hash_join_engagements(), 1, "the join engaged");
-        assert!(!stream.is_held(), "the join hands back a produced stream");
-        assert!(stream.probe().is_empty(), "no merged row is in hand");
-        let mut rows = 0usize;
-        while let Some(batch) = stream.next_batch().expect("the join is infallible") {
-            let count = batch.into_iter().count();
-            assert!(count <= BATCH_ROWS, "a batch is bounded");
-            rows += count;
-        }
-        let (_, peak, _) = workspace_meter().expect("a ledger is installed");
-        drop(guard);
-        (rows, peak)
+        with_installed_ledger(&mut ledger, || {
+            let _ = take_hash_join_engagements();
+            let mut stream = try_hash_join(
+                ctx,
+                &patterns,
+                MatchMode::DifferentRelationships,
+                &base,
+                &a_rows,
+                &residual,
+            )
+            .expect("the join runs infallibly")
+            .expect("the join takes the pair");
+            assert_eq!(take_hash_join_engagements(), 1, "the join engaged");
+            assert!(!stream.is_held(), "the join hands back a produced stream");
+            assert!(stream.probe().is_empty(), "no merged row is in hand");
+            let mut rows = 0usize;
+            while let Some(batch) = stream.next_batch().expect("the join is infallible") {
+                let count = batch.into_iter().count();
+                assert!(count <= BATCH_ROWS, "a batch is bounded");
+                rows += count;
+            }
+            let (_, peak, _) = workspace_meter().expect("a ledger is installed");
+            (rows, peak)
+        })
     };
 
     let (four_hubs, at_four_hubs) = measure(4);

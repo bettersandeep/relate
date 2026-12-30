@@ -193,62 +193,69 @@ impl Connection {
                 plan_cache: crate::PlanCacheOutcome::Bypassed,
             });
         }
-        let mut prepared = match self.prepare_attempt(admission, run) {
+        let prepared = match self.prepare_attempt(admission, run) {
             Ok(prepared) => prepared,
             Err(error) => {
                 return Coherent::Ready(CompletedAttempt::not_admitted(error));
             }
         };
-        let (ledger_state, guard) = prepared.ledger.install();
-        super::admit_hold();
-        let profile_metrics: Option<&dyn PlanMetricsSink> =
-            prepared.metrics.as_ref().map(|m| m as &dyn PlanMetricsSink);
-        let params = prepared.facts.params(run.params);
-        let logical = prepared.facts.plan.logical.as_ref();
-        let stream = run.stream.as_deref_mut().map(|stream| {
-            stream.rename_columns(super::columns::authored_renames(
-                logical,
-                &prepared.facts.extracted,
-            ));
-            stream.sink()
+        let PreparedAttempt {
+            facts,
+            metrics,
+            mut ledger,
+            charge,
+        } = prepared;
+        let ledger_state = ledger.state();
+        let settled = ledger.run_installed(|| {
+            super::admit_hold();
+            let profile_metrics: Option<&dyn PlanMetricsSink> =
+                metrics.as_ref().map(|m| m as &dyn PlanMetricsSink);
+            let params = facts.params(run.params);
+            let logical = facts.plan.logical.as_ref();
+            let stream = run.stream.as_deref_mut().map(|stream| {
+                stream.rename_columns(super::columns::authored_renames(logical, &facts.extracted));
+                stream.sink()
+            });
+            match self.dispatch(
+                &facts,
+                params,
+                run.cypher,
+                run.token,
+                profile_metrics,
+                stream,
+            ) {
+                Coherent::Ready(outcome) => Coherent::Ready(self.settle_attempt(
+                    outcome,
+                    &facts,
+                    params,
+                    run.cypher,
+                    metrics,
+                    ledger_state,
+                )),
+                Coherent::StalePlan => Coherent::StalePlan,
+            }
         });
-        let outcome = match self.dispatch(
-            &prepared.facts,
-            params,
-            run.cypher,
-            run.token,
-            profile_metrics,
-            stream,
-        ) {
+        let mut outcome = match settled {
             Coherent::Ready(outcome) => outcome,
             Coherent::StalePlan => return Coherent::StalePlan,
         };
-        let mut outcome = self.settle_attempt(
-            outcome,
-            &prepared.facts,
-            params,
-            run.cypher,
-            prepared.metrics,
-            ledger_state,
-        );
-        drop(guard);
-        prepared.ledger.settle(&mut outcome);
+        ledger.settle(&mut outcome);
         if let Ok(executed) = outcome.result.as_mut() {
             super::columns::restore_authored_column_names(
-                prepared.facts.plan.logical.as_ref(),
+                facts.plan.logical.as_ref(),
                 &mut executed.header_mut().columns,
-                &prepared.facts.extracted,
+                &facts.extracted,
             );
         }
-        match prepared.charge {
+        match charge {
             PlanCharge::Held(hold) => drop(hold),
             PlanCharge::Serving(grade) => {
-                self.grade_served_execution(grade, &prepared.facts.plan.logical, &outcome);
+                self.grade_served_execution(grade, &facts.plan.logical, &outcome);
             }
         }
         Coherent::Ready(CompletedAttempt {
             outcome,
-            plan_cache: prepared.facts.timing.plan_cache,
+            plan_cache: facts.timing.plan_cache,
         })
     }
 

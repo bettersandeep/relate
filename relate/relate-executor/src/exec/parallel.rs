@@ -562,8 +562,8 @@ where
     let flags = native::WorkerProfileFlags::capture();
     let carried = ctx.for_worker();
 
-    // SAFETY: `spawn_workers` does not own or drop the caller's `LedgerGuard`;
-    // the coordinator's guard remains installed for the entire `std::thread::scope`.
+    // SAFETY: `spawn_workers` does not own or drop the caller's installed ledger;
+    // the coordinator's ledger scope stays installed for the entire `std::thread::scope`.
     let results: Vec<std::thread::Result<Result<(Out, native::WorkerProfileDelta)>>> = unsafe {
         relate_core::tokens::with_active_ledger_scope(|ledger_ref| {
             std::thread::scope(|s| {

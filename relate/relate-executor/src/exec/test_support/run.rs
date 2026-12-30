@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::thread::LocalKey;
 
-use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger};
+use relate_core::tokens::{with_installed_ledger, workspace_meter, TokenLedger};
 use relate_core::{CapacityKind, Error, Result, Value};
 use relate_front::parse_and_lower;
 use relate_ir::Query;
@@ -324,11 +324,11 @@ pub(crate) fn exec_cypher_on(graph: &ExecGraph<'_>, cypher: &str) -> QueryResult
 /// never spelled inline.
 pub(crate) fn metered_peak<R>(body: impl FnOnce() -> R) -> (R, u64) {
     let mut ledger = crate::test_support::roomy_ledger();
-    let guard = LedgerGuard::install(&mut ledger);
-    let value = body();
-    let (_, peak, _) = workspace_meter().expect("the ledger is installed");
-    drop(guard);
-    (value, peak)
+    with_installed_ledger(&mut ledger, || {
+        let value = body();
+        let (_, peak, _) = workspace_meter().expect("the ledger is installed");
+        (value, peak)
+    })
 }
 
 /// The fallible form of [`exec_cypher_on`].

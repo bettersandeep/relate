@@ -382,14 +382,15 @@ mod tests {
     #[test]
     fn tight_workspace_pool_declines_without_sticky_error() {
         let mut ledger = crate::test_support::capped_ledger(8192);
-        let _ledger = relate_core::tokens::LedgerGuard::install(&mut ledger);
-        let _guard = MembershipIndexGuard::enter();
-        let list = ints(&(0..10_000_i64).collect::<Vec<_>>());
-        for _ in 0..3 {
-            assert_eq!(indexed_membership(&Value::Int(42), &list), None);
-        }
-        assert_eq!(member_of(&Value::Int(42), &list), Value::Bool(true));
-        assert!(relate_core::tokens::poll().is_ok());
+        relate_core::tokens::with_installed_ledger(&mut ledger, || {
+            let _guard = MembershipIndexGuard::enter();
+            let list = ints(&(0..10_000_i64).collect::<Vec<_>>());
+            for _ in 0..3 {
+                assert_eq!(indexed_membership(&Value::Int(42), &list), None);
+            }
+            assert_eq!(member_of(&Value::Int(42), &list), Value::Bool(true));
+            assert!(relate_core::tokens::poll().is_ok());
+        });
     }
 
     #[test]

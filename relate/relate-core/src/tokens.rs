@@ -7,7 +7,6 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{Error, Result};
@@ -370,25 +369,55 @@ impl Drop for BorrowGuard {
     }
 }
 
-/// Installs `ledger` on this thread for the lifetime of the guard.
-pub struct LedgerGuard<'a> {
-    prev: *const TokenLedger,
-    _ledger: PhantomData<&'a mut TokenLedger>,
+/// Run `f` with `ledger` installed as this thread's active token ledger, then
+/// restore the previously active ledger (or none), on return and on unwind.
+///
+/// The install is scoped to the closure: the restoring drop guard is private,
+/// so it can neither be forgotten nor dropped out of order, and the `&mut`
+/// borrow of `ledger` lasts exactly as long as `f` runs. The thread-local
+/// slot therefore never holds a pointer to a ledger that has been dropped.
+///
+/// ```
+/// use relate_core::tokens::{with_installed_ledger, workspace_accounting, TokenLedger};
+///
+/// let mut ledger = TokenLedger::unbounded();
+/// assert!(!workspace_accounting());
+/// let seen = with_installed_ledger(&mut ledger, workspace_accounting);
+/// assert!(seen);
+/// assert!(!workspace_accounting());
+/// ```
+///
+/// The ledger cannot be dropped while the closure runs:
+///
+/// ```compile_fail,E0505
+/// use relate_core::tokens::{with_installed_ledger, TokenLedger};
+///
+/// let mut ledger = TokenLedger::unbounded();
+/// with_installed_ledger(&mut ledger, || drop(ledger));
+/// ```
+///
+/// Nor can it be used through its own handle while it is installed, which
+/// would alias the pointer parked in the thread-local slot:
+///
+/// ```compile_fail,E0502
+/// use relate_core::tokens::{with_installed_ledger, TokenLedger};
+///
+/// let mut ledger = TokenLedger::unbounded();
+/// with_installed_ledger(&mut ledger, || {
+///     let _ = ledger.peak_logical_bytes();
+/// });
+/// ```
+pub fn with_installed_ledger<R>(ledger: &mut TokenLedger, f: impl FnOnce() -> R) -> R {
+    let _restore = ResetActive(ACTIVE.with(|slot| slot.replace(std::ptr::from_ref(ledger))));
+    f()
 }
 
-impl<'a> LedgerGuard<'a> {
-    pub fn install(ledger: &'a mut TokenLedger) -> Self {
-        let prev = ACTIVE.with(|slot| slot.replace(std::ptr::from_ref(ledger)));
-        Self {
-            prev,
-            _ledger: PhantomData,
-        }
-    }
-}
-
-impl Drop for LedgerGuard<'_> {
-    fn drop(&mut self) {
-        ACTIVE.with(|slot| slot.set(self.prev));
+/// [`with_installed_ledger`] for a statement that may own no ledger: with
+/// `None` the thread's active ledger is left as it is.
+pub fn with_optional_ledger<R>(ledger: Option<&mut TokenLedger>, f: impl FnOnce() -> R) -> R {
+    match ledger {
+        Some(ledger) => with_installed_ledger(ledger, f),
+        None => f(),
     }
 }
 
@@ -403,9 +432,9 @@ pub struct WorkerLedgerRef<'a>(&'a TokenLedger);
 /// `std::thread::scope` workers spawned inside `f` cannot outlive `f`.
 ///
 /// # Safety
-/// The caller must guarantee that the active [`LedgerGuard`] installed on the
-/// current thread is not dropped before `f` returns (for example, `f` does not
-/// own or drop the guard that installed the active ledger).
+/// The caller must guarantee that the [`with_installed_ledger`] scope that
+/// installed the active ledger on the current thread does not end before `f`
+/// returns (for example, `f` does not own or drop that ledger).
 pub unsafe fn with_active_ledger_scope<R>(f: impl FnOnce(Option<WorkerLedgerRef<'_>>) -> R) -> R {
     if BORROWED.with(Cell::get) {
         panic!("token ledger reentered during active PeakPool callback");
@@ -414,14 +443,14 @@ pub unsafe fn with_active_ledger_scope<R>(f: impl FnOnce(Option<WorkerLedgerRef<
     if ptr.is_null() {
         return f(None);
     }
-    // SAFETY: Caller guarantees the `LedgerGuard<'a>` that installed `ptr`
-    // outlives `f`; `TokenLedger` is `Sync`, `BORROWED` is false on this
+    // SAFETY: Caller guarantees the `with_installed_ledger` scope that
+    // installed `ptr` outlives `f`; `TokenLedger` is `Sync`, `BORROWED` is false on this
     // thread, and `WorkerLedgerRef<'_>` cannot escape `f`.
     let ledger = unsafe { &*ptr };
     f(Some(WorkerLedgerRef(ledger)))
 }
 
-/// Private drop guard ensuring [`with_worker_ledger`] always restores the
+/// Private drop guard ensuring [`with_worker_ledger`] and [`with_installed_ledger`] always restores the
 /// worker thread's prior `ACTIVE` pointer, even on unwind. Because this type
 /// is never exposed publicly, callers cannot `mem::forget` it to leak a
 /// dangling pointer into TLS.
@@ -452,10 +481,10 @@ fn with_ledger<T>(f: impl FnOnce(&TokenLedger) -> T) -> Option<T> {
             panic!("token ledger reentered while its exclusive borrow is live");
         }
         let _guard = BorrowGuard;
-        // SAFETY: `LedgerGuard<'a>` (or `WorkerLedgerGuard<'a>` inside
-        // `with_active_ledger_scope`) keeps the installed ledger alive for the
-        // guard's full lifetime, and its drop restores the previous pointer
-        // before that borrow can end, so `ptr` is non-dangling. `TokenLedger`
+        // SAFETY: `with_installed_ledger` (or `with_worker_ledger` inside
+        // `with_active_ledger_scope`) holds the ledger borrowed for the whole
+        // scope, and its private guard restores the previous pointer before
+        // that borrow can end, so `ptr` is non-dangling. `TokenLedger`
         // synchronizes all mutable fields behind its internal `Mutex`, and
         // `BORROWED` catches same-thread reentrant `PeakPool` callbacks before
         // locking.

@@ -122,26 +122,27 @@ fn retain_matches_the_row_walk_and_shrinks() {
         quantum,
         std::sync::Arc::<relate_test_support::peak_pool::FixedPool>::clone(&pool),
     );
-    let _guard = relate_core::tokens::LedgerGuard::install(&mut ledger);
-    let mut charge = relate_core::tokens::WorkspaceCharge::retain(walked).unwrap();
-    let (current, peak, held) = relate_core::tokens::workspace_meter().unwrap();
-    assert_eq!(current, walked);
-    assert_eq!(peak, walked);
-    assert_eq!(
-        held,
-        relate_core::tokens::rounded_logical_bytes(walked).max(quantum)
-    );
-    charge.resize(0).unwrap();
-    let (current, peak, held) = relate_core::tokens::workspace_meter().unwrap();
-    assert_eq!(current, 0);
-    assert_eq!(peak, walked);
-    let after_release = if relate_core::tokens::rounded_logical_bytes(walked) > quantum {
-        0
-    } else {
-        quantum
-    };
-    assert_eq!(held, after_release);
-    assert_eq!(pool.reserved(), after_release);
+    relate_core::tokens::with_installed_ledger(&mut ledger, || {
+        let mut charge = relate_core::tokens::WorkspaceCharge::retain(walked).unwrap();
+        let (current, peak, held) = relate_core::tokens::workspace_meter().unwrap();
+        assert_eq!(current, walked);
+        assert_eq!(peak, walked);
+        assert_eq!(
+            held,
+            relate_core::tokens::rounded_logical_bytes(walked).max(quantum)
+        );
+        charge.resize(0).unwrap();
+        let (current, peak, held) = relate_core::tokens::workspace_meter().unwrap();
+        assert_eq!(current, 0);
+        assert_eq!(peak, walked);
+        let after_release = if relate_core::tokens::rounded_logical_bytes(walked) > quantum {
+            0
+        } else {
+            quantum
+        };
+        assert_eq!(held, after_release);
+        assert_eq!(pool.reserved(), after_release);
+    });
 }
 
 #[test]

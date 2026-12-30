@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::tokens::{workspace_meter, LedgerGuard, TokenLedger, CHARGE_QUANTUM_BYTES};
+use relate_core::tokens::{
+    with_installed_ledger, workspace_meter, TokenLedger, CHARGE_QUANTUM_BYTES,
+};
 use relate_core::{with_query_threads, CancelToken, Error, Value};
 use relate_front::parse_and_lower;
 use relate_planner::plan;
@@ -248,13 +250,14 @@ fn parallel_morsel_agg_tight_token_ledger_halves_or_refuses_without_leaking() {
     let mid_pool = TestPool::new(mid_cap);
     let mut mid_ledger = TokenLedger::new(mid_cap, 0, mid_pool.clone());
     {
-        let _guard = LedgerGuard::install(&mut mid_ledger);
-        let view = ExecGraph::read(&graph);
-        let res =
-            with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
-                .unwrap();
-        assert_eq!(res.rows, expected.rows);
-        assert_eq!(workspace_meter().unwrap().0, 0);
+        with_installed_ledger(&mut mid_ledger, || {
+            let view = ExecGraph::read(&graph);
+            let res =
+                with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
+                    .unwrap();
+            assert_eq!(res.rows, expected.rows);
+            assert_eq!(workspace_meter().unwrap().0, 0);
+        });
     }
     drop(mid_ledger);
     assert_eq!(mid_pool.reserved(), 0);
@@ -265,19 +268,20 @@ fn parallel_morsel_agg_tight_token_ledger_halves_or_refuses_without_leaking() {
     let tiny_pool = TestPool::new(tiny_cap);
     let mut tiny_ledger = TokenLedger::new(tiny_cap, 0, tiny_pool.clone());
     {
-        let _guard = LedgerGuard::install(&mut tiny_ledger);
-        let view = ExecGraph::read(&graph);
-        let Err(err) =
-            with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
-        else {
-            panic!("expected capacity refusal under tiny pool");
-        };
-        assert!(
-            err.to_string()
-                .contains("concurrent-logical-workspace-limit"),
-            "unexpected error under tiny pool: {err}"
-        );
-        assert_eq!(workspace_meter().unwrap().0, 0);
+        with_installed_ledger(&mut tiny_ledger, || {
+            let view = ExecGraph::read(&graph);
+            let Err(err) =
+                with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
+            else {
+                panic!("expected capacity refusal under tiny pool");
+            };
+            assert!(
+                err.to_string()
+                    .contains("concurrent-logical-workspace-limit"),
+                "unexpected error under tiny pool: {err}"
+            );
+            assert_eq!(workspace_meter().unwrap().0, 0);
+        });
     }
     drop(tiny_ledger);
     assert_eq!(tiny_pool.reserved(), 0);
@@ -499,12 +503,13 @@ fn parallel_decline_does_not_spuriously_inflate_receipt_peak() {
     let pool1 = TestPool::new(cap);
     let mut ledger1 = TokenLedger::new(cap, 0, pool1);
     let serial_peak = {
-        let _guard = LedgerGuard::install(&mut ledger1);
-        let view = ExecGraph::read(&graph);
-        let _ = with_query_threads(1, || execute(&view, &req)).unwrap();
-        current_receipt(TokenOutcome::Success)
-            .unwrap()
-            .peak_logical_bytes
+        with_installed_ledger(&mut ledger1, || {
+            let view = ExecGraph::read(&graph);
+            let _ = with_query_threads(1, || execute(&view, &req)).unwrap();
+            current_receipt(TokenOutcome::Success)
+                .unwrap()
+                .peak_logical_bytes
+        })
     };
 
     // Under a tight pool that fits 1 worker cleanly (serial_peak + 1 quantum)
@@ -514,18 +519,20 @@ fn parallel_decline_does_not_spuriously_inflate_receipt_peak() {
     let pool4 = TestPool::new(tight_cap);
     let mut ledger4 = TokenLedger::new(tight_cap, 0, pool4.clone());
     {
-        let _guard = LedgerGuard::install(&mut ledger4);
-        let view = ExecGraph::read(&graph);
-        let _ = with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
-            .unwrap();
-        let parallel_declined_peak = current_receipt(TokenOutcome::Success)
-            .unwrap()
-            .peak_logical_bytes;
-        assert!(
-            parallel_declined_peak <= tight_cap,
-            "peak {parallel_declined_peak} exceeded tight cap {tight_cap}"
-        );
-        assert_eq!(workspace_meter().unwrap().0, 0);
+        with_installed_ledger(&mut ledger4, || {
+            let view = ExecGraph::read(&graph);
+            let _ =
+                with_min_parallel_work_units(1, || with_query_threads(4, || execute(&view, &req)))
+                    .unwrap();
+            let parallel_declined_peak = current_receipt(TokenOutcome::Success)
+                .unwrap()
+                .peak_logical_bytes;
+            assert!(
+                parallel_declined_peak <= tight_cap,
+                "peak {parallel_declined_peak} exceeded tight cap {tight_cap}"
+            );
+            assert_eq!(workspace_meter().unwrap().0, 0);
+        });
     }
     drop(ledger4);
     assert_eq!(pool4.reserved(), 0);
