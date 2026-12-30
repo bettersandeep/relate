@@ -180,3 +180,52 @@ fn the_ordered_walk_declines_what_the_key_order_cannot_serve() {
         .ordered_posted_walk_at("N", "x", Extremum::Min, 0)
         .is_none());
 }
+
+#[test]
+fn ordered_walk_declines_older_snapshot_after_nan_is_overwritten() {
+    // At ts1, ids[1] holds NaN (unpostable). At ts2, ids[1] is overwritten
+    // with Int(30), which reconciles `unposted` to empty for the live state.
+    // A walk pinned at ts1 must decline so ids[1] is never silently dropped.
+    let (g, ids) = graph_of(&[Value::Int(10), Value::Float(f64::NAN), Value::Int(20)]);
+    let ts1 = g.commit_ts();
+    assert!(g
+        .ordered_posted_walk_at("N", "x", Extremum::Min, ts1)
+        .is_none());
+
+    g.begin_write().unwrap();
+    g.set_property_node(ids[1], "x", Value::Int(30)).unwrap();
+    g.commit_write();
+    let ts2 = g.commit_ts();
+    assert!(ts2 > ts1);
+
+    // At the live snapshot ts2, the walk is exact and includes all three nodes.
+    assert_eq!(
+        walked(&g, false).unwrap(),
+        vec![vec![ids[0]], vec![ids[2]], vec![ids[1]]]
+    );
+
+    // At the pinned older snapshot ts1, both walk constructors must decline.
+    assert!(g
+        .ordered_posted_walk_at("N", "x", Extremum::Min, ts1)
+        .is_none());
+    assert!(g
+        .ordered_posted_walk_in_window(
+            "N",
+            "x",
+            Extremum::Min,
+            ts1,
+            &OrderedWalkStart::Open,
+            &OrderedWalkStart::Open,
+        )
+        .is_none());
+
+    // An open write window also declines until committed.
+    g.begin_write().unwrap();
+    assert!(g
+        .ordered_posted_walk_at("N", "x", Extremum::Min, ts2)
+        .is_none());
+    g.commit_write();
+    assert!(g
+        .ordered_posted_walk_at("N", "x", Extremum::Min, g.commit_ts())
+        .is_some());
+}

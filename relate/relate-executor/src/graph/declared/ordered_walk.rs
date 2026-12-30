@@ -252,6 +252,28 @@ impl Graph {
         self.ordered_posted_walk_from(label, key, direction, ts, OrderedWalkStart::Open)
     }
 
+    /// [`Self::ordered_posted_pair`] gated to the latest committed snapshot
+    /// (`ts`): `RangeIndex::reconcile_live` restates the `unposted` (`NaN` /
+    /// unpostable value) trust mark from the live version only, so an ordered
+    /// walk is only exact when `ts == self.commit_ts()` and no write window is
+    /// open — checked both before and after draining the dirty set to close
+    /// the concurrent-commit race (REL8-4655).
+    fn ordered_posted_pair_at(
+        &self,
+        label: &str,
+        key: &str,
+        ts: u64,
+    ) -> Option<(relate_names::LabelId, relate_names::PropKeyId)> {
+        if self.in_write_window() || ts != self.commit_ts() {
+            return None;
+        }
+        let pair = self.ordered_posted_pair(label, key)?;
+        if self.in_write_window() || ts != self.commit_ts() {
+            return None;
+        }
+        Some(pair)
+    }
+
     /// A walk over `(label, key)`'s declared range index starting from `start`
     /// (falling back to [`OrderedWalkStart::Open`] if `start`'s key variant
     /// does not match the index's single-variant key family).
@@ -263,7 +285,7 @@ impl Graph {
         ts: u64,
         start: OrderedWalkStart,
     ) -> Option<OrderedPostedWalk> {
-        let pair = self.ordered_posted_pair(label, key)?;
+        let pair = self.ordered_posted_pair_at(label, key, ts)?;
         let cursor = start
             .to_cursor()
             .filter(|c| match c.key() {
@@ -301,7 +323,7 @@ impl Graph {
     ) -> Option<OrderedPostedWalk> {
         let lower_cursor = lower.to_cursor()?;
         let upper_cursor = upper.to_cursor()?;
-        let pair = self.ordered_posted_pair(label, key)?;
+        let pair = self.ordered_posted_pair_at(label, key, ts)?;
         {
             let st = self.indexes.range_pairs.get(&pair)?;
             for bound in [&lower_cursor, &upper_cursor] {
