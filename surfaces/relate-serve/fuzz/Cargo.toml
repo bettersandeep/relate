@@ -1,0 +1,58 @@
+[package]
+name = "relate-surface-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# The pre-auth network decoders of the surface crates: Bolt PackStream and
+# MCP JSON-RPC, fuzzed through their public entry points. A fuzz crate of the
+# surfaces, like relate-ffi's: the engine's own fuzz crate
+# (relate/relate/fuzz) never depends on a surface.
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.relate]
+path = "../../../relate/relate"
+
+[dependencies.relate-bolt]
+path = "../../relate-bolt"
+
+[dependencies.relate-mcp]
+path = "../../relate-mcp"
+
+# The counting allocator, the memory bound and `bounded`: the one harness
+# every fuzz lane shares, so the bound is not spelled twice.
+[dependencies.relate-open-fuzz]
+path = "../../../relate/relate/fuzz"
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "packstream_decode"
+path = "fuzz_targets/packstream_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packstream_roundtrip"
+path = "fuzz_targets/packstream_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_message"
+path = "fuzz_targets/mcp_message.rs"
+test = false
+doc = false
+bench = false
+
+# Detached from the workspace on purpose: a fuzz crate builds only under
+# `cargo fuzz` (libfuzzer sanitizer flags), never in the workspace gates.
+[workspace]

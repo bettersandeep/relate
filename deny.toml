@@ -3,7 +3,8 @@
 # - The nightly RustSec advisory scan
 #   (.github/workflows/dependency-advisories.yml). Only `cargo deny check
 #   advisories` runs there, against the repo-root Cargo.lock and the fuzz
-#   crate's lock (surfaces/relate-ffi/fuzz) and the RustSec advisory
+#   crates' locks (surfaces/relate-ffi/fuzz, surfaces/relate-serve/fuzz,
+#   relate/relate/fuzz) and the RustSec advisory
 #   database cargo-deny fetches at run time — the [advisories] section
 #   below. Every other ecosystem's advisories are triaged in
 #   osv-scanner.toml, and the container images' in .trivyignore.yaml. A

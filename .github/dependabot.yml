@@ -11,7 +11,8 @@
 # the same manifests, including the Bolt driver smokes' Java and Go
 # manifests: a manifest the scan reads but Dependabot does not is an
 # advisory nobody is prompted to bump. The open-fuzz crate's lock
-# (relate/relate/fuzz) is deliberately not an entry: it must stay the
+# (relate/relate/fuzz) and the pre-auth fuzz crate's
+# (surfaces/relate-serve/fuzz) are deliberately not entries: it must stay the
 # workspace lock plus the harness crates (scripts/check_fuzz_lock.py,
 # repaired only with --reseed), so independent bumps there would break
 # that gate; cargo-deny covers its advisories nightly.

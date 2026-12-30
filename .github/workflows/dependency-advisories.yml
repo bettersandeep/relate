@@ -11,9 +11,9 @@ name: dependency advisories
 # Four scanners, one triage home per finding, each in the tool's own config
 # and every ignore carrying a reason and an expiry:
 # - rust: cargo-deny against the RustSec database, over every Cargo lock the
-#   repository ships (the workspace, and the two fuzz crates, each its own
-#   workspace with its own lock: surfaces/relate-ffi/fuzz and
-#   relate/relate/fuzz). testing/relate-vortex-lab is not scanned: the
+#   repository ships (the workspace, and the three fuzz crates, each its own
+#   workspace with its own lock: surfaces/relate-ffi/fuzz,
+#   surfaces/relate-serve/fuzz and relate/relate/fuzz). testing/relate-vortex-lab is not scanned: the
 #   experimental Vortex code is outside the gates until it is reworked.
 #   Triage lives in deny.toml; an ignore past its `# expiry:` date fails the
 #   run (scripts/check_deny_expiry.py), as osv-scanner's effectiveUntil does.
@@ -68,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         # The directory of each Cargo lock.
-        lock: [".", "surfaces/relate-ffi/fuzz", "relate/relate/fuzz"]
+        lock: [".", "surfaces/relate-ffi/fuzz", "surfaces/relate-serve/fuzz", "relate/relate/fuzz"]
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
         if: runner.os == 'Linux'

@@ -294,10 +294,11 @@ yourself, never merge over a red gate: escalate to the human driver.
   in the corpus when a reference answer exceeds the budget or inconclusive
   statements pass 10% of those that reached the reference; never raise the
   budget or the percentage to pass.
-- **Fuzz lock** (`relate/relate/fuzz/Cargo.lock`, checked by
-  `scripts/check_fuzz_lock.py`): the open-fuzz lane fuzzes the dependency build
-  the product ships, so the lock is a subset of the workspace `Cargo.lock` plus
-  the three harness crates; repair it with `--reseed`, never
+- **Fuzz lock** (`relate/relate/fuzz/Cargo.lock` and
+  `surfaces/relate-serve/fuzz/Cargo.lock`, checked by
+  `scripts/check_fuzz_lock.py`): the open-fuzz and pre-auth fuzz lanes fuzz the
+  dependency build the product ships, so each lock is a subset of the workspace
+  `Cargo.lock` plus its harness crates; repair it with `--reseed`, never
   `cargo generate-lockfile`, and escalate a reseed that adds any other crate.
 - **Main push CI is the fast lane** (ADR-1029): a push to main runs change
   detection, `Main compiles`, `Main guards` and fmt, never cancelled, one run

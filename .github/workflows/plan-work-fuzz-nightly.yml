@@ -15,6 +15,10 @@ name: plan-work fuzz nightly
 # fuzzer must find within 2 minutes (the lane's proof that it can catch a
 # crash). cargo-fuzz and the nightly toolchain are pinned below and used by
 # this job only; the corpus is cached from main runs only.
+#
+# The `surface-fuzz` job runs the pre-auth decoder targets of the network
+# surfaces (surfaces/relate-serve/fuzz: Bolt PackStream, MCP JSON-RPC), 300 s
+# per target, with the same pinned cargo-fuzz and nightly.
 
 on:
   schedule:
@@ -544,4 +548,162 @@ jobs:
         with:
           name: ffi-fuzz-artifacts-${{ matrix.target }}
           path: surfaces/relate-ffi/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  # The pre-auth decoder fuzz targets of the surfaces (cargo-fuzz): Bolt
+  # PackStream and MCP JSON-RPC, three matrix legs of 300 s, one runner each.
+  # Its own crate (surfaces/relate-serve/fuzz) and lock, like the C ABI's: the
+  # engine's fuzz crate depends on no surface. The seeded-defect legs of the
+  # open-fuzz job prove the same cargo-fuzz and toolchain can catch a crash.
+  surface-fuzz:
+    name: surface fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: packstream_decode
+            seconds: 300
+          - target: packstream_roundtrip
+            seconds: 300
+          - target: mcp_message
+            seconds: 300
+    env:
+      FUZZ_NIGHTLY: nightly-2026-12-01
+      TARGET: ${{ matrix.target }}
+      BUDGET_S: ${{ matrix.seconds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The pin is the dev-tools table's (ADR-1052), read once for the cache
+      # key and the install step below.
+      - name: Read the cargo-fuzz pin
+        run: echo "CARGO_FUZZ_VERSION=$(python3 scripts/dev_tools.py get cargo-fuzz)" >> "$GITHUB_ENV"
+
+      # The pinned stable toolchain and linker preamble; this lane's own
+      # target dir is the fuzz crate's, so the shared workspace cache and
+      # mold (sanitizer flags) stay off.
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          cache: "false"
+          mold: "false"
+
+      - name: Install the nightly toolchain (this lane only)
+        run: rustup toolchain install "$FUZZ_NIGHTLY" --profile minimal
+
+      - name: Restore cargo-fuzz
+        id: cargo-fuzz
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ runner.os }}
+
+      - name: Install cargo-fuzz (pinned)
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true'
+        run: timeout 1200 cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      - name: Save cargo-fuzz
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ runner.os }}
+
+      # The corpus grows on main only; a branch dispatch restores it and
+      # never saves.
+      - name: Restore the corpus
+        id: corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-serve/fuzz/corpus/${{ matrix.target }}
+          key: surface-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: surface-fuzz-corpus-${{ matrix.target }}-
+
+      # The fuzz crate's own target dir (sanitizer builds of the engine) is
+      # more than half of a leg's runner time cold. Keyed on the fuzz lock,
+      # the nightly and the ISO week, so dependencies stay warm and the
+      # workspace crates refresh weekly; saved from main only.
+      - name: Cache key week
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the fuzz build
+        id: fuzz-build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-serve/fuzz/target
+          key: surface-fuzz-build-${{ env.FUZZ_NIGHTLY }}-${{ steps.week.outputs.week }}-${{ hashFiles('surfaces/relate-serve/fuzz/Cargo.lock') }}
+          restore-keys: surface-fuzz-build-${{ env.FUZZ_NIGHTLY }}-
+
+      # Build apart from the timed run (the compile must not eat the fuzz
+      # budget). The committed seeds are expanded into the corpus first.
+      - name: Build the target
+        working-directory: surfaces/relate-serve/fuzz
+        run: |
+          ./seeds.sh
+          timeout 1500 cargo +"$FUZZ_NIGHTLY" fuzz build "$TARGET"
+
+      - name: Save the fuzz build
+        if: steps.fuzz-build.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-serve/fuzz/target
+          key: surface-fuzz-build-${{ env.FUZZ_NIGHTLY }}-${{ steps.week.outputs.week }}-${{ hashFiles('surfaces/relate-serve/fuzz/Cargo.lock') }}
+
+      # A target must finish its budget without a crash. A timeout that
+      # fires (exit 124) is a CUTOFF, never a pass and never a finding.
+      - name: Run the target
+        working-directory: surfaces/relate-serve/fuzz
+        run: |
+          set +e
+          timeout $(( BUDGET_S + 300 )) cargo +"$FUZZ_NIGHTLY" fuzz run "$TARGET" -- -max_total_time=$BUDGET_S -timeout=30 2>&1 | tee ../../../fuzz.log
+          status=${PIPESTATUS[0]}
+          . "$GITHUB_WORKSPACE/scripts/remediation.sh"
+          if [ "$status" -eq 124 ]; then
+            echo "::error::CUTOFF: the run exceeded its budget without finishing; not a finding"
+            remediation "Surface fuzz (cutoff)" \
+              "the lane's time budget is a timebox (AGENTS.md: every long-running command runs in a timebox)" \
+              "A cutoff is a hang or a mis-sized budget, not a finding and not a pass: read fuzz.log for the step it stopped in and fix the hang; do not raise BUDGET_S to make a run finish." \
+              "a fuzz target that cannot finish its budget on main is a nightly finding: file a ticket (infra, correctness) with the log."
+            exit 124
+          fi
+          if [ "$status" -ne 0 ]; then
+            remediation "Surface fuzz (finding)" \
+              "a panic, hang or over-allocation in a pre-auth decoder is reachable by any peer before authentication" \
+              "Take the crashing input from fuzz.log or the uploaded artifact, replay it with cargo fuzz run, fix the decoder, and check the minimized input in as a regression case." \
+              "a real crash on main is a defect in a network surface: file a ticket (surface, correctness) before fixing; a change to the wire contract needs the human driver."
+          fi
+          exit "$status"
+
+      - name: Save the corpus
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: surfaces/relate-serve/fuzz/corpus/${{ matrix.target }}
+          key: surface-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### surface fuzz: ${TARGET}"
+            echo
+            echo "Budget: ${BUDGET_S} s (cargo-fuzz ${CARGO_FUZZ_VERSION}, ${FUZZ_NIGHTLY})"
+            echo
+            echo '```'
+            tail -n 30 fuzz.log 2>/dev/null || echo "no fuzzer output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep a crash artifact
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: surface-fuzz-artifacts-${{ matrix.target }}
+          path: surfaces/relate-serve/fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
