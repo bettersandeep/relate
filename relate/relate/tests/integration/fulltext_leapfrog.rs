@@ -100,6 +100,65 @@ fn the_leapfrog_hit_scores_the_bits_the_or_spelling_gives_it() {
     }
 }
 
+/// A mandatory OR group's live alternatives drive the intersection as one
+/// union: the union's documents are the candidates and the required
+/// `common` list is sought to them, once per candidate. Every spelling and
+/// operand source lands on the same work profile, and the two hits score
+/// the bits the OR spelling gives them.
+#[test]
+fn a_mandatory_or_group_drives_from_its_alternatives_union() {
+    let mut c = store();
+    for (terms, postings_read) in [("ban OR needle", 4), ("rare2 OR needle", 5)] {
+        let reference = format!("({terms}) OR common");
+        let (_, or_rows) = profile_search(&mut c, "Doc", "ft", &reference, QuerySource::Param);
+        let expected = score_bits(&or_rows);
+        for query in [
+            format!("({terms}) AND common"),
+            format!("common AND ({terms})"),
+            format!("+common +({terms})"),
+        ] {
+            for source in spellings(&query) {
+                let (facts, rows) = profile_search(&mut c, "Doc", "ft", &query, source);
+                assert_eq!(facts.postings_read, postings_read, "{query}: {facts:?}");
+                assert_eq!(facts.docs_scored, 2, "{query}: {facts:?}");
+                assert_eq!(score_bits(&rows), expected[..2], "{query}");
+            }
+        }
+    }
+}
+
+/// A boost changes the score, never the work: the boosted group reads the
+/// same four entries. A `MUST NOT` follower is read at the one candidate it
+/// sits past, and it still culls the second candidate.
+#[test]
+fn a_boosted_or_group_and_a_must_not_follower_keep_the_union_driver() {
+    let mut c = store();
+    for (query, postings_read, docs_scored) in [
+        ("(ban^2 OR needle) AND common", 4, 2),
+        ("(ban OR needle) AND common -extra", 5, 1),
+    ] {
+        let (facts, _) = profile_search(&mut c, "Doc", "ft", query, QuerySource::Literal(query));
+        assert_eq!(facts.postings_read, postings_read, "{query}: {facts:?}");
+        assert_eq!(facts.docs_scored, docs_scored, "{query}: {facts:?}");
+    }
+}
+
+/// An OR-only query has no required unit to drive, so it keeps the
+/// sequential merge and reads just the alternatives' own entries.
+#[test]
+fn an_or_only_query_reads_the_alternatives_sequentially() {
+    let mut c = store();
+    let (facts, rows) = profile_search(
+        &mut c,
+        "Doc",
+        "ft",
+        "ban OR needle",
+        QuerySource::Literal("ban OR needle"),
+    );
+    assert_eq!(facts.postings_read, 2, "{facts:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
 /// A dense control: `evenx` in half the documents beside `common` in all
 /// of them. Seeking would cost more than reading through, so the cost
 /// comparison keeps the sequential merge and the full postings are read.

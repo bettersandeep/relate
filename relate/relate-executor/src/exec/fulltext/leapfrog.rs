@@ -1,13 +1,14 @@
-//! The leapfrog candidate stream (ADR-0951, ADR-1031): when a query's required
-//! leaves (the `Must` spine, [`EvalGroup::required_leaves`], and a
-//! mandatory group's only live alternative) are all seekable posting
-//! lists, the merge visits only the documents every
-//! required leaf carries. It leapfrogs the required leaves, rarest first:
-//! the rarest leaf proposes a document, each other required leaf seeks to
-//! it ([`Source::next_ge`]), and a leaf that lands past it raises the
-//! proposal for the whole round. Every other cursor (a `Should` or
-//! `MustNot` clause, a required group's alternatives) is read at the
-//! surviving documents only.
+//! The leapfrog candidate stream (ADR-0951, ADR-1031, ADR-1074): when a
+//! query's required units ([`EvalGroup::required_units`]: the `Must` spine, a
+//! mandatory group's only live alternative, and a mandatory group's several
+//! live alternatives as one union) are all seekable posting lists, the merge
+//! visits only the documents every required unit carries. It leapfrogs the
+//! required units, rarest first: the rarest unit proposes a document, each
+//! other required unit seeks to it ([`Source::next_ge`]), and a unit that
+//! lands past it raises the proposal for the whole round. A unit of several
+//! leaves proposes a document any one of them carries; every other cursor (a
+//! `Should` or `MustNot` clause, an alternative outside the union) is read at
+//! the surviving documents only.
 //!
 //! It chooses which documents the merge looks at, nothing else: at a
 //! surviving document the `(cursor, addend)` pairs are the ones
@@ -47,7 +48,8 @@ enum Head {
 /// The candidate stream of one leapfrog merge.
 pub(super) struct Leapfrog {
     heads: Vec<Head>,
-    /// The cursor indexes of each required leaf, rarest leaf first.
+    /// Each required unit's cursor indexes, rarest unit first; a unit's
+    /// cursors union and the units intersect.
     required: Vec<Vec<usize>>,
     /// Whether each cursor belongs to a required leaf; every other cursor is
     /// read at surviving documents only. The per-cursor state (`heads`, the
@@ -73,7 +75,7 @@ impl Leapfrog {
         if join == Join::Cost && !seeking_is_cheaper(cursors, &rarest) {
             return None;
         }
-        let required = rarest.leaves;
+        let required = rarest.units;
         let mut is_required = vec![false; cursors.len()];
         for &at in required.iter().flatten() {
             is_required[at] = true;
@@ -109,17 +111,17 @@ impl Leapfrog {
         }
     }
 
-    /// The first document at or past `target` any cursor of required leaf
-    /// `leaf` carries.
-    fn leaf_at_or_after(
+    /// The first document at or past `target` any cursor of required unit
+    /// `unit` carries.
+    fn unit_at_or_after(
         &mut self,
         cursors: &mut [Cursor<'_>],
-        leaf: usize,
+        unit: usize,
         target: u32,
     ) -> Option<u32> {
         let mut first = None;
-        for i in 0..self.required[leaf].len() {
-            let at = self.required[leaf][i];
+        for i in 0..self.required[unit].len() {
+            let at = self.required[unit][i];
             if let Some(doc) = self.at_or_after(cursors, at, target) {
                 first = Some(first.map_or(doc, |best: u32| best.min(doc)));
             }
@@ -127,7 +129,7 @@ impl Leapfrog {
         first
     }
 
-    /// The next document every required leaf carries, with every matching
+    /// The next document every required unit carries, with every matching
     /// `(cursor, addend)` pair (ascending by cursor) in `at_doc`.
     /// Cancellation is polled once per proposal round, the engine's
     /// sampled hot-loop cadence (`ExecGraph::cancel_tick`).
@@ -143,8 +145,8 @@ impl Leapfrog {
         };
         'round: loop {
             graph.cancel_tick()?;
-            for leaf in 0..self.required.len() {
-                let Some(doc) = self.leaf_at_or_after(cursors, leaf, candidate) else {
+            for unit in 0..self.required.len() {
+                let Some(doc) = self.unit_at_or_after(cursors, unit, candidate) else {
                     self.next_target = None;
                     return Ok(None);
                 };
@@ -184,30 +186,31 @@ impl Leapfrog {
     }
 }
 
-/// The required leaves' cursors, rarest first. It is both the ranking result
-/// and what the cost gate weighs: the first leaf is the driver, and
+/// The required units' cursors, rarest first. It is both the ranking result
+/// and what the cost gate weighs: the first unit is the driver, and
 /// `driver_df`, the figure that picked it, is also the number of driver
 /// steps the gate charges.
 struct Rarest {
-    /// Each required leaf's cursor indexes, rarest leaf first.
-    leaves: Vec<Vec<usize>>,
-    /// The driver (rarest) leaf's id, to tell its cursors from the rest.
-    driver_leaf: usize,
-    /// The driver's summed document frequency.
+    /// Each required unit's cursor indexes, rarest unit first.
+    units: Vec<Vec<usize>>,
+    /// The driver (rarest) unit's summed document frequency.
     driver_df: usize,
 }
 
-/// The required leaves ordered rarest first (document frequency summed over
-/// the leaf's cursors, ties to the lowest leaf index, so a query's two
+/// The required units ordered rarest first (document frequency summed over
+/// the unit's cursors, ties to the lowest leaf index, so a query's two
 /// spellings drive identically); `None` unless the query has a required
-/// leaf and every cursor of every required leaf can seek. A leaf is live
-/// when a cursor opened for it, which is what lets a mandatory group's only
-/// live alternative count as required - and seekable when every cursor of
-/// it can seek, which is what keeps a non-seekable lone alternative from
-/// costing the query the leapfrog its stated spine earns. Cursors are
-/// bucketed by leaf in one pass: the compiled query hands the merge a flat
-/// cursor slice, and carrying each leaf's span through `merge` would widen
-/// the shared signature for a grouping this one pass recovers.
+/// unit and every cursor of it can seek. A leaf is live when a cursor
+/// opened for it, which is what lets a mandatory group's one live
+/// alternative - or the union of its several - count as required; a unit
+/// with a non-seekable leaf is either dropped by
+/// [`EvalGroup::required_units`] (a lone or several-alternative group) or
+/// fails the whole-query eligibility here (a `Must` leaf), which is what
+/// keeps a non-seekable alternative from costing the stated spine the
+/// leapfrog it earns. Cursors are bucketed by leaf in one pass: the
+/// compiled query hands the merge a flat cursor slice, and carrying each
+/// leaf's span through `merge` would widen the shared signature for a
+/// grouping this one pass recovers.
 fn rarest_first(eval: &EvalGroup, cursors: &[Cursor<'_>]) -> Option<Rarest> {
     let mut by_leaf: Vec<Vec<usize>> = Vec::new();
     for (at, cursor) in cursors.iter().enumerate() {
@@ -216,7 +219,7 @@ fn rarest_first(eval: &EvalGroup, cursors: &[Cursor<'_>]) -> Option<Rarest> {
         }
         by_leaf[cursor.leaf].push(at);
     }
-    let leaves_required = eval.required_leaves(
+    let units_required = eval.required_units(
         &|leaf| by_leaf.get(leaf).is_some_and(|at| !at.is_empty()),
         &|leaf| {
             by_leaf.get(leaf).is_some_and(|at| {
@@ -227,25 +230,31 @@ fn rarest_first(eval: &EvalGroup, cursors: &[Cursor<'_>]) -> Option<Rarest> {
             })
         },
     );
-    let mut leaves = Vec::new();
-    for leaf in leaves_required {
-        // `rank_streamed` ends a scan whose required leaf has no cursor
-        // before any candidate stream opens, so every required leaf is here.
-        let at = by_leaf
-            .get_mut(leaf)
-            .map(std::mem::take)
-            .expect("a required leaf without a cursor ends the scan before a stream opens");
-        let df = at
-            .iter()
-            .map(|&at| cursors[at].stream.seekable_df())
-            .sum::<Option<usize>>()?;
-        leaves.push((df, leaf, at));
+    let mut units = Vec::new();
+    for unit in units_required {
+        let mut at_all = Vec::new();
+        let mut df = 0usize;
+        let mut first_leaf = usize::MAX;
+        for leaf in unit {
+            first_leaf = first_leaf.min(leaf);
+            // `rank_streamed` ends a scan whose required leaf has no cursor
+            // before any candidate stream opens, so every required leaf is
+            // here; a union unit is built from live leaves alone.
+            let at = by_leaf
+                .get_mut(leaf)
+                .map(std::mem::take)
+                .expect("a required leaf without a cursor ends the scan before a stream opens");
+            for &cursor in &at {
+                df = df.checked_add(cursors[cursor].stream.seekable_df()?)?;
+            }
+            at_all.extend(at);
+        }
+        units.push((df, first_leaf, at_all));
     }
-    leaves.sort_by_key(|&(df, leaf, _)| (df, leaf));
-    let &(driver_df, driver_leaf, _) = leaves.first()?;
+    units.sort_by_key(|&(df, leaf, _)| (df, leaf));
+    let &(driver_df, _, _) = units.first()?;
     Some(Rarest {
-        leaves: leaves.into_iter().map(|(.., at)| at).collect(),
-        driver_leaf,
+        units: units.into_iter().map(|(_, _, at)| at).collect(),
         driver_df,
     })
 }
@@ -265,8 +274,12 @@ fn seeking_is_cheaper(cursors: &[Cursor<'_>], rarest: &Rarest) -> bool {
             continue;
         };
         merge += df as f64;
-        if cursor.leaf != rarest.driver_leaf {
-            seeks += (df.max(1) as f64).log2();
+        seeks += (df.max(1) as f64).log2();
+    }
+    // The driver unit's own cursors advance step by step, not by seek.
+    for &at in &rarest.units[0] {
+        if let Some(df) = cursors[at].stream.seekable_df() {
+            seeks -= (df.max(1) as f64).log2();
         }
     }
     rarest.driver_df as f64 * (1.0 + seeks) < merge

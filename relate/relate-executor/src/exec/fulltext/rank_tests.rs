@@ -180,6 +180,14 @@ const QUERIES: &[&str] = &[
     "the AND zzqxv",
     "the AND alpha AND zzqxv",
     "the AND alpha AND the",
+    // A mandatory group of several live alternatives: the union of the
+    // alternatives drives, a repeated term's addend splits over one document,
+    // a `MUST NOT` sibling narrows an alternative, and a field group unions.
+    "the AND (alpha OR charlie)",
+    "the AND (alpha OR alpha^2)",
+    "the AND (alpha OR (charlie -bravo))",
+    "the AND (alpha OR charlie OR delta)",
+    "(title:alpha OR title:charlie) AND body:the",
 ];
 
 /// The windows the battery runs under: a small window, a page, and a

@@ -143,3 +143,8 @@ two-term path is not added.
   `Should` alternative contributes that alternative's leaves to the required
   spine. The leapfrog, the cost comparison, the eligibility and the accounting
   above stand unchanged.
+- [ADR-1074](./1074-fulltext-mandatory-or-group-union-driver.md) widens it
+  again: a mandatory group with two or more live `Should` alternatives
+  contributes the union of their live leaves as one required unit. The
+  leapfrog, the cost comparison, the eligibility and the accounting above
+  stand unchanged.

@@ -85,6 +85,29 @@ impl EvalNode {
             Self::Group(group) => group.can_match(live),
         }
     }
+
+    /// The live leaves a document could match this node through: a leaf's
+    /// own, and a group's every `Must` or `Should` clause's, recursively (a
+    /// `MustNot` clause only excludes, so it matches nothing). A superset of
+    /// the node's match set, which is what a union unit needs.
+    fn matching_leaves(&self, live: &impl Fn(usize) -> bool) -> Vec<usize> {
+        match self {
+            Self::Leaf(leaf) => {
+                if live(*leaf) {
+                    vec![*leaf]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::Group(group) => {
+                let mut leaves = Vec::new();
+                for clause in group.clauses.iter().filter(|c| c.occur != Occur::MustNot) {
+                    leaves.extend(clause.node.matching_leaves(live));
+                }
+                leaves
+            }
+        }
+    }
 }
 
 impl EvalGroup {
@@ -98,56 +121,71 @@ impl EvalGroup {
             .any(|c| c.occur == Occur::Must && !c.node.can_match(live))
     }
 
-    /// The leaves every admitted document must match, in query order. A
-    /// `Must` leaf is required, and a `Must` group requires the leaves of
-    /// its own `Must` clauses. A group with no `Must` of its own requires no
-    /// particular leaf while two or more of its `Should` alternatives can
-    /// still match; when `live` leaves it exactly one, every admitted
-    /// document of the group must come through that alternative, so its
-    /// leaves are contributed too - but only when every one of them can
-    /// `seek`, so a non-seekable lone alternative (a wildcard or phrase)
-    /// leaves the stated spine, and the leapfrog it may earn, intact. A
-    /// `Should` clause of a group with a `Must`, and any `MustNot` clause,
-    /// requires nothing. [`Self::has_unsatisfiable_must`] and
-    /// [`Self::can_match`] walk the same spine for the narrower question of
-    /// whether it can still be satisfied.
-    pub(super) fn required_leaves(
+    /// The required units of every admitted document, in query order: each
+    /// unit a set of leaves whose union every admitted document carries, a
+    /// single leaf being a unit of one. A `Must` leaf is a unit of its own,
+    /// and a `Must` group contributes the units of its own `Must` clauses,
+    /// recursively. A group with no `Must` of its own admits on any `Should`:
+    /// one live alternative is necessary and contributes its units as they
+    /// are, and two or more live alternatives require the union of their live
+    /// leaves as one unit. A `Should` clause of a group with a `Must`, and
+    /// any `MustNot` clause, requires nothing. A unit is contributed only when
+    /// its leaves can `seek`, so a non-seekable alternative (a wildcard or
+    /// phrase) is left off the spine, and the leapfrog the stated spine earns
+    /// stays intact; a `Must` unit's own seekability is
+    /// [`super::leapfrog`]'s whole-query eligibility decision.
+    /// [`Self::has_unsatisfiable_must`] and [`Self::can_match`] walk the same
+    /// spine for the narrower question of whether it can still be satisfied.
+    pub(super) fn required_units(
         &self,
         live: &impl Fn(usize) -> bool,
         seek: &impl Fn(usize) -> bool,
-    ) -> Vec<usize> {
-        let mut required = Vec::new();
-        self.collect_required(&mut required, live, seek);
-        required
+    ) -> Vec<Vec<usize>> {
+        let mut units = Vec::new();
+        self.collect_required(&mut units, live, seek);
+        units
     }
 
     fn collect_required(
         &self,
-        required: &mut Vec<usize>,
+        units: &mut Vec<Vec<usize>>,
         live: &impl Fn(usize) -> bool,
         seek: &impl Fn(usize) -> bool,
     ) {
         if self.clauses.iter().any(|c| c.occur == Occur::Must) {
             for clause in self.clauses.iter().filter(|c| c.occur == Occur::Must) {
                 match &clause.node {
-                    EvalNode::Leaf(leaf) => required.push(*leaf),
-                    EvalNode::Group(group) => group.collect_required(required, live, seek),
+                    EvalNode::Leaf(leaf) => units.push(vec![*leaf]),
+                    EvalNode::Group(group) => group.collect_required(units, live, seek),
                 }
             }
             return;
         }
         // No `Must` of its own: the group admits on any `Should` matching.
-        let mut live_should = self.live_should(live);
-        let (Some(clause), None) = (live_should.next(), live_should.next()) else {
+        let mut live_should = self.live_should(live).peekable();
+        let Some(first) = live_should.next() else {
             return;
         };
-        let mut alternative = Vec::new();
-        match &clause.node {
-            EvalNode::Leaf(leaf) => alternative.push(*leaf),
-            EvalNode::Group(group) => group.collect_required(&mut alternative, live, seek),
+        if live_should.peek().is_none() {
+            // One live alternative: necessary, so its units join the spine.
+            let mut alternative = Vec::new();
+            match &first.node {
+                EvalNode::Leaf(leaf) => alternative.push(vec![*leaf]),
+                EvalNode::Group(group) => group.collect_required(&mut alternative, live, seek),
+            }
+            if alternative.iter().flatten().all(|&leaf| seek(leaf)) {
+                units.extend(alternative);
+            }
+            return;
         }
-        if alternative.iter().all(|&leaf| seek(leaf)) {
-            required.extend(alternative);
+        // Two or more live alternatives: every admitted document comes through
+        // one of them, so the union of their live leaves is necessary.
+        let mut union = first.node.matching_leaves(live);
+        for clause in live_should {
+            union.extend(clause.node.matching_leaves(live));
+        }
+        if !union.is_empty() && union.iter().all(|&leaf| seek(leaf)) {
+            units.push(union);
         }
     }
 

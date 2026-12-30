@@ -77,3 +77,11 @@ rather than reading it away.
   nested and wildcard-dead single-live groups) and the two-live and
   non-seekable cases; the integration work pins for the one-live group are
   re-pinned, answers unchanged.
+
+## Later references
+
+- [ADR-1074](./1074-fulltext-mandatory-or-group-union-driver.md) generalises
+  the one-live rule to two or more live alternatives: they contribute the
+  union of their live leaves as one required unit. What a two-live group does
+  on the spine therefore changes from this record's Consequences; everything
+  else above stands.

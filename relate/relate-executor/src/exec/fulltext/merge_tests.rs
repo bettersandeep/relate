@@ -330,7 +330,7 @@ fn ineligible_shapes_keep_the_sequential_merge() {
 fn eligible_shapes_the_cost_comparison_keeps_sequential() {
     let g = skewed_store();
     let graph = ExecGraph::read(&g);
-    for query in ["common AND (needle OR pin)", "common AND NOT needle"] {
+    for query in ["common AND (needle OR half)", "common AND NOT needle"] {
         let sequential = scan_with(&graph, "sk", query, Join::Sequential);
         let leapfrog = scan_with(&graph, "sk", query, Join::Leapfrog);
         assert_eq!(sequential.2, leapfrog.2, "{query:?}");
@@ -506,18 +506,57 @@ fn a_mandatory_groups_only_live_alternative_drives_the_intersection() {
     }
 }
 
-/// The spine is unchanged where no single leaf is entailed: two live
-/// alternatives leave the group requiring no particular leaf, and a lone
-/// live alternative that cannot seek keeps the sequential merge. Both answer
-/// what the sequential merge answers.
+/// A mandatory OR group's live alternatives drive the intersection as one
+/// union: the union's documents are the candidates and the required `common`
+/// list is sought to them, once per candidate. Each row pins the answer to
+/// the sequential merge's, bit for bit, and the reads to the alternatives'
+/// entries plus one `common` seek per candidate.
 #[test]
-fn live_alternatives_that_do_not_single_out_a_seekable_leaf() {
+fn a_mandatory_or_group_drives_from_its_alternatives_union() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for (index, query, expected) in [
+        // `lone` (1 entry) and `needle` (4) union into five candidates.
+        ("sk", "common AND (lone OR needle)", (10, 5)),
+        // Two disjoint four-document alternatives: eight candidates.
+        ("sk", "(needle OR twin) AND common", (16, 8)),
+        // `half` admits only the even candidates; the union still drives.
+        ("sk", "half AND (needle OR twin)", (12, 4)),
+        // Document 7 carries both terms: nine entries union into eight.
+        ("sk", "common AND (needle OR pin)", (17, 8)),
+        // A boosted, dead-alternative group lands on the same union.
+        ("sk", "+common +(pin^2 needle missing)^3", (17, 8)),
+        // A repeated term opens its list twice: thirteen entries.
+        ("sk", "common AND (needle OR needle^2 OR pin)", (21, 8)),
+        // Two fields: each leaf unions its field cursors.
+        ("sk2", "text:common AND (needle OR pin)", (21, 8)),
+    ] {
+        let sequential = scan_with(&graph, index, query, Join::Sequential);
+        let actual = scan_with(&graph, index, query, Join::Cost);
+        assert_eq!((actual.0, actual.1), expected, "{query:?}");
+        assert_eq!(
+            actual.2, sequential.2,
+            "{query:?}: ids, order and score bits"
+        );
+        assert_eq!(
+            scan_with(&graph, index, query, Join::Leapfrog).2,
+            sequential.2,
+            "{query:?}"
+        );
+    }
+}
+
+/// A mandatory OR group earns no seek when its union is dense or cannot
+/// seek: a large union beside `common`, or a wildcard alternative, keeps the
+/// sequential merge. Both answer what the leapfrog answers.
+#[test]
+fn a_dense_or_non_seekable_union_keeps_the_sequential_merge() {
     let g = skewed_store();
     let graph = ExecGraph::read(&g);
     for query in [
-        "common AND (lone OR needle)",
-        "common AND (lone OR half)",
-        "common AND (needle OR pin)",
+        // The union (1,004 entries) is no cheaper than reading through.
+        "common AND (needle OR half)",
+        // A wildcard alternative leaves the union off the spine.
         "common AND (lone* OR absent)",
     ] {
         let sequential = scan_with(&graph, "sk", query, Join::Sequential);
