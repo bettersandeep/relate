@@ -175,29 +175,42 @@ pub fn is_key(expr: &Expr, var: &SmallName, key: &SmallName) -> bool {
     var_prop(expr).is_some_and(|(v, k)| v == var && k == key)
 }
 
-/// Whether `conjunct` is exactly `var.key IS NOT NULL` — the bare guard,
-/// the one shape of [`rejects_null_property`] that keeps every non-null
-/// value of the key and nothing else.
+/// Whether `conjunct` is `var.key IS NOT NULL` or `NOT (var.key IS NULL)` —
+/// the bare guard, the one shape of [`rejects_null_property`] that keeps every
+/// non-null value of the key and nothing else.
 pub fn is_not_null_guard(conjunct: &Expr, var: &SmallName, key: &SmallName) -> bool {
-    matches!(
-        conjunct,
-        Expr::Unary { op: UnaryOp::IsNotNull, expr } if is_key(expr, var, key)
-    )
+    match conjunct {
+        Expr::Unary {
+            op: UnaryOp::IsNotNull,
+            expr,
+        } => is_key(expr, var, key),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } => matches!(
+            inner.as_ref(),
+            Expr::Unary { op: UnaryOp::IsNull, expr } if is_key(expr, var, key)
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `conjunct` is `false` or `null` whenever `var.key` is null, with
 /// `var.key` a bare operand: a predicate (`=`, `<>`, `<`, `<=`, `>`, `>=`,
 /// `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` — [`is_pred_op`], the
-/// one table) or `IS NOT NULL` over it, a `NOT` over a bare comparison of it
-/// (not `IN`: `null IN []` is `false`), an `AND` with such a side, or an
-/// `OR` whose every arm is such. A `WHERE` keeps only rows its conjuncts
-/// answer true, so a conjunct that rejects a null property leaves the key
-/// known non-null. A function or expression over the key
+/// one table) or `IS NOT NULL` / `NOT (IS NULL)` over it, a `NOT` over a bare
+/// comparison of it (not `IN`: `null IN []` is `false`), an `AND` with such a
+/// side, or an `OR` whose every arm is such. A `WHERE` keeps only rows its
+/// conjuncts answer true, so a conjunct that rejects a null property leaves
+/// the key known non-null. A function or expression over the key
 /// (`coalesce(n.p, 0) > 1`, `n.p + 0`), `IS NULL`, a `NOT` over anything
-/// but a bare comparison, and an `OR` arm that does not constrain the key
-/// do not count — the one policy the
+/// but a bare comparison or `IS NULL`, and an `OR` arm that does not constrain
+/// the key do not count — the one policy the
 /// planner's narration and the executor's ordered index scan share.
 pub fn rejects_null_property(conjunct: &Expr, var: &SmallName, key: &SmallName) -> bool {
+    if is_not_null_guard(conjunct, var, key) {
+        return true;
+    }
     let names_key = |expr: &Expr| is_key(expr, var, key);
     match conjunct {
         Expr::Binary {
@@ -223,8 +236,7 @@ pub fn rejects_null_property(conjunct: &Expr, var: &SmallName, key: &SmallName) 
             Expr::Binary { op, left, right }
                 if is_pred_op(*op) && *op != BinaryOp::In && (names_key(left) || names_key(right))
         ),
-        // The one `IS NOT NULL` recognizer.
-        _ => is_not_null_guard(conjunct, var, key),
+        _ => false,
     }
 }
 
@@ -328,7 +340,13 @@ mod null_reject_tests {
             op: UnaryOp::IsNull,
             expr: Box::new(prop("n", "p")),
         };
-        assert!(!rejects(&not(is_null)));
+        let not_is_null = not(is_null);
+        assert!(rejects(&not_is_null));
+        assert!(is_not_null_guard(
+            &not_is_null,
+            &SmallName::from_name("n"),
+            &SmallName::from_name("p"),
+        ));
     }
 
     #[test]

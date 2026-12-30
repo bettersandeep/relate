@@ -356,6 +356,23 @@ impl Graph {
         lower: &OrderedWalkStart,
         upper: &OrderedWalkStart,
     ) -> Option<OrderedPostedWalk> {
+        let walk =
+            self.ordered_posted_walk_in_window_unrecorded(label, key, direction, ts, lower, upper)?;
+        self.record_walk_read(&walk);
+        Some(walk)
+    }
+
+    /// [`Self::ordered_posted_walk_in_window`] without recording the index read
+    /// until the arm actually opens ([`Self::record_walk_read`]).
+    pub(crate) fn ordered_posted_walk_in_window_unrecorded(
+        &self,
+        label: &str,
+        key: &str,
+        direction: Extremum,
+        ts: u64,
+        lower: &OrderedWalkStart,
+        upper: &OrderedWalkStart,
+    ) -> Option<OrderedPostedWalk> {
         let lower_cursor = lower.to_cursor()?;
         let upper_cursor = upper.to_cursor()?;
         let pair = self.ordered_posted_pair_at(label, key, ts)?;
@@ -373,7 +390,6 @@ impl Graph {
             Extremum::Min => (lower_cursor, upper_cursor),
             Extremum::Max => (upper_cursor, lower_cursor),
         };
-        self.record_range_read(pair.0, pair.1);
         Some(OrderedPostedWalk {
             pair,
             ts,

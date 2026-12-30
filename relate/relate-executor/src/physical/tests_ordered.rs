@@ -123,7 +123,10 @@ fn ints(rows: &[Vec<Value>]) -> Vec<Option<i64>> {
 fn ordered_shape_lowers_to_concat_with_arms_in_null_order() {
     let g = items_graph(0);
     let asc = compile(&g, "MATCH (n:Item) RETURN n.k ORDER BY n.k LIMIT 2").expect("lowers");
-    let PhysicalOp::Limit { input, skip, limit } = &asc.root else {
+    let PhysicalOp::ChooseAccess { preferred, .. } = &asc.root else {
+        panic!("choose access root");
+    };
+    let PhysicalOp::Limit { input, skip, limit } = preferred.as_ref() else {
         panic!("limit root");
     };
     assert_eq!(*skip, PageBound::Const(0));
@@ -142,7 +145,10 @@ fn ordered_shape_lowers_to_concat_with_arms_in_null_order() {
         "MATCH (n:Item) RETURN n.k ORDER BY n.k DESC SKIP $s LIMIT $l",
     )
     .expect("lowers");
-    let PhysicalOp::Limit { input, skip, limit } = &desc.root else {
+    let PhysicalOp::ChooseAccess { preferred, .. } = &desc.root else {
+        panic!("choose access root");
+    };
+    let PhysicalOp::Limit { input, skip, limit } = preferred.as_ref() else {
         panic!("limit root");
     };
     assert_eq!(*skip, PageBound::Param("s".into()));
@@ -163,18 +169,27 @@ fn ordered_shape_declines_what_it_does_not_cover() {
     let g = items_graph(0);
     exec_autocommit(&g, "CREATE TEXT INDEX item_t FOR (n:Item) ON (n.t)").unwrap();
     exec_autocommit(&g, "CREATE POINT INDEX item_p FOR (n:Item) ON (n.p)").unwrap();
+    // S2: USING SCAN, non-RANGE covers, undeclared keys and unlabeled scans
+    // prune the index alternative at compile time and lower to scan + TopK.
     for q in [
-        // USING SCAN names the scan: the hint wins.
         "MATCH (n:Item) USING SCAN n:Item RETURN n.k ORDER BY n.k LIMIT 2",
-        // Covered only by TEXT / POINT, no RANGE.
         "MATCH (n:Item) RETURN n.t ORDER BY n.t LIMIT 2",
         "MATCH (n:Item) RETURN n.p ORDER BY n.p LIMIT 2",
-        // Undeclared key, multi-key, alias key, other variable, distinct, no label.
         "MATCH (n:Item) RETURN n.v ORDER BY n.v LIMIT 2",
+        "MATCH (n) RETURN n.k ORDER BY n.k LIMIT 2",
+    ] {
+        let plan = compile(&g, q).unwrap_or_else(|| panic!("must lower to TopK: {q}"));
+        assert!(
+            matches!(plan.root, PhysicalOp::Project { ref input, .. } if matches!(input.as_ref(), PhysicalOp::TopK { .. })),
+            "index alternative must be pruned for {q}: {:?}",
+            plan.root
+        );
+    }
+    // Multi-key, alias key, DISTINCT and expression keys still decline.
+    for q in [
         "MATCH (n:Item) RETURN n.k ORDER BY n.k, n.v LIMIT 2",
         "MATCH (n:Item) RETURN n.k AS x ORDER BY x LIMIT 2",
         "MATCH (n:Item) RETURN DISTINCT n.k ORDER BY n.k LIMIT 2",
-        "MATCH (n) RETURN n.k ORDER BY n.k LIMIT 2",
         "MATCH (n:Item) RETURN n.k ORDER BY n.k + 1 LIMIT 2",
     ] {
         assert!(compile(&g, q).is_none(), "must not lower: {q}");
@@ -259,6 +274,11 @@ fn residual_the_bytecode_cannot_express_runs_as_filter_expr() {
             | PhysicalOp::Project { input, .. }
             | PhysicalOp::Limit { input, .. } => has_filter_expr(input),
             PhysicalOp::Concat { arms } => arms.iter().any(has_filter_expr),
+            PhysicalOp::ChooseAccess {
+                preferred,
+                fallback,
+            } => has_filter_expr(preferred) && has_filter_expr(fallback),
+            PhysicalOp::TopK { input, .. } => has_filter_expr(input),
             _ => false,
         }
     }
@@ -577,15 +597,23 @@ fn a_commit_between_admission_and_open_declines_to_the_interpreter() {
     let phys = compile(&g, q).expect("lowers");
     let admitted = g.pin_now().unwrap();
     let schema = g.schema_snapshot();
-    assert!(phys
-        .open(&ExecGraph::read_at(&g, admitted.ts()).with_schema(&schema))
-        .is_some());
+    assert!(!phys
+        .open(
+            &ExecGraph::read_at(&g, admitted.ts()).with_schema(&schema),
+            &no_params(),
+        )
+        .expect("opens")
+        .used_fallback());
     // A commit lands after the statement's snapshot was taken, before its open.
     exec_autocommit(&g, "CREATE (:Item {k: 99, v: 77})").unwrap();
     assert!(
-        phys.open(&ExecGraph::read_at(&g, admitted.ts()).with_schema(&schema))
-            .is_none(),
-        "the open declines before any row flows"
+        phys.open(
+            &ExecGraph::read_at(&g, admitted.ts()).with_schema(&schema),
+            &no_params(),
+        )
+        .expect("falls back to TopK")
+        .used_fallback(),
+        "stale snapshot switches to in-plan TopK fallback before any row flows"
     );
     let (on, _) = run_at(&g, admitted.ts(), q, &no_params(), true);
     let (off, _) = run_at(&g, admitted.ts(), q, &no_params(), false);
@@ -630,9 +658,13 @@ fn a_property_default_added_after_the_plan_compiled_declines_at_open() {
     let phys = compile(&g, q).expect("lowers");
     let schema = g.schema_snapshot();
     let before = g.pin_now().unwrap();
-    assert!(phys
-        .open(&ExecGraph::read_at(&g, before.ts()).with_schema(&schema))
-        .is_some());
+    assert!(!phys
+        .open(
+            &ExecGraph::read_at(&g, before.ts()).with_schema(&schema),
+            &no_params(),
+        )
+        .expect("opens")
+        .used_fallback());
     drop(before);
     // The DDL spelling is gated off in every build, so install the type the way
     // a restore does.
@@ -641,9 +673,13 @@ fn a_property_default_added_after_the_plan_compiled_declines_at_open() {
     let schema = g.schema_snapshot();
     let after = g.pin_now().unwrap();
     assert!(
-        phys.open(&ExecGraph::read_at(&g, after.ts()).with_schema(&schema))
-            .is_none(),
-        "the cached plan cannot know of the default; the open does"
+        phys.open(
+            &ExecGraph::read_at(&g, after.ts()).with_schema(&schema),
+            &no_params(),
+        )
+        .expect("falls back to TopK")
+        .used_fallback(),
+        "the cached plan cannot know of the default; open switches to TopK fallback"
     );
     let (on, _) = run_at(&g, after.ts(), q, &no_params(), true);
     let (off, _) = run_at(&g, after.ts(), q, &no_params(), false);
@@ -660,13 +696,121 @@ fn a_relationship_constraint_does_not_cover_a_node_label_of_the_same_name() {
     .unwrap();
     exec_autocommit(&g, "CREATE (:Item {k: 1, v: 1}), (:Item {k: 2, v: 2})").unwrap();
     let q = "MATCH (n:Item) RETURN n.k ORDER BY n.k LIMIT 2";
-    assert!(compile(&g, q).is_none(), "no node index covers (Item, k)");
+    let without_node_idx = compile(&g, q).expect("lowers to TopK");
+    assert!(
+        !matches!(without_node_idx.root, PhysicalOp::ChooseAccess { .. }),
+        "no node index covers (Item, k): {:?}",
+        without_node_idx.root
+    );
     exec_autocommit(
         &g,
         "CREATE CONSTRAINT node_k FOR (n:Item) REQUIRE n.k IS UNIQUE",
     )
     .unwrap();
-    assert!(compile(&g, q).is_some(), "a node constraint does");
+    let with_node_idx = compile(&g, q).expect("lowers to ChooseAccess");
+    assert!(
+        matches!(with_node_idx.root, PhysicalOp::ChooseAccess { .. }),
+        "a node constraint covers (Item, k): {:?}",
+        with_node_idx.root
+    );
+}
+
+#[test]
+fn non_null_guard_and_not_is_null_elide_concat_and_null_arm() {
+    let g = items_graph(50);
+    let pin = g.pin_now().unwrap();
+    for q in [
+        "MATCH (n:Item) WHERE n.k IS NOT NULL RETURN n.k ORDER BY n.k LIMIT 5",
+        "MATCH (n:Item) WHERE NOT (n.k IS NULL) RETURN n.k ORDER BY n.k LIMIT 5",
+        "MATCH (n:Item) WHERE n.k >= 10 RETURN n.k ORDER BY n.k LIMIT 5",
+    ] {
+        let plan = compile(&g, q).expect("lowers");
+        let PhysicalOp::ChooseAccess { preferred, .. } = &plan.root else {
+            panic!("expected ChooseAccess for {q}");
+        };
+        let debug = format!("{preferred:?}");
+        assert!(
+            !debug.contains("Concat"),
+            "non-null guard must elide Concat/null arm for {q}: {debug}"
+        );
+        let (on, recs) = run_at(&g, pin.ts(), q, &no_params(), true);
+        let (off, _) = run_at(&g, pin.ts(), q, &no_params(), false);
+        assert_eq!(on.unwrap().rows, off.unwrap().rows, "{q}");
+        assert_eq!(recs[0].served_by, vec![":Item(k)".to_string()], "{q}");
+    }
+}
+
+#[test]
+fn bounded_ordered_window_starts_at_bound_and_stops_at_far_bound() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE RANGE INDEX item_k FOR (n:Item) ON (n.k)").unwrap();
+    exec_autocommit(&g, "UNWIND range(1, 100) AS i CREATE (:Item {k: i, v: i})").unwrap();
+    exec_autocommit(&g, "UNWIND range(1, 10) AS i CREATE (:Item {v: 200 + i})").unwrap();
+    let pin = g.pin_now().unwrap();
+
+    let q_lit = "MATCH (n:Item) WHERE n.k >= 40 AND n.k <= 45 RETURN n.k ORDER BY n.k LIMIT 20";
+    let (on, recs) = run_at(&g, pin.ts(), q_lit, &no_params(), true);
+    let (off, _) = run_at(&g, pin.ts(), q_lit, &no_params(), false);
+    let on_rows = on.unwrap().rows;
+    assert_eq!(on_rows.len(), 6);
+    assert_eq!(on_rows, off.unwrap().rows);
+    assert_eq!(recs[0].served_by, vec![":Item(k)".to_string()]);
+    // Only keys 40..=45 (6 nodes) should be read; ignoring the window would
+    // scan from key 1 (>= 45 reads).
+    assert!(
+        recs[0].reads.node_reads <= 12,
+        "bounded window must stop at far bound, got {} reads",
+        recs[0].reads.node_reads
+    );
+
+    let q_param =
+        "MATCH (n:Item) WHERE n.k >= $lo AND n.k <= $hi RETURN n.k ORDER BY n.k DESC LIMIT 20";
+    let mut params = no_params();
+    params.insert("lo".into(), Value::Int(40));
+    params.insert("hi".into(), Value::Int(45));
+    let (on_p, recs_p) = run_at(&g, pin.ts(), q_param, &params, true);
+    let (off_p, _) = run_at(&g, pin.ts(), q_param, &params, false);
+    let on_p_rows = on_p.unwrap().rows;
+    assert_eq!(on_p_rows.len(), 6);
+    assert_eq!(on_p_rows, off_p.unwrap().rows);
+    assert_eq!(recs_p[0].served_by, vec![":Item(k)".to_string()]);
+    // Ignoring the window in DESC order would scan from key 100 (>= 60 reads).
+    assert!(
+        recs_p[0].reads.node_reads <= 12,
+        "param bounded DESC window must stop at far bound, got {} reads",
+        recs_p[0].reads.node_reads
+    );
+}
+
+#[test]
+fn topk_exercises_bounded_eviction_and_unbounded_fallback() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE RANGE INDEX tag_k FOR (n:Tag) ON (n.k)").unwrap();
+    // Insert keys out of order with varying string sizes so bounded TopK
+    // triggers both heap eviction and positive byte-delta charging.
+    exec_autocommit(
+        &g,
+        "UNWIND range(1, 30) AS i CREATE (:Tag {k: CASE WHEN i % 2 = 0 THEN 'a' + toString(31 - i) + 'xxxxxxxxxxxx' ELSE 'z' + toString(i) END, v: i})",
+    )
+    .unwrap();
+    for q in [
+        "MATCH (n:Tag) USING SCAN n:Tag RETURN n.k, n.v ORDER BY n.k ASC LIMIT 3",
+        "MATCH (n:Tag) USING SCAN n:Tag RETURN n.k, n.v ORDER BY n.k DESC SKIP 1 LIMIT 3",
+    ] {
+        run_both(&g, q, &no_params());
+    }
+    // Unindexed unbounded ORDER BY stays on the general sort (declines).
+    assert!(compile(&g, "MATCH (n:Tag) USING SCAN n:Tag RETURN n.k ORDER BY n.k").is_none());
+
+    // Mixed-type indexed column without LIMIT opens the unbounded TopK fallback.
+    exec_autocommit(&g, "CREATE (:Tag {k: 1, v: 99})").unwrap();
+    let q_unbounded = "MATCH (n:Tag) RETURN n.k, n.v ORDER BY n.k DESC";
+    let plan = compile(&g, q_unbounded).expect("indexed unbounded ORDER BY lowers");
+    let pin = g.pin_now().unwrap();
+    let view = crate::overlay::ExecGraph::read_at(&g, pin.ts());
+    let opened = plan.open(&view, &no_params()).expect("opens fallback");
+    assert!(opened.used_fallback());
+    run_both(&g, q_unbounded, &no_params());
 }
 
 #[test]

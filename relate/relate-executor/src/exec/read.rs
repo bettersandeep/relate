@@ -90,7 +90,7 @@ fn execute_read_inner(
     let physical = admission
         .request
         .physical
-        .and_then(|phys| phys.open(&view).map(|walks| (phys, walks)));
+        .and_then(|phys| phys.open(&view, params).map(|walks| (phys, walks)));
     let mut result = if let Some((phys, walks)) = physical {
         let terminal = match (stream.as_deref_mut(), admission.request.plan_metrics) {
             (Some(s), _) => crate::physical::PhysicalTerminal::Stream(s),

@@ -306,9 +306,9 @@ pub(super) fn parse_property_bound(
 
 /// A validated `[lower, upper]` range window whose closed ends agree on one
 /// single-variant extremum key family (`Int` or `String`).
-pub(super) struct RangeWindow {
-    pub(super) lower: OrderedWalkStart,
-    pub(super) upper: OrderedWalkStart,
+pub(crate) struct RangeWindow {
+    pub(crate) lower: OrderedWalkStart,
+    pub(crate) upper: OrderedWalkStart,
 }
 
 impl RangeWindow {
@@ -350,7 +350,7 @@ impl RangeWindow {
     /// `[Open, Open]`. Returns `None` if `conjuncts` is empty, if any conjunct
     /// references another property or is outside the bound/null-guard
     /// vocabulary, or if lower and upper bounds mix value families.
-    pub(super) fn from_filter_conjuncts(
+    pub(crate) fn from_filter_conjuncts(
         var: &SmallName,
         key: &SmallName,
         conjuncts: &[Expr],
@@ -371,6 +371,22 @@ impl RangeWindow {
         } else {
             Self::from_conjuncts(var, key, &bounds, params)
         }
+    }
+
+    /// Extract every range bound on `(var, key)` from a mixed slice of
+    /// conjuncts (ignoring non-bound residuals), returning `None` if no bound
+    /// matched or if lower and upper bounds mix value families.
+    pub(crate) fn from_mixed_conjuncts(
+        var: &SmallName,
+        key: &SmallName,
+        conjuncts: &[Expr],
+        params: &BTreeMap<String, Value>,
+    ) -> Option<Self> {
+        let bounds: Vec<&Expr> = conjuncts
+            .iter()
+            .filter(|c| parse_property_bound(c, var, key, params).is_some())
+            .collect();
+        Self::from_conjuncts(var, key, &bounds, params)
     }
 }
 
