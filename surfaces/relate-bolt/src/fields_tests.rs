@@ -239,3 +239,25 @@ fn consume_request_parse_rejects_a_malformed_qid_and_n() {
         "unsupported extra value for n: Float (must be an Int)"
     );
 }
+
+#[test]
+fn union_disabled_keeps_first_order_appends_unseen_and_scales_linearly() {
+    let names = |xs: &[&str]| Some(xs.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        super::union_disabled(names(&["a", "b"]), names(&["b", "c", "a", "d"])),
+        names(&["a", "b", "c", "d"])
+    );
+    assert_eq!(super::union_disabled(None, names(&["x"])), names(&["x"]));
+    assert_eq!(super::union_disabled(names(&["x"]), None), names(&["x"]));
+    // Two disjoint client-controlled lists of 100k names: a rescan per name
+    // is ~10^10 comparisons and never finishes; a set lookup is instant.
+    let big = |prefix: &str| {
+        Some(
+            (0..100_000)
+                .map(|i| format!("{prefix}{i}"))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let merged = super::union_disabled(big("a"), big("b")).unwrap();
+    assert_eq!(merged.len(), 200_000);
+}

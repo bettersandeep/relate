@@ -25,7 +25,7 @@ impl SessionMeta {
         if !self.dialect.speaks_5x() {
             return Ok(base.clone());
         }
-        NotificationConfig::parse(fields, index)
+        NotificationConfig::parse(fields, index, self.dialect)
             .map_err(|parse_failure| metadata_notifications_failure(&parse_failure))
             .map(|statement| NotificationConfig::overlay(statement, base))
     }

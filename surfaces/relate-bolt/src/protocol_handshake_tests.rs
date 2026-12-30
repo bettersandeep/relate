@@ -1,10 +1,12 @@
-//! Bolt version negotiation (ADR-0303, generalized to the two-version set
-//! by ADR-0484): the reply follows the client's four `00 RR mm MM`
+//! Bolt version negotiation (ADR-0303, generalized to the spoken set by
+//! ADR-0484 and ADR-1018): the reply follows the client's four `00 RR mm MM`
 //! proposals in client order — the first proposal covering a spoken
-//! version (4.4 or 5.4) selects that version's `00 00 mm MM` reply, else
-//! `00 00 00 00` and a close. Each pinned case runs through the pure
-//! [`select_version`] and over a real socket through the full `serve_conn`
-//! stack.
+//! version (4.4, 5.4 or 6.0) selects that version's `00 00 mm MM` reply, else
+//! `00 00 00 00` and a close. A first-slot manifest marker never reaches
+//! this rule: it is answered with the version menu (ADR-1018 decision 2,
+//! `bolt6_handshake_tests`), and a marker in a later slot never matches.
+//! Each pinned case runs through the pure [`select_version`] and over a
+//! real socket through the full `serve_conn` stack.
 use super::*;
 use crate::requests::Message;
 use crate::testutil::{assert_closes, connect, read_msg, send_struct, spawn_handler, success_map};
@@ -115,8 +117,8 @@ fn bolt_4_3_to_4_0_only_gets_no_version_and_close() {
     );
 }
 
-/// 5.0 is not a spoken version (ADR-0484 offers 4.4 and 5.4 only), and a
-/// 5.0-exact proposal covers no 5.4.
+/// 5.0 is not a spoken version (the server offers 4.4, 5.4 and 6.0), and a
+/// 5.0-exact proposal covers no spoken version.
 #[test]
 fn bolt_5_0_only_gets_no_version_and_close() {
     assert_negotiates(&[proposal(0, 0, 5)], REPLY_NONE);
@@ -127,23 +129,21 @@ fn bolt_3_only_gets_no_version_and_close() {
     assert_negotiates(&[proposal(0, 0, 3)], REPLY_NONE);
 }
 
+/// A marker outside the first slot never matches: the 4.4 slot ahead of it
+/// decides the reply.
 #[test]
-fn manifest_proposal_never_matches_and_a_later_4_4_is_selected() {
-    assert_negotiates(&[proposal(0, 1, 0xFF), proposal(0, 4, 4)], REPLY_4_4);
+fn a_later_manifest_proposal_never_matches_and_4_4_is_selected() {
+    assert_negotiates(&[proposal(0, 4, 4), proposal(0, 1, 0xFF)], REPLY_4_4);
 }
 
-/// The official Python driver's set (ADR-0484 Context): the manifest
-/// marker never matches, the 5.0–5.8 range covers 5.4 and, first in
-/// client order, decides the reply.
+/// The official Python driver's classic proposals (ADR-0484 Context): the
+/// 5.0–5.8 range covers 5.4 and, first in client order, decides the reply.
+/// The driver's marker-first set now takes the manifest path (ADR-1018),
+/// pinned in `bolt6_handshake_tests`.
 #[test]
-fn the_official_driver_set_negotiates_5_4() {
+fn the_official_drivers_classic_proposals_negotiate_5_4() {
     assert_negotiates(
-        &[
-            proposal(0, 1, 0xFF),
-            proposal(8, 8, 5),
-            proposal(2, 4, 4),
-            proposal(0, 0, 3),
-        ],
+        &[proposal(8, 8, 5), proposal(2, 4, 4), proposal(0, 0, 3)],
         REPLY_5_4,
     );
 }

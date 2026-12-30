@@ -99,8 +99,9 @@ official Python driver.
 runtime error (for example `1 / 0`) is reported at `PULL`, as with Neo4j;
 syntax and planning errors fail the `RUN`.
 
-Not supported: reactive, the Bolt 5.7+ manifest handshake
-(`00 00 01 FF`; decided against, ADR-0484 — see the
+Not supported: reactive, Bolt 6.1 and newer (the Bolt 5.7+ manifest
+handshake, `00 00 01 FF`, is implemented and offers 6.0 among the spoken
+versions, ADR-1018 — see the
 [compatibility matrix](https://github.com/relatedb/relate/blob/main/docs/api/bolt/compatibility.md)).
 
 A write-write conflict is a FAILURE with message `write-write conflict`

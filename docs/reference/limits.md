@@ -17,6 +17,9 @@ Every fixed limit of the engine, with the value it enforces, what it counts, the
 | <a id="fulltext-group-depth"></a>`fulltext-group-depth` | 64 levels | `42N06`, compile | — | — | Deepest parenthesis nesting in a fulltext query. |
 | <a id="fulltext-query-clauses"></a>`fulltext-query-clauses` | 1 024 clauses | `42N06`, compile | — | — | Most clauses one fulltext query may carry. |
 | <a id="bolt-oversize-drain-bytes"></a>`bolt-oversize-drain-bytes` | 32 MiB (33 554 432 bytes) | — | — | — | Most client bytes the Bolt server discards after refusing an oversize message, before it closes the connection. |
+| <a id="bolt-manifest-entries"></a>`bolt-manifest-entries` | 16 elements | — | — | — | Most versions the Bolt manifest handshake offers, before the connection is authenticated. |
+| <a id="bolt-manifest-bytes"></a>`bolt-manifest-bytes` | 102 bytes | — | — | — | Most bytes the pre-auth Bolt manifest exchange reads or writes before the connection closes. |
+| <a id="bolt-upgrade-reject-drain-bytes"></a>`bolt-upgrade-reject-drain-bytes` | 1 MiB (1 048 576 bytes) | — | — | — | Most client bytes the Bolt WebSocket server discards after refusing an over-cap upgrade request, before it closes the connection. |
 | <a id="nested-evaluation-passes"></a>`nested-evaluation-passes` | 1 000 000 passes | `42000`, runtime | — | — | Nested-evaluation passes one statement may spend. |
 | <a id="expression-budget-bytes"></a>`expression-budget-bytes` | 256 MiB (268 435 456 bytes) | — | `RELATE_EXPRESSION_MEMORY_LIMIT` | — | Default cap on one expression allocation; a configured value replaces it. |
 | <a id="load-csv-max-bytes"></a>`load-csv-max-bytes` | 8 MiB (8 388 608 bytes) | — | — | — | Default per-file byte limit of LOAD CSV. |

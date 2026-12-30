@@ -11,8 +11,8 @@ use relate::{Connection, Value};
 
 use crate::dialect::Dialect;
 use crate::failures::{
-    send_engine_failure, send_failure_with_code, send_ignored, workspace_refusal,
-    FAILED_HELLO_DELAY_MS, REQUEST_INVALID_CODE, UNAUTHORIZED_CODE,
+    send_engine_failure, send_failure_with_code, send_ignored, workspace_refusal, CodeFailure,
+    FAILED_HELLO_DELAY_MS,
 };
 use crate::fields::{
     bolt_agent_is_string_map, db_name, extra_str, illegal_value_for_field, patch_names,
@@ -27,9 +27,6 @@ use crate::results::OpenResults;
 use crate::summary::{self, send_success};
 use crate::value_codec::{MdbPackError, ValueCodec};
 use crate::version::BoltVersion;
-use relate_error::{
-    TRANSACTION_OUT_OF_MEMORY_CODE, TRANSACTION_TIMED_OUT_CODE, UNKNOWN_ERROR_CODE,
-};
 use session_batch::BatchPipeline;
 use session_extra::TxSettings;
 use session_pages::Consume;
@@ -159,6 +156,17 @@ impl OpenState {
             }
         }
     }
+
+    /// Attach the authenticated `principal` the caller's credential check
+    /// resolved, if any — the 4.4 HELLO and 5.x LOGON steps pass
+    /// `config.auth.verified_principal()`, sharing this one `Option`
+    /// decision so neither spells it.
+    fn with_principal(self, principal: Option<&str>) -> Self {
+        match principal {
+            Some(user) => self.set_principal(user),
+            None => self,
+        }
+    }
 }
 
 /// Explicit lifecycle state of a Bolt session across handshake/auth gates and
@@ -213,6 +221,15 @@ impl SessionMeta {
             on_query(outcome);
         }
     }
+
+    /// The `db` value a 6.0 BEGIN or autocommit RUN SUCCESS carries
+    /// (ADR-1018 decision 5): the connection's resolved namespace. Whether
+    /// the key rides is the builder's capability decision
+    /// ([`summary::begin`], [`summary::run`]); this is the one home of the
+    /// value, so the two callers never re-derive it.
+    fn session_db(&self, conn: &Connection) -> String {
+        conn.namespace().to_string()
+    }
 }
 
 /// One Bolt session's state and connection metadata (ADR-0233).
@@ -245,13 +262,18 @@ impl Session {
     }
 }
 
-fn unauthorized_close<W: Write>(state: SessionState, stream: &mut W) -> StepOutcome {
+fn unauthorized_close<W: Write>(
+    state: SessionState,
+    stream: &mut W,
+    dialect: Dialect,
+) -> StepOutcome {
     step_result(
         state,
         send_failure_with_code(
             stream,
-            UNAUTHORIZED_CODE,
+            CodeFailure::Unauthorized,
             "HELLO with valid credentials required first",
+            dialect,
         )
         .map(|()| Step::Close),
     )
@@ -268,7 +290,9 @@ fn dispatch<W: Write>(
 ) -> StepOutcome {
     match decoded {
         Err(Refused::Undecodable(undecodable)) => match state.phase().decide_undecodable() {
-            UndecodableDecision::UnauthorizedClose => unauthorized_close(state, stream),
+            UndecodableDecision::UnauthorizedClose => {
+                unauthorized_close(state, stream, meta.dialect)
+            }
             UndecodableDecision::Close => {
                 eprintln!("bolt: {undecodable}; closing connection");
                 StepOutcome::Close(state)
@@ -282,15 +306,19 @@ fn dispatch<W: Write>(
             OverBudgetDecision::Ignore => {
                 step_result(state, send_ignored(stream).map(|()| Step::Continue))
             }
-            OverBudgetDecision::UnauthorizedClose => unauthorized_close(state, stream),
-            OverBudgetDecision::CloseFailure => {
-                step_result(state, close_with_invalid(stream, &over.failure_text()))
+            OverBudgetDecision::UnauthorizedClose => {
+                unauthorized_close(state, stream, meta.dialect)
             }
+            OverBudgetDecision::CloseFailure => step_result(
+                state,
+                close_with_invalid(stream, &over.failure_text(), meta.dialect),
+            ),
             OverBudgetDecision::FailSession => fail_with_code(
                 state.into_conn(),
                 stream,
-                REQUEST_INVALID_CODE,
+                CodeFailure::RequestInvalid,
                 &over.failure_text(),
+                meta.dialect,
             ),
         },
         Ok((message, fields)) => {
@@ -299,17 +327,19 @@ fn dispatch<W: Write>(
                     step_result(state, send_ignored(stream).map(|()| Step::Continue))
                 }
                 RequestDecision::Close => StepOutcome::Close(state),
-                RequestDecision::UnauthorizedClose => unauthorized_close(state, stream),
+                RequestDecision::UnauthorizedClose => {
+                    unauthorized_close(state, stream, meta.dialect)
+                }
                 RequestDecision::Breach { state: name } => step_result(
                     state,
-                    close_with_invalid(stream, &breach_text(message, name)),
+                    close_with_invalid(stream, &breach_text(message, name), meta.dialect),
                 ),
                 RequestDecision::Handle => match (state, message) {
                     (state @ SessionState::AwaitingHello { .. }, Message::Hello) => {
                         hello(meta, state, stream, &fields, config)
                     }
                     (SessionState::AwaitingLogon { inner }, Message::Logon) => {
-                        session_5x::logon(*inner, stream, &fields, config)
+                        session_5x::logon(meta, *inner, stream, &fields, config)
                     }
                     (SessionState::Open(open), message) => match message {
                         Message::Hello => {
@@ -345,7 +375,9 @@ fn dispatch<W: Write>(
                         Message::Rollback => rollback(meta, open, stream),
                         Message::Route => route(open, stream, &fields, config),
                         Message::Logoff => session_5x::logoff(open, stream),
-                        Message::Telemetry => session_5x::telemetry(open, stream, &fields),
+                        Message::Telemetry => {
+                            session_5x::telemetry(open, stream, &fields, meta.dialect)
+                        }
                         Message::Goodbye | Message::Logon => {
                             StepOutcome::Close(SessionState::Open(open))
                         }
@@ -362,6 +394,7 @@ fn check_credentials<W: Write>(
     fields: &[Pack],
     config: &ConnConfig,
     unauthorized_text: &str,
+    dialect: Dialect,
 ) -> std::io::Result<AuthVerdict> {
     if !crate::auth::check_hello(
         &config.auth,
@@ -370,16 +403,27 @@ fn check_credentials<W: Write>(
         extra_str(fields, 0, "credentials"),
     ) {
         std::thread::sleep(Duration::from_millis(FAILED_HELLO_DELAY_MS));
-        send_failure_with_code(stream, UNAUTHORIZED_CODE, unauthorized_text)?;
+        send_failure_with_code(
+            stream,
+            CodeFailure::Unauthorized,
+            unauthorized_text,
+            dialect,
+        )?;
         return Ok(AuthVerdict::Rejected);
     }
     Ok(AuthVerdict::Verified)
 }
 
-fn reject_hello<W: Write>(conn: Box<Connection>, stream: &mut W, text: &str) -> StepOutcome {
+fn reject_hello<W: Write>(
+    conn: Box<Connection>,
+    stream: &mut W,
+    text: &str,
+    dialect: Dialect,
+) -> StepOutcome {
     step_result(
         SessionState::HelloRejected { conn },
-        send_failure_with_code(stream, REQUEST_INVALID_CODE, text).map(|()| Step::Continue),
+        send_failure_with_code(stream, CodeFailure::RequestInvalid, text, dialect)
+            .map(|()| Step::Continue),
     )
 }
 
@@ -391,12 +435,12 @@ fn hello<W: Write>(
     config: &ConnConfig,
 ) -> StepOutcome {
     if extra_str(fields, 0, "user_agent").is_none() {
-        return reject_hello(state.into_conn(), stream, USER_AGENT_REQUIRED);
+        return reject_hello(state.into_conn(), stream, USER_AGENT_REQUIRED, meta.dialect);
     }
     if meta.dialect.speaks_5x() {
         return session_5x::hello_5x(meta, state, stream, fields, config);
     }
-    match check_credentials(stream, fields, config, HELLO_UNAUTHORIZED) {
+    match check_credentials(stream, fields, config, HELLO_UNAUTHORIZED, meta.dialect) {
         Ok(AuthVerdict::Verified) => {}
         Ok(AuthVerdict::Rejected) => return StepOutcome::Close(state),
         Err(error) => return step_result(state, Err(error)),
@@ -408,10 +452,7 @@ fn hello<W: Write>(
             return StepOutcome::Close(other);
         }
     };
-    let open = match config.auth.verified_principal() {
-        Some(user) => open.set_principal(user),
-        None => open,
-    };
+    let open = open.with_principal(config.auth.verified_principal());
     let metadata = build_hello_44_metadata(meta, fields, config);
     step_result(
         SessionState::Open(open),
@@ -426,7 +467,9 @@ fn build_hello_44_metadata(
 ) -> summary::Metadata {
     let requested = BoltPatches::from_hello(patch_names(fields));
     let mut metadata = summary::hello(
+        meta.dialect,
         &config.server_identity,
+        meta.dialect.version().protocol_name(),
         &meta.connection_id,
         config.limits.keep_alive_interval,
         Vec::new(),
@@ -471,7 +514,15 @@ fn begin<W: Write>(
     let mut conn = open.into_conn();
     let settings = match meta.begin_settings(fields) {
         Ok(settings) => settings,
-        Err(message) => return fail_with_code(conn, stream, REQUEST_INVALID_CODE, &message),
+        Err(message) => {
+            return fail_with_code(
+                conn,
+                stream,
+                CodeFailure::RequestInvalid,
+                &message,
+                meta.dialect,
+            )
+        }
     };
     if let Err(e) = apply_extra_db(&mut conn, fields, 0) {
         return fail_engine(meta, conn, stream, &e);
@@ -479,13 +530,16 @@ fn begin<W: Write>(
     if let Err(e) = conn.begin() {
         return fail_engine(meta, conn, stream, &e);
     }
+    // ADR-1018 decision 5: a 6.0 BEGIN SUCCESS carries the transaction's
+    // resolved namespace; the builder's dialect capability decides.
+    let db = meta.session_db(&conn);
     step_result(
         SessionState::Open(OpenState::InTx {
             conn,
             tx: settings,
             results: OpenResults::default(),
         }),
-        send_success(stream, vec![]).map(|()| Step::Continue),
+        send_success(stream, summary::begin(meta.dialect, &db)).map(|()| Step::Continue),
     )
 }
 
@@ -539,7 +593,7 @@ fn fail_engine<W: Write>(
     stream: &mut W,
     e: &relate::Error,
 ) -> StepOutcome {
-    let written = send_engine_failure(stream, e);
+    let written = send_engine_failure(stream, e, meta.dialect);
     if written.is_ok() {
         if let Some(outcome) = workspace_refusal(e) {
             meta.note_query(outcome);
@@ -554,12 +608,13 @@ fn fail_engine<W: Write>(
 fn fail_with_code<W: Write>(
     conn: Box<Connection>,
     stream: &mut W,
-    code: &str,
+    failure: CodeFailure,
     message: &str,
+    dialect: Dialect,
 ) -> StepOutcome {
     step_result(
         SessionState::Open(OpenState::Failed { conn }),
-        send_failure_with_code(stream, code, message).map(|()| Step::Continue),
+        send_failure_with_code(stream, failure, message, dialect).map(|()| Step::Continue),
     )
 }
 
@@ -567,29 +622,36 @@ fn fail_over_cap<W: Write>(
     conn: Box<Connection>,
     stream: &mut W,
     config: &ConnConfig,
+    dialect: Dialect,
 ) -> StepOutcome {
     fail_with_code(
         conn,
         stream,
-        TRANSACTION_OUT_OF_MEMORY_CODE,
+        CodeFailure::TransactionOutOfMemory,
         &format!(
             "query result exceeds max-result-bytes limit of {} bytes",
             config.limits.max_result_bytes
         ),
+        dialect,
     )
 }
 
-fn fail_stalled<W: Write>(conn: Box<Connection>, stream: &mut W) -> StepOutcome {
+fn fail_stalled<W: Write>(conn: Box<Connection>, stream: &mut W, dialect: Dialect) -> StepOutcome {
     fail_with_code(
         conn,
         stream,
-        TRANSACTION_TIMED_OUT_CODE,
+        CodeFailure::TransactionTimedOut,
         "result stream abandoned: no PULL arrived within the idle timeout",
+        dialect,
     )
 }
 
-fn close_with_invalid<W: Write>(stream: &mut W, message: &str) -> std::io::Result<Step> {
-    send_failure_with_code(stream, REQUEST_INVALID_CODE, message)?;
+fn close_with_invalid<W: Write>(
+    stream: &mut W,
+    message: &str,
+    dialect: Dialect,
+) -> std::io::Result<Step> {
+    send_failure_with_code(stream, CodeFailure::RequestInvalid, message, dialect)?;
     Ok(Step::Close)
 }
 

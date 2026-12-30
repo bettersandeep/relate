@@ -15,11 +15,12 @@
 //! general code for every other class), so deriving a surface from
 //! [`ErrorInfo`] cannot change what that surface sends today.
 
+use crate::gql_status::{argument_fault_status, truncation_condition_status};
 use crate::nested_class::{
     nested_error_class, nested_own_code, stringly_gql_status, NestedErrorClass,
     GQLSTATUS_CONSTRAINT_CREATION_FAILED, GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL,
     GQLSTATUS_INTERNAL, GQLSTATUS_PARAMETER_MISSING, GQLSTATUS_PROCEDURE_CALL, GQLSTATUS_SYNTAX,
-    GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE, GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL, GQLSTATUS_TYPE,
+    GQLSTATUS_TYPE,
 };
 use relate_core::{ArgumentFault, ArithmeticFailure, Error, TruncationCondition};
 use relate_model::folder_codec::CodecErrorKind;
@@ -66,16 +67,7 @@ pub const ARGUMENT_VALUE_ERROR_CODE: &str = "Neo.ClientError.Statement.ArgumentE
 /// overflow (`22N28`), and malformed path (`22G0Z`): the one table a site's
 /// code derives from.
 fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
-    match fault {
-        ArgumentFault::InvalidDimension => "22N20",
-        ArgumentFault::UnknownCrs => "22N21",
-        ArgumentFault::InvalidLatitude => "22N23",
-        ArgumentFault::NonFiniteCoordinate => "22N24",
-        ArgumentFault::Overflow => "22N28",
-        ArgumentFault::MalformedPath => "22G0Z",
-        ArgumentFault::WrongType => GQLSTATUS_TYPE,
-        ArgumentFault::General(_) => GQLSTATUS_GENERAL,
-    }
+    argument_fault_status(fault).gql_status
 }
 
 /// The GQLSTATUS of a temporal truncation unit-vs-kind condition — the
@@ -85,10 +77,7 @@ fn argument_fault_gql_status(fault: ArgumentFault) -> &'static str {
 /// 2026.10.1 — `22G05` for the too-small family, `22000` for the
 /// too-large one).
 fn truncation_condition_gql_status(condition: TruncationCondition) -> &'static str {
-    match condition {
-        TruncationCondition::TooSmall => GQLSTATUS_TRUNCATION_UNIT_TOO_SMALL,
-        TruncationCondition::TooLarge => GQLSTATUS_TRUNCATION_UNIT_TOO_LARGE,
-    }
+    truncation_condition_status(condition).gql_status
 }
 
 /// The `code` of an arithmetic failure (`Arithmetic`: division or modulo by

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use relate::{Connection, Value};
 
-use crate::failures::REQUEST_INVALID_CODE;
+use crate::failures::CodeFailure;
 use crate::fields::{NotificationConfig, RunRequest};
 use crate::packstream::Pack;
 use crate::protocol::ConnConfig;
@@ -73,9 +73,13 @@ fn fail_prepare<W: Write>(
     error: PrepareRunError,
 ) -> StepOutcome {
     match error {
-        PrepareRunError::InvalidRequest(message) => {
-            fail_with_code(conn, stream, REQUEST_INVALID_CODE, &message)
-        }
+        PrepareRunError::InvalidRequest(message) => fail_with_code(
+            conn,
+            stream,
+            CodeFailure::RequestInvalid,
+            &message,
+            meta.dialect,
+        ),
         PrepareRunError::Engine(e) => fail_engine(meta, conn, stream, &e),
     }
 }
@@ -107,13 +111,15 @@ pub(super) fn run_in_tx<W: Write>(
         };
     let qid = match results.open(body, config.limits.max_result_bytes, cypher, notifications) {
         Ok(qid) => qid,
-        Err(OverCap) => return fail_over_cap(conn, stream, config),
+        Err(OverCap) => return fail_over_cap(conn, stream, config, meta.dialect),
     };
     let run_summary = summary::run(
+        meta.dialect,
         &headline.columns,
         &headline.column_types,
         headline.t_first,
         Some(qid),
+        None,
     );
     step_result(
         SessionState::Open(OpenState::InTx { conn, tx, results }),
@@ -139,11 +145,15 @@ pub(super) fn run_auto_commit<W: Write>(
         Err(error) => return fail_prepare(meta, conn, stream, error),
     };
     pipeline.arm_if_pending(&mut conn);
+    // ADR-1018 decision 5: a 6.0 autocommit RUN SUCCESS carries the
+    // statement's resolved namespace; the builder's dialect capability
+    // decides whether it rides.
+    let run_db = meta.session_db(&conn);
     let (auto_body, headline) =
         match session_stream::stage_auto_commit(conn, stream, &cypher, params, *pipeline, config) {
             AutoCommitStage::Staged(body, headline) => (body, headline),
             AutoCommitStage::EngineError(conn, e) => return fail_engine(meta, conn, stream, &e),
-            AutoCommitStage::Stalled(conn) => return fail_stalled(conn, stream),
+            AutoCommitStage::Stalled(conn) => return fail_stalled(conn, stream, meta.dialect),
             AutoCommitStage::IoError(conn, error) => {
                 return step_result(SessionState::Open(OpenState::Failed { conn }), Err(error));
             }
@@ -159,13 +169,15 @@ pub(super) fn run_auto_commit<W: Write>(
         0,
         config.limits.max_result_bytes,
     ) {
-        return fail_over_cap(auto_body.into_conn(), stream, config);
+        return fail_over_cap(auto_body.into_conn(), stream, config, meta.dialect);
     }
     let run_summary = summary::run(
+        meta.dialect,
         &headline.columns,
         &headline.column_types,
         headline.t_first,
         None,
+        Some(&run_db),
     );
     let next = OpenState::Streaming {
         stream: Box::new(AutoCommitResult {

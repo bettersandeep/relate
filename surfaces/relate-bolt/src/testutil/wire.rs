@@ -291,6 +291,13 @@ pub(crate) fn read_records<S: Read>(client: &mut S) -> (Vec<Vec<Pack>>, Pack) {
     }
 }
 
+/// Whether a PULL or DISCARD SUCCESS map marks the result unfinished with
+/// `has_more: true` (ADR-0309) — the one test-side spelling of the reply
+/// predicate the stream and transaction-result modules read.
+pub(crate) fn has_more(m: &Pack) -> bool {
+    m.get("has_more") == Some(&Pack::Bool(true))
+}
+
 /// Assert the next message is IGNORED (`0x7E`, no fields): the one
 /// spelling of the "reply is IGNORED" policy (ADR-0316, ADR-0319).
 pub(crate) fn assert_ignored<S: Read>(client: &mut S, why: &str) {

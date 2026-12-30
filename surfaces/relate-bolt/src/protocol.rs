@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use relate::Database;
 
 use crate::auth::AuthConfig;
+use crate::dialect::Dialect;
 use crate::failures::{send_failure_with_code, RefusalClass};
 use crate::framing::{is_message_too_large, Framer};
 use crate::packstream::encode_error;
@@ -247,7 +248,7 @@ pub fn handle_conn<S: Read + Write + SocketTimeouts>(
             }
             Err(e) if is_message_too_large(&e) => {
                 eprintln!("bolt: {e}; answering FAILURE and closing connection");
-                refuse_oversize(&mut stream);
+                refuse_oversize(&mut stream, Dialect::for_version(version));
                 break;
             }
             Err(_) => break,
@@ -271,9 +272,9 @@ const OVERSIZE_DRAIN_BYTES: usize = relate_model::limits::BOLT_OVERSIZE_DRAIN_BY
 /// of the client's remaining bytes. Closing a socket with unread input can
 /// send a TCP reset that discards the unread FAILURE at the client. Every
 /// step is best effort — the connection closes either way.
-fn refuse_oversize<S: Write + Read + SocketTimeouts>(stream: &mut S) {
+fn refuse_oversize<S: Write + Read + SocketTimeouts>(stream: &mut S, dialect: Dialect) {
     let class = RefusalClass::MessageTooLarge;
-    if send_failure_with_code(stream, class.code(), &class.message())
+    if send_failure_with_code(stream, class.failure(), &class.message(), dialect)
         .and_then(|()| stream.flush())
         .and_then(|()| stream.finish_writes())
         .is_err()
@@ -296,9 +297,9 @@ fn refuse_oversize<S: Write + Read + SocketTimeouts>(stream: &mut S) {
 
 /// How the magic + version negotiation ended.
 enum Negotiation {
-    /// A proposal covered a spoken version and its `00 00 mm MM` reply
-    /// was sent: the session may start, speaking the negotiated version
-    /// (ADR-0484).
+    /// A proposal covered a spoken version (its `00 00 mm MM` reply was
+    /// sent), or the manifest handshake selected one: the session may
+    /// start, speaking the negotiated version (ADR-0484).
     Serve(BoltVersion),
     /// No proposal covered a spoken version: `00 00 00 00` was sent
     /// (ADR-0303) and the caller closes the connection without reading
@@ -313,12 +314,38 @@ enum Negotiation {
 /// (ADR-0303); the connection closes after it.
 const NO_VERSION: [u8; 4] = [0x00; 4];
 
+/// The manifest-v1 marker proposal (ADR-1018 decision 2): a first slot of
+/// these bytes asks for the version menu instead of naming versions. The
+/// answer is the marker again, the offered count, one singleton entry per
+/// spoken version and the server capability mask; the client answers its
+/// exact choice and its own capability mask.
+const MANIFEST_MARKER: [u8; 4] = [0x00, 0x00, 0x01, 0xFF];
+
+/// The manifest's caps (ADR-1018 decision 3) are rows of the one limits
+/// table: the offered-version count bounds the reply before any
+/// allocation, the VarInt length rejects over-long encodings, and the byte
+/// cap bounds every read and the one reply allocation of the pre-auth
+/// exchange. The const assertion below keeps the spoken table inside the
+/// count.
+const MAX_MANIFEST_ENTRIES: usize = relate_model::limits::BOLT_MANIFEST_ENTRIES as usize;
+const MAX_MANIFEST_VARINT_BYTES: usize = relate_model::limits::BOLT_MANIFEST_VARINT_BYTES as usize;
+const MAX_MANIFEST_BYTES: usize = relate_model::limits::BOLT_MANIFEST_BYTES as usize;
+
+/// The manifest can only offer what [`BoltVersion::SPOKEN`] speaks
+/// (ADR-1018 decision 2): a spoken table past the cap must fail the build.
+const _: () = assert!(BoltVersion::SPOKEN.len() <= MAX_MANIFEST_ENTRIES);
+
+/// The server's manifest capability mask (ADR-1018 decision 2): no
+/// capability is offered yet.
+const MANIFEST_CAPABILITIES: u64 = 0;
+
 /// Whether one `00 RR mm MM` version proposal covers the spoken version
 /// (ADR-0303, generalized by ADR-0484 decision 2): the proposal's major
 /// equals the version's major and `mm - RR <= m <= mm`, the subtraction
 /// saturating at minor 0. The reserved first byte is not inspected, and a
 /// manifest proposal (`00 00 01 FF`) never matches: its major byte is
-/// `0xFF`.
+/// `0xFF`. A first-slot marker never reaches this rule — the manifest
+/// handshake answers it first (ADR-1018 decision 2).
 fn covers(proposal: &[u8; 4], spoken: BoltVersion) -> bool {
     let [_, range, minor, major] = *proposal;
     let [_, _, want_minor, want_major] = spoken.wire();
@@ -340,7 +367,8 @@ fn select_version(proposals: &[[u8; 4]; 4]) -> Option<BoltVersion> {
 }
 
 /// The magic + version exchange itself, under the ADR-0141 deadline: the
-/// magic, the four proposals, the version reply.
+/// magic, the four proposals, the version reply (or, on a first-slot
+/// manifest marker, the manifest handshake of ADR-1018 decision 2).
 fn handshake<S: Read + Write + SocketTimeouts>(
     stream: &mut S,
     deadline: Option<Instant>,
@@ -357,6 +385,12 @@ fn handshake<S: Read + Write + SocketTimeouts>(
     let mut proposals = [[0u8; 4]; 4];
     arm_or_timeout(stream, deadline)?;
     stream.read_exact(proposals.as_flattened_mut())?;
+    // ADR-1018 decision 2: a first-slot marker asks for the version menu —
+    // the classic slots behind it are not consulted, and the client's
+    // exact choice picks the version the session then speaks.
+    if proposals[0] == MANIFEST_MARKER {
+        return Ok(Negotiation::Serve(manifest_handshake(stream, deadline)?));
+    }
     let (reply, outcome) = match select_version(&proposals) {
         Some(version) => (version.wire(), Negotiation::Serve(version)),
         None => {
@@ -379,6 +413,101 @@ fn handshake<S: Read + Write + SocketTimeouts>(
     stream.write_all(&reply)?;
     stream.flush()?;
     Ok(outcome)
+}
+
+/// Encode one manifest VarInt (ADR-1018 decision 3): seven little-endian
+/// bit groups, the high bit of every byte but the last marking a
+/// continuation.
+fn encode_manifest_varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let group = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(group);
+            return out;
+        }
+        out.push(group | 0x80);
+    }
+}
+
+/// Read one manifest VarInt (ADR-1018 decision 3), refusing an encoding
+/// longer than a u64 needs and a non-canonical one — a value written in
+/// more groups than it occupies. Both are pre-auth breaches: the caller
+/// closes the connection.
+fn read_manifest_varint<S: Read + ?Sized>(stream: &mut S) -> std::io::Result<u64> {
+    let mut value = 0u64;
+    let mut position = 0;
+    loop {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte)?;
+        let group = u64::from(byte[0] & 0x7F);
+        let more = byte[0] & 0x80 != 0;
+        // A tenth byte must finish the number: a continuation bit, or a
+        // payload bit above the u64's last one, needs an eleventh byte.
+        if position + 1 == MAX_MANIFEST_VARINT_BYTES && (more || group > 1) {
+            return Err(encode_error(
+                "manifest VarInt is longer than ten bytes".into(),
+            ));
+        }
+        value |= group << (7 * position);
+        if !more {
+            if position > 0 && group == 0 {
+                return Err(encode_error("manifest VarInt is not canonical".into()));
+            }
+            return Ok(value);
+        }
+        position += 1;
+    }
+}
+
+/// The manifest reply (ADR-1018 decision 2): the marker echo, the offered
+/// count, one singleton `[00, 00, minor, major]` entry per version — a
+/// version's `00 00 mm MM` wire form is exactly that entry — and the
+/// server capability mask. The offered list is [`BoltVersion::SPOKEN`] in
+/// spoken order: the one place the manifest menu is built, so a version
+/// joins it only by joining the spoken table.
+fn manifest_reply() -> Vec<u8> {
+    let spoken = BoltVersion::SPOKEN;
+    // One allocation, capped by the whole-exchange bound (ADR-1018
+    // decision 3).
+    let mut reply = Vec::with_capacity(MAX_MANIFEST_BYTES);
+    reply.extend_from_slice(&MANIFEST_MARKER);
+    reply.extend_from_slice(&encode_manifest_varint(spoken.len() as u64));
+    for version in spoken {
+        reply.extend_from_slice(&version.wire());
+    }
+    reply.extend_from_slice(&encode_manifest_varint(MANIFEST_CAPABILITIES));
+    reply
+}
+
+/// The manifest handshake after a first-slot marker (ADR-1018 decision 2):
+/// write the menu, read the client's exact choice and its capability
+/// mask, and return the chosen spoken version. Every breach — a truncated
+/// choice, an overlong or non-canonical VarInt, a choice no entry offers —
+/// is an I/O error the caller closes the connection on; the exchange runs
+/// before authentication, so it never answers FAILURE.
+fn manifest_handshake<S: Read + Write + SocketTimeouts>(
+    stream: &mut S,
+    deadline: Option<Instant>,
+) -> std::io::Result<BoltVersion> {
+    stream.write_all(&manifest_reply())?;
+    stream.flush()?;
+    arm_or_timeout(stream, deadline)?;
+    let mut choice = [0u8; 4];
+    stream.read_exact(&mut choice)?;
+    arm_or_timeout(stream, deadline)?;
+    // The client's capability mask: consumed so the next message starts
+    // after it; the server offers no capability for it to select.
+    let _capabilities = read_manifest_varint(stream)?;
+    BoltVersion::SPOKEN
+        .into_iter()
+        .find(|version| version.wire() == choice)
+        .ok_or_else(|| {
+            encode_error(format!(
+                "manifest choice {choice:02X?} is not an offered version"
+            ))
+        })
 }
 
 /// The magic + version negotiation phase, under the ADR-0141 accept-time
@@ -407,6 +536,9 @@ fn negotiate_magic<S: Read + Write + SocketTimeouts>(
 #[cfg(test)]
 #[path = "protocol_access_mode_tests.rs"]
 mod access_mode_tests;
+#[cfg(test)]
+#[path = "protocol_bolt6_handshake_tests.rs"]
+mod bolt6_handshake_tests;
 #[cfg(test)]
 #[path = "protocol_breach_tests.rs"]
 mod breach_tests;

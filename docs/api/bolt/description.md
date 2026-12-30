@@ -6,10 +6,16 @@ binary is retired, and the `relate-bolt` crate stays as the protocol,
 transport and TLS library behind it. Bolt accepts Neo4j connections so
 official drivers can `RUN`
 OpenCypher against an embedded Relate instance. The server speaks
-**Bolt 4.4 and Bolt 5.4** (ADR-0484): the handshake's first covering
-proposal picks the version, 5.x connections authenticate with LOGON
+**Bolt 4.4, Bolt 5.4 and Bolt 6.0** (ADR-0484, ADR-1018): the handshake's
+first covering proposal — or, on a manifest-v1 marker, the client's exact
+choice from the offered menu — picks the version, 5.x connections
+authenticate with LOGON
 (LOGOFF returns to it) instead of the 4.4 HELLO, and at 5.4 the graph
-structures carry element ids and the fixed DateTime structures. Dialect
+structures carry element ids and the fixed DateTime structures. A 6.0
+connection, reached through the manifest handshake, adds the
+`protocol_version` session metadata, the GQL-shaped FAILURE and the
+`statuses`-only summary (ADR-1018); 4.4 and 5.4 stay byte-identical.
+Dialect
 is OpenCypher
 (ADR-0056), not Neo4j Cypher. `BEGIN` / `COMMIT` / `ROLLBACK` are real
 session transactions (ADR-0028); `RUN` without `BEGIN` stays auto-commit.
@@ -75,8 +81,8 @@ status (`01N50` for an unknown label, not a generic `01N42`). See the
 Compatibility with the latest Neo4j is probed, not assumed: a boltkit
 wire probe and a one-time neo4rs 0.9.0-rc.10 driver probe compared
 every driver-visible behavior against **Neo4j 2026.09.0 (Community) at
-Bolt 4.4** — 125 findings, 50 compatible, 73 fixed, 1 deferred, the
-manifest handshake decided against — and a one-time live probe at
+Bolt 4.4** — 125 findings, 50 compatible, 74 fixed, 1 deferred — and a
+one-time live probe at
 **Bolt 5.4** (2026-11-02) pinned the 5.4 surface (ADR-0484); the
 `.bolt` script corpus pins the behaviors in CI
 (`cargo nextest run -p relate-bolt --test bolt_compat`). See the

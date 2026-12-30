@@ -284,9 +284,13 @@ impl MinimumSeverity {
 }
 
 /// The Bolt 5.2 notifications filter keys (ADR-0484 decision 8): the
-/// 5.4-era spellings — the 5.6 rename is not offered.
+/// 5.4-era spellings. Bolt 6.0 adds `notifications_disabled_classifications`
+/// (ADR-1018), the renamed list whose entries are the engine's categories (the
+/// one classification vocabulary, `Notification::category`).
 pub(crate) const NOTIFICATIONS_MINIMUM_SEVERITY: &str = "notifications_minimum_severity";
 pub(crate) const NOTIFICATIONS_DISABLED_CATEGORIES: &str = "notifications_disabled_categories";
+pub(crate) const NOTIFICATIONS_DISABLED_CLASSIFICATIONS: &str =
+    "notifications_disabled_classifications";
 
 /// Neo4j's NotificationConfig parse failures (probed for the severity,
 /// ADR-0484 decision 8): the text its `Illegal value for field "…"`
@@ -294,33 +298,77 @@ pub(crate) const NOTIFICATIONS_DISABLED_CATEGORIES: &str = "notifications_disabl
 const SEVERITY_PARSE_FAILURE: &str = "Could not parse a NotificationConfig's minimum severity.";
 const CATEGORIES_PARSE_FAILURE: &str =
     "Could not parse a NotificationConfig's disabled categories.";
+const CLASSIFICATIONS_PARSE_FAILURE: &str =
+    "Could not parse a NotificationConfig's disabled classifications.";
 
 /// The notifications filter a statement's ending summary runs under
 /// (ADR-0484 decision 8): the Bolt 5.2 keys `notifications_minimum_severity`
 /// and `notifications_disabled_categories`, accepted at 5.4 in the HELLO,
-/// BEGIN and RUN extras. Both keys are unset by default; a HELLO's values
-/// are the connection's base, a BEGIN's overlay them for the transaction,
-/// and a RUN's overlay whatever base its statement runs under — each unset
-/// or null key falling back.
+/// BEGIN and RUN extras, plus the 6.0 `notifications_disabled_classifications`
+/// (ADR-1018 decision 8) on a dialect whose notification vocabulary carries
+/// it — the same classification vocabulary (the engine's one
+/// `Notification::category`), so both keys fill the one disabled list. Every
+/// key is unset by default; a HELLO's values are the connection's base, a
+/// BEGIN's overlay them for the transaction, and a RUN's overlay whatever
+/// base its statement runs under — each unset or null key falling back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NotificationConfig {
     /// `notifications_minimum_severity`: `None` when the key was absent or
     /// null. `Some(Information)` filters nothing, like `None`.
     minimum_severity: Option<MinimumSeverity>,
-    /// `notifications_disabled_categories`: `None` when the key was absent
-    /// or null; `Some(vec![])` is an explicit empty list — no category
-    /// disabled.
+    /// The disabled classifications, from `notifications_disabled_categories`
+    /// and — where the dialect carries it — `notifications_disabled_classifications`
+    /// combined: `None` when neither key was present or null; `Some(vec![])`
+    /// is an explicit empty list — no classification disabled.
     disabled_categories: Option<Vec<String>>,
 }
 
+/// One disabled-list key's value: absent or null is `None`, a list of
+/// strings is the list, anything else the key's parse failure.
+fn disabled_list(value: Option<&Pack>, parse_failure: &str) -> Result<Option<Vec<String>>, String> {
+    match value {
+        None | Some(Pack::Null) => Ok(None),
+        Some(Pack::List(entries)) => {
+            let mut names = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let Some(name) = entry.as_str() else {
+                    return Err(parse_failure.into());
+                };
+                names.push(name.to_string());
+            }
+            Ok(Some(names))
+        }
+        Some(_) => Err(parse_failure.into()),
+    }
+}
+
+/// The union of two disabled lists: either unset leaves the other, both set
+/// keeps `first`'s order and appends `second`'s names it lacks.
+fn union_disabled(first: Option<Vec<String>>, second: Option<Vec<String>>) -> Option<Vec<String>> {
+    match (first, second) {
+        (Some(mut first), Some(second)) => {
+            // Both lists are client-controlled and bounded only by the
+            // message cap, so membership is a set lookup, not a rescan.
+            let mut seen: std::collections::HashSet<String> = first.iter().cloned().collect();
+            for name in second {
+                if seen.insert(name.clone()) {
+                    first.push(name);
+                }
+            }
+            Some(first)
+        }
+        (first, second) => first.or(second),
+    }
+}
+
 impl NotificationConfig {
-    /// Parse the two keys from the extra map at `fields[index]`: an absent
-    /// or null key stays unset, a value outside the severity set or a
-    /// wrong-typed value is `Err` with the parse failure Neo4j's wrapper
-    /// quotes. Category entries are free strings — the engine's categories
-    /// and Neo4j's wider set are both accepted, the latter filtering
-    /// nothing.
-    pub(crate) fn parse(fields: &[Pack], index: usize) -> Result<Self, String> {
+    /// Parse the keys the dialect carries from the extra map at
+    /// `fields[index]`: an absent or null key stays unset, a value outside
+    /// the severity set or a wrong-typed value is `Err` with the parse
+    /// failure Neo4j's wrapper quotes. List entries are free strings — the
+    /// engine's categories and Neo4j's wider set are both accepted, the
+    /// latter filtering nothing.
+    pub(crate) fn parse(fields: &[Pack], index: usize, dialect: Dialect) -> Result<Self, String> {
         let minimum_severity = match extra(fields, index, NOTIFICATIONS_MINIMUM_SEVERITY) {
             None | Some(Pack::Null) => None,
             Some(Pack::String(value)) => {
@@ -328,23 +376,24 @@ impl NotificationConfig {
             }
             Some(_) => return Err(SEVERITY_PARSE_FAILURE.into()),
         };
-        let disabled_categories = match extra(fields, index, NOTIFICATIONS_DISABLED_CATEGORIES) {
-            None | Some(Pack::Null) => None,
-            Some(Pack::List(entries)) => {
-                let mut categories = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let Some(name) = entry.as_str() else {
-                        return Err(CATEGORIES_PARSE_FAILURE.into());
-                    };
-                    categories.push(name.to_string());
-                }
-                Some(categories)
-            }
-            Some(_) => return Err(CATEGORIES_PARSE_FAILURE.into()),
+        let categories = disabled_list(
+            extra(fields, index, NOTIFICATIONS_DISABLED_CATEGORIES),
+            CATEGORIES_PARSE_FAILURE,
+        )?;
+        // ADR-1018 decision 8: the classifications key exists only behind
+        // the 6.0 notification vocabulary, and names the same classifications
+        // the categories key does.
+        let classifications = if dialect.uses_gql_notification_keys() {
+            disabled_list(
+                extra(fields, index, NOTIFICATIONS_DISABLED_CLASSIFICATIONS),
+                CLASSIFICATIONS_PARSE_FAILURE,
+            )?
+        } else {
+            None
         };
         Ok(Self {
             minimum_severity,
-            disabled_categories,
+            disabled_categories: union_disabled(categories, classifications),
         })
     }
 
@@ -361,8 +410,8 @@ impl NotificationConfig {
     }
 
     /// Whether `notification` passes this filter: its severity meets the
-    /// minimum — `OFF` drops everything — and its category is not
-    /// disabled. A disabled category is a free string matched exactly; one
+    /// minimum — `OFF` drops everything — and its classification is not
+    /// disabled. A disabled name is a free string matched exactly; one
     /// naming no engine category filters nothing.
     pub(crate) fn keeps(&self, notification: &Notification) -> bool {
         let severity_passes = match self.minimum_severity {
@@ -372,12 +421,13 @@ impl NotificationConfig {
             }
             Some(MinimumSeverity::Information) | None => true,
         };
-        let category = notification.category().as_str();
+        let classification = notification.category().as_str();
         severity_passes
-            && !self
-                .disabled_categories
-                .as_ref()
-                .is_some_and(|categories| categories.iter().any(|c| c.as_str() == category))
+            && !self.disabled_categories.as_ref().is_some_and(|categories| {
+                categories
+                    .iter()
+                    .any(|name| name.as_str() == classification)
+            })
     }
 }
 

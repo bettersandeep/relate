@@ -10,7 +10,7 @@
 
 use crate::dialect::Dialect;
 use crate::packstream::{child_depth, Pack, FRAMING_LEVELS, NESTING_LIMIT_EXCEEDED_TEXT};
-use crate::value_structs::{point_pack, temporal_pack};
+use crate::value_structs::{point_pack, temporal_pack, unsupported_type_pack, vector_pack};
 
 /// The typed failure of the engine-value → Pack conversion: the
 /// packstream container-depth limit, or a path-invariant break (an
@@ -96,10 +96,10 @@ impl ValueCodec {
         Self { dialect, namespace }
     }
 
-    /// Whether the connection's ending SUCCESS carries the `statuses` list
-    /// (ADR-0941), read from the one dialect fact.
-    pub(crate) fn carries_gql_statuses(self) -> bool {
-        self.dialect.carries_gql_statuses()
+    /// The dialect the codec encodes under: the one fact the ending
+    /// summary's notification shape reads (ADR-0941, ADR-1018).
+    pub(crate) fn dialect(self) -> Dialect {
+        self.dialect
     }
 
     /// The element id of node `id` when the structures carry one: the
@@ -135,9 +135,19 @@ impl ValueCodec {
             Value::String(s) => Ok(Pack::String(String::from(&**s))),
             // ADR-0328: a byte array is PackStream Bytes.
             Value::Bytes(b) => Ok(Pack::Bytes(b.to_vec())),
-            // CIP-246: Bolt has no UUID wire type; send the canonical
-            // STRING form (parity with Neo4j's driver serialization).
-            Value::Uuid(u) => Ok(Pack::String(relate_core::uuid_hyphenated(*u))),
+            // CIP-246: Bolt 4.4 and 5.4 have no UUID wire type; send the
+            // canonical STRING form (parity with Neo4j's driver
+            // serialization). 6.0 carries no UUID either — 6.1 introduces
+            // it — so it sends the `0x3F` UnsupportedType structure
+            // (ADR-1018 decision 9), a container on the wire.
+            Value::Uuid(u) => {
+                if self.dialect.carries_unsupported_type() {
+                    child_depth_mdb(depth)?;
+                    Ok(unsupported_type_pack("UUID", (6, 1)))
+                } else {
+                    Ok(Pack::String(relate_core::uuid_hyphenated(*u)))
+                }
+            }
             Value::List(xs) => {
                 let next = child_depth_mdb(depth)?;
                 let mut out = Vec::with_capacity(xs.len());
@@ -161,7 +171,17 @@ impl ValueCodec {
                 child_depth_mdb(depth)?;
                 Ok(point_pack(p))
             }
-            Value::Vector { .. } => Ok(Pack::String(v.to_cypher_literal())),
+            // ADR-1018 decision 9: a 6.0 connection carries a Vector as the
+            // `0x56` structure — a container on the wire, so it is charged
+            // a depth level; 4.4 and 5.4 keep the string form.
+            Value::Vector { coord, coords } => {
+                if self.dialect.carries_vector() {
+                    child_depth_mdb(depth)?;
+                    Ok(vector_pack(*coord, coords))
+                } else {
+                    Ok(Pack::String(v.to_cypher_literal()))
+                }
+            }
         }
     }
 

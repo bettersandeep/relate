@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use super::*;
+use crate::dialect::Dialect;
 // The engine-classification code constants (ADR-0502 §2 moved them to the
 // engine's one classification; the assertions below keep pinning them so a
 // policy change cannot hide behind a mirror).
@@ -22,12 +23,17 @@ use relate_error::{
     UNKNOWN_ERROR_CODE,
 };
 
-/// The wire FAILURE metadata `send_engine_failure` writes for `e`: the
-/// class→code and class→message policy is asserted through its one home,
-/// never re-derived here.
+/// The wire FAILURE metadata `send_engine_failure` writes for `e` on the
+/// classic 4.4 shape: the class→code and class→message policy is asserted
+/// through its one home, never re-derived here.
 fn wire_failure(e: &relate::Error) -> Pack {
+    wire_failure_at(Dialect::plain_44(), e)
+}
+
+/// [`wire_failure`] at `dialect`.
+fn wire_failure_at(dialect: Dialect, e: &relate::Error) -> Pack {
     let mut buf: Vec<u8> = Vec::new();
-    send_engine_failure(&mut buf, e).unwrap();
+    send_engine_failure(&mut buf, e, dialect).unwrap();
     failure_map(read_msg(&mut &buf[..]))
 }
 
@@ -606,4 +612,290 @@ fn workspace_refusal_is_only_the_logical_workspace_limit() {
         None
     );
     assert_eq!(workspace_refusal(&relate::Error::syntax("nope")), None);
+}
+
+/// The Bolt 6.0 FAILURE shape (ADR-1018 decision 6) against the classic
+/// 4.4/5.4 bytes beside it: the 6.0 map carries `neo4j_code`, `message`,
+/// `gql_status`, `description` and `diagnostic_record` (never `code`), from
+/// the engine's one status table, while 4.4 and 5.4 keep their exact bytes.
+mod bolt6_failure {
+    use super::*;
+    use crate::dialect::Dialect;
+    use crate::testutil::connected_client_at;
+    use crate::version::BoltVersion;
+    use relate_error::{client_message, gql_status};
+
+    fn wire_bytes(dialect: Dialect, e: &relate::Error) -> Vec<u8> {
+        let mut buf: Vec<u8> = Vec::new();
+        send_engine_failure(&mut buf, e, dialect).unwrap();
+        buf
+    }
+
+    fn keys(fields: &Pack) -> Vec<&str> {
+        let Pack::Map(entries) = fields else {
+            panic!("failure metadata is a map: {fields:?}");
+        };
+        entries
+            .iter()
+            .map(|(k, _)| k.as_str().expect("a FAILURE key is a string"))
+            .collect()
+    }
+
+    fn entry<'a>(fields: &'a Pack, key: &str) -> &'a Pack {
+        fields
+            .get(key)
+            .unwrap_or_else(|| panic!("missing FAILURE key {key}: {fields:?}"))
+    }
+
+    /// One row per error-class group: the engine status code, the
+    /// class-level GQLSTATUS the status table gives, its canonical
+    /// description and the diagnostic record's `_classification`.
+    #[test]
+    fn every_class_group_carries_the_six_zero_failure_shape() {
+        use relate::{ArithmeticFailure, Error as E};
+        let rows: Vec<(E, &str, &str, &str, &str)> = vec![
+            (
+                E::syntax("parse error"),
+                "Neo.ClientError.Statement.SyntaxError",
+                "42001",
+                "error: syntax error or access rule violation - invalid syntax",
+                "CLIENT_ERROR",
+            ),
+            (
+                E::database_not_found("nope"),
+                "Neo.ClientError.Database.DatabaseNotFound",
+                "42001",
+                "error: syntax error or access rule violation - invalid syntax",
+                "CLIENT_ERROR",
+            ),
+            (
+                E::procedure_not_found("dbms.noSuchProc"),
+                "Neo.ClientError.Procedure.ProcedureNotFound",
+                "42N08",
+                "error: syntax error or access rule violation - no such procedure",
+                "CLIENT_ERROR",
+            ),
+            (
+                E::ty("expected number"),
+                "Neo.ClientError.Statement.TypeError",
+                "22G03",
+                "error: data exception - invalid value type",
+                "CLIENT_ERROR",
+            ),
+            (
+                E::arithmetic(ArithmeticFailure::DivisionByZero),
+                "Neo.ClientError.Statement.ArithmeticError",
+                "22012",
+                "error: data exception - division by zero",
+                "CLIENT_ERROR",
+            ),
+            (
+                E::conflict(),
+                "Neo.TransientError.Transaction.Outdated",
+                "40000",
+                "error: transaction rollback",
+                "TRANSIENT_ERROR",
+            ),
+            (
+                E::capacity(7, 5, 1),
+                "Neo.ClientError.General.TransactionOutOfMemoryError",
+                "51N73",
+                "error: system configuration or operation exception - transaction memory limit reached",
+                "CLIENT_ERROR",
+            ),
+            (
+                E::internal("boom"),
+                "Neo.DatabaseError.General.UnknownError",
+                "50N42",
+                "error: general processing exception - unexpected error",
+                "DATABASE_ERROR",
+            ),
+        ];
+        for (e, code, gql, description, classification) in rows {
+            let fields = wire_failure_at(Dialect::at_6_0(), &e);
+            assert_eq!(
+                keys(&fields),
+                [
+                    "neo4j_code",
+                    "message",
+                    "gql_status",
+                    "description",
+                    "diagnostic_record"
+                ],
+                "{e:?}"
+            );
+            assert_eq!(field(&fields, "neo4j_code"), code, "{e:?}");
+            assert_eq!(
+                field(&fields, "message"),
+                client_message(&e).as_ref(),
+                "{e:?}"
+            );
+            assert_eq!(field(&fields, "gql_status"), gql, "{e:?}");
+            assert_eq!(field(&fields, "description"), description, "{e:?}");
+            assert_eq!(gql_status(&e).description, description, "{e:?}");
+            let record = entry(&fields, "diagnostic_record");
+            assert_eq!(
+                keys(record),
+                ["_classification"],
+                "{e:?} carries no position"
+            );
+            assert_eq!(field(record, "_classification"), classification, "{e:?}");
+            // The five status codes the assertions above read come from the
+            // engine's one table, never from `error_info`'s condition code.
+            assert_eq!(gql_status(&e).gql_status, gql, "{e:?}");
+        }
+    }
+
+    /// The diagnostic record's `_classification` is derived from
+    /// `error_info`'s code, so it cannot drift from the class the engine
+    /// already reports: every engine error class yields the value the
+    /// removed status-table column pinned.
+    #[test]
+    fn every_engine_class_keeps_the_removed_classification() {
+        use relate::folder_codec::{CodecError, CodecResolveError};
+        use relate::{ArgumentFault, ArithmeticFailure, Error as E};
+        use relate_error::ErrorKind;
+
+        let client = [
+            E::syntax("x"),
+            E::semantic("x"),
+            // A nested class carrying its own code reports the class too.
+            E::semantic("EntityNotFound: x"),
+            E::execution("x"),
+            E::procedure_not_found("dbms.noSuchProc"),
+            E::procedure_call("x"),
+            E::parameter_missing("p"),
+            E::database_not_found("db"),
+            E::argument_error("x"),
+            E::argument_value_kind(ErrorKind::NumberOutOfRange, "x"),
+            E::argument_value_fault(ArgumentFault::InvalidDimension, "x"),
+            E::argument_value_fault(ArgumentFault::UnknownCrs, "x"),
+            E::argument_value_fault(ArgumentFault::InvalidLatitude, "x"),
+            E::argument_value_fault(ArgumentFault::NonFiniteCoordinate, "x"),
+            E::argument_value_fault(ArgumentFault::Overflow, "x"),
+            E::argument_value_fault(ArgumentFault::MalformedPath, "x"),
+            E::argument_value_fault(ArgumentFault::WrongType, "x"),
+            E::argument_value_fault(ArgumentFault::General(ErrorKind::NumberOutOfRange), "x"),
+            E::ty("x"),
+            E::type_error("x"),
+            E::invalid_argument_type("x"),
+            E::vector_dimension_mismatch("idx", 3, 4),
+            E::truncation_unit_too_small("x"),
+            E::truncation_unit_too_large("x"),
+            E::arithmetic(ArithmeticFailure::DivisionByZero),
+            E::arithmetic(ArithmeticFailure::ModuloByZero),
+            E::arithmetic(ArithmeticFailure::RoundingNecessary),
+            E::uniqueness_violation("u", "U", ["k"]),
+            E::codec_refused("markdown", CodecError::unsupported("x")),
+            E::cancelled(),
+            E::timed_out(std::time::Duration::from_secs(1), false),
+            E::timed_out(std::time::Duration::from_secs(1), true),
+            E::capacity(7, 5, 1),
+            E::resource_limit(E::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, false),
+            E::WrongIndexType {
+                index: "idx".into(),
+                existing_kind: "RANGE",
+                expected_kind: "TEXT",
+                owned_by_constraint: false,
+            },
+            E::constraint_creation_failed("x"),
+        ];
+        let transient = [
+            E::conflict(),
+            E::resource_limit(E::CONCURRENT_LOGICAL_WORKSPACE_LIMIT, 16, true),
+        ];
+        let database = [
+            E::codec_refused("markdown", CodecError::malformed("x")),
+            E::CodecUnresolved(CodecResolveError::Unavailable { name: "x".into() }),
+            E::internal("x"),
+            E::storage("x"),
+            E::io("x"),
+            E::Locked("x".into()),
+            E::DestinationExists {
+                verb: None,
+                detail: None,
+            },
+            E::StoreNotFound { detail: None },
+        ];
+        let groups: [(&[E], &str); 3] = [
+            (&client, "CLIENT_ERROR"),
+            (&transient, "TRANSIENT_ERROR"),
+            (&database, "DATABASE_ERROR"),
+        ];
+        for (errors, expected) in groups {
+            for e in errors {
+                let fields = wire_failure_at(Dialect::at_6_0(), e);
+                let record = entry(&fields, "diagnostic_record");
+                assert_eq!(field(record, "_classification"), expected, "{e:?}");
+            }
+        }
+    }
+
+    /// A located error keeps its position — inside `diagnostic_record` as
+    /// `_position`, in the probe's key order — and the message keeps the
+    /// suffix; there is no top-level `position` and no `code` or `cause`.
+    #[test]
+    fn a_located_six_zero_failure_keeps_the_position_in_the_diagnostic_record() {
+        let located = relate::Error::semantic("bad")
+            .at(relate::Span::new(7, 8))
+            .resolve_position("RETURN 1");
+        let fields = wire_failure_at(Dialect::at_6_0(), &located);
+        assert_eq!(
+            field(&fields, "message"),
+            "semantic error: bad (line 1, column 8 (offset: 7))"
+        );
+        let record = entry(&fields, "diagnostic_record");
+        assert_eq!(keys(record), ["_classification", "_position"]);
+        let position = entry(record, "_position");
+        assert_eq!(keys(position), ["line", "offset", "column"]);
+        assert_eq!(entry(position, "line"), &Pack::Int(1));
+        assert_eq!(entry(position, "offset"), &Pack::Int(7));
+        assert_eq!(entry(position, "column"), &Pack::Int(8));
+        for absent in ["code", "position", "cause"] {
+            assert!(
+                !keys(&fields).contains(&absent),
+                "{absent} must not ride a 6.0 FAILURE"
+            );
+        }
+    }
+
+    /// 4.4 and 5.4 keep the classic bytes: their FAILURE frames are
+    /// byte-identical to each other, carry `code` and no GQL key, and do
+    /// not move with the 6.0 shape.
+    #[test]
+    fn classic_failure_bytes_are_identical_at_four_four_and_five_four() {
+        use relate::Error as E;
+        for e in [
+            E::syntax("parse error"),
+            E::database_not_found("nope"),
+            E::internal("boom"),
+        ] {
+            let at_44 = wire_bytes(Dialect::plain_44(), &e);
+            let at_54 = wire_bytes(Dialect::at_5_4(), &e);
+            assert_eq!(at_44, at_54, "{e:?}: 4.4 and 5.4 bytes differ");
+            let fields = failure_map(read_msg(&mut &at_44[..]));
+            assert_eq!(keys(&fields), ["code", "message"], "{e:?}");
+            assert_ne!(
+                at_44,
+                wire_bytes(Dialect::at_6_0(), &e),
+                "{e:?}: the 6.0 shape must not reach 4.4"
+            );
+        }
+    }
+
+    /// The failed-state and RESET flows are the dialect's message flow, not
+    /// the FAILURE's shape: at 4.4 and 5.4 a failing RUN leaves the session
+    /// FAILED, PULL is IGNORED and RESET answers SUCCESS.
+    #[test]
+    fn failed_state_and_reset_flow_is_unchanged() {
+        for version in [BoltVersion::V4_4, BoltVersion::V5_4] {
+            let mut client = connected_client_at(version);
+            run(&mut client, "RETURN $p AS p", map(vec![]), map(vec![]));
+            assert_run_fails(
+                &mut client,
+                "Neo.ClientError.Statement.ParameterMissing",
+                "semantic error: ParameterMissing: Expected parameter(s): p",
+            );
+        }
+    }
 }

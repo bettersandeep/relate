@@ -13,15 +13,22 @@ cargo nextest run -p relate-bolt --test bolt_compat
 ```
 
 The test target `bolt_compat` (`tests/bolt_compat.rs`) replays every
-`*.bolt` file under `scripts/`, including subdirectories. Each script gets
+`*.bolt` file under `scripts/`, including subdirectories, except the
+`reference/` subtree. Each script gets
 its own server process, started with `--uri :memory: --auth none` unless
 the script has a `!: SERVER_ARGS` line. A run that has any failing script
 fails once, and the panic lists every failure. `fixtures/` holds scripts
 for the harness's own tests. They are deliberately wrong, so the corpus
 never runs them.
 
-To add a case, drop a `.bolt` file anywhere under `scripts/`. No Rust
-change is needed.
+`scripts/reference/` holds raw `C: <RAW>`/`S: <RAW>` exchanges captured
+from a live server for a Bolt version this server does not speak yet
+(ADR-1018). They are the target contract, not expectations, so the corpus
+does not replay them; they are promoted into the replayed tree as the
+version is implemented.
+
+To add a case, drop a `.bolt` file anywhere under `scripts/` (outside
+`reference/`). No Rust change is needed.
 
 ## Example
 

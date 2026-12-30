@@ -21,16 +21,13 @@ Every finding has a status and a covering test:
   values); a baseline `.bolt` script or another covering test pins it.
   F-02, F-04 and F-05 diverge only in the version a multi-version
   Neo4j answers (4.3 / 5.0 / 3), none of them a version this server
-  speaks — it offers 4.4 and 5.4 only (ADR-0484);
+  speaks — it offers 4.4, 5.4 and 6.0 (ADR-0484, ADR-1018);
   their `00 00 00 00` reply is the pinned baseline (ADR-0303).
 - **fixed** — the probe found a divergence and a fix changed
   it; the row names the ADR and the `.bolt` script that pins the fixed
   behavior. The [Fixes](#fixes) table groups them, one row per fix.
 - **deferred** — deliberately not matched, with the reason
   ([Deferred](#deferred)).
-- **decided-not-implemented** — a divergence an ADR closed as
-  deliberately not matched, forever pinned by its covering script
-  (F-06, ADR-0484).
 
 `.bolt` script paths below are repo-relative (the corpus lives under
 `surfaces/relate-bolt/tests/compat/scripts/`), and every script is
@@ -42,8 +39,7 @@ official Python driver in
 observe (handshake bytes, HELLO metadata, chunk framing, protocol
 breaches) stay in the `.bolt` corpus.
 
-Of the 125 findings: 50 compatible, 73 fixed, 1 deferred (F-12), and
-F-06 decided-not-implemented (ADR-0484).
+Of the 125 findings: 50 compatible, 74 fixed, 1 deferred (F-12).
 
 ## Fixes
 
@@ -77,7 +73,7 @@ One row per `F-NN` finding, grouped by the probe's areas. F-68 was
 appended after F-67 (the probe's stable id order), so it closes the
 failures group.
 
-### Handshake — 6 findings: 5 compatible, 1 decided-not-implemented
+### Handshake — 6 findings: 5 compatible, 1 fixed
 
 | Id | Behavior | Status | Covering script |
 | --- | --- | --- | --- |
@@ -86,7 +82,7 @@ failures group.
 | F-03 | range 4.4–4.2 proposal — answer `00 00 04 04` | compatible | `surfaces/relate-bolt/tests/compat/scripts/baseline/negotiation-2-range-44-42.bolt` |
 | F-04 | proposal `[5.0]` only — reply `00 00 00 00` and close; latest Neo4j answers `00 00 00 05`, the Bolt 5.0 it also serves (the server offers 5.4, not 5.0, ADR-0484) | compatible | `surfaces/relate-bolt/tests/compat/scripts/baseline/negotiation-4-only-50.bolt` |
 | F-05 | proposal `[3]` only — reply `00 00 00 00` and close, as latest Neo4j does for a version it does not serve (ADR-0303) | compatible | `surfaces/relate-bolt/tests/compat/scripts/baseline/negotiation-5-only-v3.bolt` |
-| F-06 | manifest-v1 slot (`00 00 01 FF`) — never answered with a manifest; a 4.4 slot after it is answered plainly | decided-not-implemented (ADR-0484) | `surfaces/relate-bolt/tests/compat/scripts/baseline/negotiation-6-manifest-then-44.bolt` |
+| F-06 | a first-slot manifest-v1 marker (`00 00 01 FF`) is answered with the manifest: the marker, the offered count, one singleton `[00, 00, minor, major]` entry per spoken version (4.4, 5.4 and 6.0) and the server capability mask; the client's exact choice and its capability mask follow, and the connection serves at the chosen version | fixed (ADR-1018) | `surfaces/relate-bolt/tests/compat/scripts/baseline/negotiation-6-manifest-then-44.bolt` |
 
 ### Protocol — 34 findings: 11 compatible, 22 fixed, 1 deferred
 
@@ -261,6 +257,31 @@ first-cover-wins, its LOGON, the hydrated element ids — is asserted by
 | 7 — fixed DateTime structures | `0x49`/`0x69` unconditional in both directions; the legacy `0x46`/`0x66` rejected as parameters and never emitted | `surfaces/relate-bolt/tests/compat/scripts/values/fixed-datetime-structs.bolt` |
 | 8 — notifications filter keys | `notifications_minimum_severity` and `notifications_disabled_categories` in the HELLO/BEGIN/RUN extra filter the ending `notifications` list; a statement's keys override the HELLO's; a wrong type or an unknown severity fails Request.Invalid | `surfaces/relate-bolt/tests/compat/scripts/protocol/notifications-filter.bolt` |
 
+## Bolt 6.0 (ADR-1018)
+
+The 6.0 probe — a one-time live Docker probe against **Neo4j 2026.11.0
+(Community)** — pinned the manifest-v1 handshake, the 6.x session metadata,
+the GQL-shaped FAILURE, the `statuses`-only summary, the `Vector` structure
+and the `UnsupportedType` structure. ADR-1018 is the decision built on it.
+The manifest handshake is implemented and replayed (F-06 above), and the
+server now offers 6.0: the manifest menu lists the full spoken set
+(4.4, 5.4, 6.0) and a legacy four-slot proposal naming `00 00 00 06`
+selects 6.0, while 4.4 and 5.4 clients see no change. The raw 6.0
+exchanges are committed as reference `.bolt`
+records under
+`surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/`, which pin the
+6.0 shapes the offer and its `bolt6_*` tests assert.
+
+| Area | 6.0 behavior | Reference script(s) |
+| --- | --- | --- |
+| handshake | the marker `00 00 01 FF` is answered with the manifest (VarInt count, one `[00, range, minor_max, major]` entry per offered range, VarInt capability mask); the client answers the exact `00 00 <minor> <major>` plus its own capability mask. Implemented: the menu lists the spoken set (`surfaces/relate-bolt/tests/compat/scripts/baseline/negotiation-6-manifest-then-44.bolt`) | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/manifest-handshake-6-0.bolt`, `.../manifest-handshake-6-1.bolt` |
+| session metadata | HELLO SUCCESS carries `protocol_version`; LOGON SUCCESS carries `advertised_address`; BEGIN and RUN SUCCESS carry `db` | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/hello-logon-6-0.bolt`, `.../autocommit-6-0.bolt`, `.../transaction-6-0.bolt` |
+| FAILURE | `neo4j_code`, `message`, `gql_status`, `description`, `diagnostic_record`, and `cause` only where real; no `code`; the server's own code-only failures (auth `42NFF`, request `42000`, result cap `51N73`) carry the same shape; an unknown label is a SUCCESS whose `statuses` carry 02000 plus 01N50 | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/failures-6-0.bolt`, `.../unknown-label-6-0.bolt` |
+| summaries | the ending SUCCESS carries `statuses` (the result status first, then notifications by class precedence) and no legacy `notifications` | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/autocommit-6-0.bolt`, `.../transaction-6-0.bolt` |
+| Vector | the `0x56` structure: a one-byte element-type marker (`FLOAT32` = `0xC6`, the PackStream FLOAT32 marker) plus the big-endian payload | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/vector-6-0.bolt`, `.../bolt-6-1-vector-uuid.bolt` |
+| UnsupportedType | a UUID (a 6.1 type) is the `0x3F` structure `{name, minimum major, minimum minor, extra}` at 6.0; the probe's Neo4j at 5.4 answers the placeholder map `{originalType, reason}`, while relate-bolt's own 4.4 and 5.4 send the canonical hyphenated UUID string | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/unsupported-type-uuid-6-0.bolt`, `.../bolt-5-4-vector-uuid.bolt` |
+| drivers | the official Python (6.4.1), Go (6.1.0) and Java (6.3.0) drivers negotiate 6.0/6.1 through the manifest | `surfaces/relate-bolt/tests/compat/scripts/reference/v6.0/driver-python-6-4-1.bolt`, `.../driver-go-6-1-0.bolt`, `.../driver-java-6-3-0.bolt` |
+
 ## Deferred
 
 - **F-12 — RUN SUCCESS `columnTypes`.** Accepted divergence, by user
@@ -316,8 +337,8 @@ client, not the server.
 - **The Bolt 5 handshake extras are harmless — no workaround
   (LABS-598).** None of neo4j-go-driver v5.28.5's Bolt 5 handshake
   extras break Relate's 4.4 path: the manifest-marker proposal
-  (`00 00 01 FF`) is answered by the plain `00 00 04 04` the
-  negotiation-6 baseline pins (F-06, ADR-0303), and the
+  (`00 00 01 FF`) is answered with the version menu and the driver picks
+  a spoken version from it (F-06, ADR-1018), and the
   `patch_bolt: ["utc"]` HELLO extra echoes only when negotiated
   (F-10, ADR-0329). The same binary, default pool config, default
   timeouts, and basic auth ran unchanged against both engines. The

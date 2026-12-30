@@ -2,12 +2,14 @@
 //! the parameter decoders in `param_structs` (ADR-0177), and the
 //! result-side encoders, the exact inverses of those decoders (temporal
 //! ADR-0325, points ADR-0326, the `utc` patch ADR-0329, the 5.x forms
-//! ADR-0484).
+//! ADR-0484). The 6.0 `Vector` and `UnsupportedType` structures
+//! (ADR-1018 decision 9) live here too.
 
 use chrono::{Datelike, NaiveDateTime, NaiveTime, Timelike};
 use relate::Temporal;
 use relate_core::temporal::{civil_epoch_days, civil_epoch_seconds, ZonedParts};
 use relate_core::PointValue;
+use relate_model::{VectorCoordKind, VectorCoords};
 
 use crate::dialect::Dialect;
 use crate::packstream::Pack;
@@ -39,6 +41,22 @@ pub(crate) const DURATION: u8 = 0x45;
 pub(crate) const POINT_2D: u8 = 0x58;
 /// Point3D `[srid, x, y, z]`.
 pub(crate) const POINT_3D: u8 = 0x59;
+/// Vector `[type marker: Bytes, data: Bytes]` (ADR-1018 decision 9) — the
+/// 6.0 structure; 4.4 and 5.4 keep the string form.
+pub(crate) const VECTOR: u8 = 0x56;
+/// UnsupportedType `[name, minimum major, minimum minor, extra]`
+/// (ADR-1018 decision 9) — the 6.0 answer for a value its dialect cannot
+/// carry; 4.4 and 5.4 keep their string forms.
+pub(crate) const UNSUPPORTED_TYPE: u8 = 0x3F;
+
+/// The 6.0 Vector element-type markers (ADR-1018 decision 9): each is the
+/// element's own PackStream scalar marker, the byte the drivers decode by.
+pub(crate) const VECTOR_FLOAT64: u8 = 0xC1;
+pub(crate) const VECTOR_FLOAT32: u8 = 0xC6;
+pub(crate) const VECTOR_INT8: u8 = 0xC8;
+pub(crate) const VECTOR_INT16: u8 = 0xC9;
+pub(crate) const VECTOR_INT32: u8 = 0xCA;
+pub(crate) const VECTOR_INT64: u8 = 0xCB;
 
 pub(crate) const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
@@ -130,6 +148,98 @@ pub(crate) fn point_pack(p: &PointValue) -> Pack {
                 fields,
             }
         }
+    }
+}
+
+/// A vector result as the 6.0 `0x56` structure (ADR-1018 decision 9): a
+/// one-byte element-type marker and the big-endian element payload. The
+/// half-width kinds have no wire type and widen losslessly to FLOAT32
+/// (every binary16/bfloat16 is exactly an `f32`); an integer buffer
+/// standing under a float kind (legal at full range, ADR-0706) takes that
+/// kind's float payload.
+pub(crate) fn vector_pack(coord: VectorCoordKind, coords: &VectorCoords) -> Pack {
+    let (marker, data): (u8, Vec<u8>) = match coords {
+        VectorCoords::Int(xs) => int_vector(coord, xs),
+        VectorCoords::F32(xs) => (
+            VECTOR_FLOAT32,
+            xs.iter().flat_map(|f| f.to_be_bytes()).collect(),
+        ),
+        VectorCoords::F64(xs) => (
+            VECTOR_FLOAT64,
+            xs.iter().flat_map(|f| f.to_be_bytes()).collect(),
+        ),
+        VectorCoords::F16(_) | VectorCoords::Bf16(_) => (
+            VECTOR_FLOAT32,
+            (0..coords.len())
+                .flat_map(|i| (coords.coord_f64(i) as f32).to_be_bytes())
+                .collect(),
+        ),
+    };
+    Pack::Struct {
+        tag: VECTOR,
+        fields: vec![Pack::Bytes(vec![marker]), Pack::Bytes(data)],
+    }
+}
+
+/// The integer family's 6.0 payload: the kind's own width and marker for
+/// the four integer kinds, or the float payload when an `Int` buffer stands
+/// under a float kind.
+fn int_vector(coord: VectorCoordKind, xs: &[i64]) -> (u8, Vec<u8>) {
+    let mut data = Vec::with_capacity(xs.len() * 8);
+    let marker = match coord {
+        VectorCoordKind::Int8 => {
+            push_int_be(&mut data, xs, 1);
+            VECTOR_INT8
+        }
+        VectorCoordKind::Int16 => {
+            push_int_be(&mut data, xs, 2);
+            VECTOR_INT16
+        }
+        VectorCoordKind::Int32 => {
+            push_int_be(&mut data, xs, 4);
+            VECTOR_INT32
+        }
+        VectorCoordKind::Int64 => {
+            push_int_be(&mut data, xs, 8);
+            VECTOR_INT64
+        }
+        VectorCoordKind::Float16 | VectorCoordKind::BFloat16 | VectorCoordKind::Float32 => {
+            return (
+                VECTOR_FLOAT32,
+                xs.iter().flat_map(|v| (*v as f32).to_be_bytes()).collect(),
+            )
+        }
+        VectorCoordKind::Float64 => {
+            return (
+                VECTOR_FLOAT64,
+                xs.iter().flat_map(|v| (*v as f64).to_be_bytes()).collect(),
+            )
+        }
+    };
+    (marker, data)
+}
+
+/// The low `width` bytes of each coordinate, big-endian — the kind's width
+/// was validated when the coordinates were coerced, so nothing is dropped.
+fn push_int_be(data: &mut Vec<u8>, xs: &[i64], width: usize) {
+    for x in xs {
+        data.extend_from_slice(&x.to_be_bytes()[8 - width..]);
+    }
+}
+
+/// A value the dialect cannot carry as the 6.0 `0x3F` UnsupportedType
+/// structure (ADR-1018 decision 9): the type's name, the minimum protocol
+/// version that would carry it, and its extra map — empty for the one type
+/// this dialect meets, a UUID, whose wire type 6.1 introduces.
+pub(crate) fn unsupported_type_pack(name: &str, minimum: (i64, i64)) -> Pack {
+    Pack::Struct {
+        tag: UNSUPPORTED_TYPE,
+        fields: vec![
+            Pack::String(name.into()),
+            Pack::Int(minimum.0),
+            Pack::Int(minimum.1),
+            Pack::Map(Vec::new()),
+        ],
     }
 }
 

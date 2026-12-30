@@ -37,6 +37,14 @@ cargo build -p relate-cli
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 python3 -m pip install "neo4j==$(python3 "$here/dev_tools.py" get neo4j-bolt-smoke)" "neo4j-rust-ext==$(python3 "$here/dev_tools.py" get neo4j-rust-ext)"
 
+# The 6.0 offer (ADR-1018) is driven by a manifest-aware 6.x driver, which
+# proposes the marker and chooses 6.0 from the version menu. It is
+# provisioned into its own target directory so it never mixes with the
+# pinned 5.28.8 driver the 5.4 smoke and doc examples run.
+BOLT6_DRIVER_DIR="${CARGO_TARGET_DIR}/bolt6-driver"
+python3 -m pip install --quiet --target "$BOLT6_DRIVER_DIR" \
+  "neo4j==$(python3 "$here/dev_tools.py" get neo4j-docker-smoke)"
+
 # Readiness, not a startup guess (LABS-622), spelled once: the port poll
 # proves the server accepts connections, then kill -0 stays as the crash
 # check on the spawn that should be serving it. The spawn registry is
@@ -98,6 +106,9 @@ spawn_serve "$PORT_WEBSOCKET" --auth none
 # servers (LABS-597); the java smoke pins both sides — the rejection on
 # DEFAULT and the full suite behind the shim.
 python3 surfaces/relate-bolt/tests/python_driver_smoke.py
+# The 6.0 offer, with the manifest-aware driver on PYTHONPATH: it asserts
+# the negotiated version, one successful query and one failing query.
+PYTHONPATH="$BOLT6_DRIVER_DIR" python3 surfaces/relate-bolt/tests/bolt6_driver_smoke.py
 # LABS-598's pin: the unmodified neo4j-go-driver config (Bolt 5
 # handshake extras included) against the Bolt 4.4 path.
 (cd surfaces/relate-bolt/tests/go_driver_smoke && go run .)

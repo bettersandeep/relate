@@ -49,13 +49,22 @@ impl fmt::Display for ScriptError {
     }
 }
 
+/// The corpus's reference subtree: raw exchanges captured from a live server
+/// for a version this server does not speak yet (ADR-1018). They are records
+/// of the target contract, not expectations, so the corpus never replays them.
+const REFERENCE_DIR: &str = "reference/";
+
 /// Every `*.bolt` file under `dir`, recursively, in the sorted entry order
-/// of the shared tree walker; at least one must exist.
+/// of the shared tree walker, except the `reference/` subtree; at least one
+/// must exist.
 pub(crate) fn discover(dir: &Path) -> Vec<PathBuf> {
-    let found: Vec<PathBuf> = relate_test_support::walk_tree(dir, |path, _| path.to_path_buf())
-        .into_iter()
-        .filter(|path| path.extension().is_some_and(|ext| ext == "bolt"))
-        .collect();
+    let found: Vec<PathBuf> =
+        relate_test_support::walk_tree(dir, |path, rel| (path.to_path_buf(), rel.to_string()))
+            .into_iter()
+            .filter(|(_, rel)| !rel.starts_with(REFERENCE_DIR))
+            .map(|(path, _)| path)
+            .filter(|path| path.extension().is_some_and(|ext| ext == "bolt"))
+            .collect();
     // walk_tree yields nothing for a missing root: name the directory.
     assert!(
         !found.is_empty(),

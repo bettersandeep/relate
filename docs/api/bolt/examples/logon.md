@@ -1,9 +1,9 @@
 # Example: LOGON and element ids at Bolt 5.4
 
-The server speaks Bolt 4.4 and Bolt 5.4 (ADR-0484). The handshake reads
-the client's four proposals in client order and answers the first one
-covering a spoken version, so official drivers — whose proposal set
-carries a 5.x range beside 4.4 — negotiate 5.4. On a 5.x connection the
+The server speaks Bolt 4.4, Bolt 5.4 and Bolt 6.0 (ADR-0484, ADR-1018).
+A manifest-aware 6.x driver negotiates 6.0 from the version menu; a 5.28
+driver — the one this example runs — proposes a 5.x range beside 4.4 and
+the first covering proposal picks 5.4. On a 5.x connection the
 HELLO no longer authenticates: it identifies the client (`user_agent`
 plus the mandatory `bolt_agent` map), and the driver follows with LOGON
 carrying the auth token (`basic` principal + credentials, or `none`).

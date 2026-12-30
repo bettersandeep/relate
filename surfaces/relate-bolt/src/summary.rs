@@ -9,6 +9,7 @@ use std::time::Duration;
 use relate::{QueryResult, QueryStats};
 use relate_model::wire::STAT_COUNTERS;
 
+use crate::dialect::Dialect;
 use crate::fields::NotificationConfig;
 use crate::packstream::{encode_error, try_struct_msg, Pack};
 use crate::protocol_notification_summary::{notification_summary_pairs, ResultStatus};
@@ -28,6 +29,16 @@ pub(crate) fn send_success<W: Write>(stream: &mut W, extra: Metadata) -> std::io
 
 fn entry(key: &str, value: Pack) -> (Pack, Pack) {
     (Pack::String(key.into()), value)
+}
+
+/// The one spelling of an optional single-entry SUCCESS map: the `key` entry
+/// present with `value`'s string, or the empty map when `value` is `None` —
+/// LOGON's `advertised_address`, BEGIN's `db` and the `bookmark` entry all
+/// read through it.
+fn optional_entry(key: &str, value: Option<&str>) -> Metadata {
+    value
+        .map(|value| vec![entry(key, Pack::String(value.into()))])
+        .unwrap_or_default()
 }
 
 /// A PackStream Int from an unsigned count: the wire's `Int` is an i64 and
@@ -64,14 +75,16 @@ pub(crate) fn recv_timeout_hint(keep_alive_interval: Duration) -> i64 {
 }
 
 /// HELLO SUCCESS: `server` and `connection_id` (ADR-0293) and the
-/// receive-timeout hint (ADR-0312), with the caller's version-gated
-/// `hints` entries beside it. Version-free by design: the version-gated
-/// entries — the 5.x telemetry opt-out hint (ADR-0484 decision 5) —
-/// arrive from the caller that owns the decision, `session_5x`'s HELLO
-/// through the one-entry helper below, the same caller-supplied shape
-/// `patch_bolt` uses.
+/// receive-timeout hint (ADR-0312), the caller's `hints` entries beside it,
+/// and — when [`Dialect::carries_protocol_version`] says the dialect does
+/// (ADR-1018 decision 5) — `protocol_version`, the caller's plain value.
+/// The capability decides presence here, so no caller spells the
+/// `Option`-wrapping decision; `protocol_version` rides between `server`
+/// and `connection_id`, the probe's key order.
 pub(crate) fn hello(
+    dialect: Dialect,
     server: &str,
+    protocol_version: &str,
     connection_id: &str,
     keep_alive_interval: Duration,
     hints: Metadata,
@@ -81,18 +94,42 @@ pub(crate) fn hello(
         Pack::Int(recv_timeout_hint(keep_alive_interval)),
     )];
     all_hints.extend(hints);
-    vec![
-        entry("server", Pack::String(server.into())),
-        entry("connection_id", Pack::String(connection_id.into())),
-        entry("hints", Pack::Map(all_hints)),
-    ]
+    let mut metadata = vec![entry("server", Pack::String(server.into()))];
+    if dialect.carries_protocol_version() {
+        metadata.push(entry(
+            "protocol_version",
+            Pack::String(protocol_version.into()),
+        ));
+    }
+    metadata.push(entry("connection_id", Pack::String(connection_id.into())));
+    metadata.push(entry("hints", Pack::Map(all_hints)));
+    metadata
+}
+
+/// LOGON SUCCESS: `{}`, or the 6.0 `advertised_address` alone (ADR-1018
+/// decision 5) when [`Dialect::carries_advertised_address`] says the
+/// dialect carries it.
+pub(crate) fn logon(dialect: Dialect, advertised_address: &str) -> Metadata {
+    optional_entry(
+        "advertised_address",
+        dialect
+            .carries_advertised_address()
+            .then_some(advertised_address),
+    )
+}
+
+/// BEGIN SUCCESS: `{}`, or the 6.0 `db`, the transaction's resolved
+/// namespace (ADR-1018 decision 5), when [`Dialect::carries_session_db`]
+/// says the dialect carries it.
+pub(crate) fn begin(dialect: Dialect, db: &str) -> Metadata {
+    optional_entry("db", dialect.carries_session_db().then_some(db))
 }
 
 /// The 5.x HELLO SUCCESS `telemetry.enabled` hint (ADR-0484 decision 5):
 /// the server collects nothing, and the hint says so. It is the one
 /// `hints` entry `session_5x`'s HELLO supplies — that handler runs only
 /// behind the speaks_5x fork, so every HELLO it answers carries it, and
-/// `summary::hello` stays version-free.
+/// `summary::hello` never decides it.
 pub(crate) fn telemetry_opt_out_hint() -> (Pack, Pack) {
     entry("telemetry.enabled", Pack::Bool(false))
 }
@@ -115,12 +152,20 @@ pub(crate) fn patch_bolt(names: &[&str]) -> (Pack, Pack) {
 }
 
 /// RUN SUCCESS (ADR-0309): `fields`, the ADR-0224 `columnTypes` extension
-/// key and `t_first`, plus `qid` inside an explicit transaction (ADR-0311).
+/// key and `t_first`, plus `qid` inside an explicit transaction (ADR-0311)
+/// and, when [`Dialect::carries_session_db`] says the dialect does, `db` —
+/// the resolved namespace of a 6.0 autocommit statement (ADR-1018
+/// decision 5). The ADR-0309 keys stay unchanged at 6.0; `db` arrives as
+/// the plain value of an autocommit (`None` inside a transaction, which
+/// carries its namespace on the BEGIN), and the capability decides whether
+/// it rides, so an in-transaction caller passes no capability answer.
 pub(crate) fn run(
+    dialect: Dialect,
     columns: &[String],
     column_types: &[String],
     t_first: Duration,
     qid: Option<i64>,
+    db: Option<&str>,
 ) -> Metadata {
     let strings = |names: &[String]| Pack::List(names.iter().cloned().map(Pack::String).collect());
     let mut metadata = vec![
@@ -131,6 +176,8 @@ pub(crate) fn run(
     if let Some(qid) = qid {
         metadata.push(entry("qid", Pack::Int(qid)));
     }
+    let db = db.filter(|_| dialect.carries_session_db());
+    metadata.extend(optional_entry("db", db));
     metadata
 }
 
@@ -179,18 +226,12 @@ pub(crate) fn ending(
     let notifications = notification_summary_pairs(
         result.notifications(),
         notification_config,
-        codec
-            .carries_gql_statuses()
-            .then(|| ResultStatus::of(result.header.columns.len(), rows_returned)),
+        codec.dialect(),
+        ResultStatus::of(result.header.columns.len(), rows_returned),
     );
-    let bookmark = bookmark_entry(result.bookmark.as_deref());
+    let bookmark = optional_entry("bookmark", result.bookmark.as_deref());
     let stats = stats(&result.stats);
-    let capacity = 12
-        + usize::from(bookmark.is_some())
-        + usize::from(stats.is_some())
-        + notifications.len()
-        + usize::from(plan.is_some());
-    let mut metadata = Vec::with_capacity(capacity);
+    let mut metadata = Metadata::new();
     metadata.extend(bookmark);
     if let Some(stats) = stats {
         metadata.push(entry("stats", stats));
@@ -240,13 +281,7 @@ pub(crate) fn ending(
 /// ADR-0502 §7); `{}` when the transaction committed nothing, so no
 /// bookmark is fabricated for a commit that crossed no WAL boundary.
 pub(crate) fn commit(bookmark: Option<String>) -> Metadata {
-    bookmark_entry(bookmark.as_deref()).into_iter().collect()
-}
-
-/// The one spelling of the bookmark wire entry: the `bookmark` key with a
-/// string value, present only when the engine returned a bookmark.
-fn bookmark_entry(bookmark: Option<&str>) -> Option<(Pack, Pack)> {
-    bookmark.map(|bookmark| entry("bookmark", Pack::String(bookmark.to_owned())))
+    optional_entry("bookmark", bookmark.as_deref())
 }
 
 /// ROUTE SUCCESS (ADR-0269): the `rt` routing table, built through the same

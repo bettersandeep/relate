@@ -37,9 +37,17 @@ mod version;
 pub mod websocket;
 
 #[cfg(test)]
+mod bolt6_metadata_tests;
+#[cfg(test)]
+mod bolt6_scaffold_tests;
+#[cfg(test)]
+mod bolt6_vector_tests;
+#[cfg(test)]
 mod cap_boundary_tests;
 #[cfg(test)]
 mod cap_wire_golden_tests;
+#[cfg(test)]
+mod failures_bolt6_code_tests;
 #[cfg(test)]
 mod fsm_policy_dialect_model_tests;
 #[cfg(test)]

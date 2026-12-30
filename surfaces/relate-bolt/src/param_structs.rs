@@ -25,12 +25,14 @@ use chrono::{DateTime, Duration as ChronoDur, NaiveDateTime, NaiveTime};
 use relate::{Temporal, Value};
 use relate_core::temporal::{zone_offset_and_id_at, zone_offset_and_id_utc, ZoneError};
 use relate_core::PointValue;
+use relate_model::{VectorCoordKind, VectorCoords};
 
 use crate::dialect::Dialect;
 use crate::packstream::Pack;
 use crate::value_structs::{
     DATE, DATE_TIME, DATE_TIME_UTC, DATE_TIME_ZONE_ID, DATE_TIME_ZONE_ID_UTC, DURATION,
-    LOCAL_DATE_TIME, LOCAL_TIME, NANOS_PER_SECOND, POINT_2D, POINT_3D, TIME,
+    LOCAL_DATE_TIME, LOCAL_TIME, NANOS_PER_SECOND, POINT_2D, POINT_3D, TIME, VECTOR,
+    VECTOR_FLOAT32, VECTOR_FLOAT64, VECTOR_INT16, VECTOR_INT32, VECTOR_INT64, VECTOR_INT8,
 };
 
 // A sub-second component of 0x46/0x66/0x64.
@@ -249,12 +251,20 @@ pub(crate) fn struct_to_value<'a, 'p>(
         (DURATION, _) => duration_to_value(fields, path),
         (POINT_2D, _) => point_2d_to_value(fields, path),
         (POINT_3D, _) => point_3d_to_value(fields, path),
-        _ => Err(format!(
-            "unsupported parameter value for {}: {}",
-            path.render(),
-            struct_tag_name(tag)
-        )),
+        (VECTOR, _) => vector_to_value(fields, path, dialect),
+        _ => Err(unsupported_struct(path, tag)),
     }
+}
+
+/// The ADR-0177 failure for a struct tag this dialect cannot carry; the one
+/// spelling, read by the unknown-tag arm and by a gated 6.0 structure on a
+/// dialect without it.
+fn unsupported_struct(path: &ParamPath, tag: u8) -> String {
+    format!(
+        "unsupported parameter value for {}: {}",
+        path.render(),
+        struct_tag_name(tag)
+    )
 }
 
 /// The one rendering of the `Struct(0xNN)` tag vocabulary (two uppercase hex
@@ -311,6 +321,13 @@ impl<'a, 'p> Fields<'a, 'p> {
         match &self.fields[index] {
             Pack::String(s) => Ok(s),
             other => Err(self.wrong_type(index, "String", other)),
+        }
+    }
+
+    fn bytes(&self, index: usize) -> Result<&'a [u8], String> {
+        match &self.fields[index] {
+            Pack::Bytes(b) => Ok(b),
+            other => Err(self.wrong_type(index, "Bytes", other)),
         }
     }
 
@@ -576,6 +593,109 @@ fn point_3d_to_value<'a, 'p>(fields: &'a [Pack], path: &'a ParamPath<'p>) -> Res
         y,
         z: Some(z),
     }))
+}
+
+// 0x56 Vector (ADR-1018 decision 9) on a 6.0 connection:
+// [type marker: Bytes(1), data: Bytes]. The marker is the element's own
+// PackStream scalar marker and the data is the big-endian element payload;
+// a marker the six wire types do not name, a payload that is not a whole
+// number of elements, and a coordinate the kind cannot hold (a non-finite
+// float included) are all path-qualified failures, never a fabricated
+// value. 4.4 and 5.4 carry no such structure, so the tag stays unsupported
+// there.
+fn vector_to_value<'a, 'p>(
+    fields: &'a [Pack],
+    path: &'a ParamPath<'p>,
+    dialect: Dialect,
+) -> Result<Value, String> {
+    if !dialect.carries_vector() {
+        return Err(unsupported_struct(path, VECTOR));
+    }
+    let f = Fields::new(VECTOR, fields, path, 2)?;
+    let marker = f.bytes(0)?;
+    let data = f.bytes(1)?;
+    let [marker] = marker else {
+        return Err(invalid(
+            path,
+            format!(
+                "{} has a {}-byte type marker, expected 1",
+                struct_tag_name(VECTOR),
+                marker.len()
+            ),
+        ));
+    };
+    let (coord, coords) = match *marker {
+        VECTOR_FLOAT64 => (
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(
+                vector_elements::<8>(data, path)?
+                    .map(|b| f64::from_be_bytes(*b))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        VECTOR_FLOAT32 => (
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(
+                vector_elements::<4>(data, path)?
+                    .map(|b| f32::from_be_bytes(*b))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        VECTOR_INT8 => (
+            VectorCoordKind::Int8,
+            VectorCoords::from_int(data.iter().map(|b| i64::from(*b as i8)).collect::<Vec<_>>()),
+        ),
+        VECTOR_INT16 => (
+            VectorCoordKind::Int16,
+            VectorCoords::from_int(
+                vector_elements::<2>(data, path)?
+                    .map(|b| i64::from(i16::from_be_bytes(*b)))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        VECTOR_INT32 => (
+            VectorCoordKind::Int32,
+            VectorCoords::from_int(
+                vector_elements::<4>(data, path)?
+                    .map(|b| i64::from(i32::from_be_bytes(*b)))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        VECTOR_INT64 => (
+            VectorCoordKind::Int64,
+            VectorCoords::from_int(
+                vector_elements::<8>(data, path)?
+                    .map(|b| i64::from_be_bytes(*b))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+        other => {
+            return Err(invalid(
+                path,
+                format!("unknown Vector type marker 0x{other:02X}"),
+            ))
+        }
+    };
+    Value::try_vector(coord, coords).map_err(|detail| invalid(path, detail))
+}
+
+/// `data` cut into `N`-byte big-endian elements; a payload that is not a
+/// whole number of them is the short-data failure, naming the element
+/// width the marker chose.
+fn vector_elements<'a, const N: usize>(
+    data: &'a [u8],
+    path: &ParamPath,
+) -> Result<impl Iterator<Item = &'a [u8; N]>, String> {
+    if !data.len().is_multiple_of(N) {
+        return Err(invalid(
+            path,
+            format!(
+                "Vector data is {} bytes, not a whole number of {N}-byte elements",
+                data.len()
+            ),
+        ));
+    }
+    Ok(data.as_chunks::<N>().0.iter())
 }
 
 /// The ADR-0177 zone-resolution failure, shared by the 0x66 wall-clock and

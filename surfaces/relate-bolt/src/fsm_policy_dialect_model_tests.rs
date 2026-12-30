@@ -135,6 +135,11 @@ impl Machine for DialectModel {
                     return Err("V54AlwaysUtc");
                 }
             }
+            Dialect::V6_0 => {
+                if !self.dialect.utc_datetime_structures() {
+                    return Err("V60AlwaysUtc");
+                }
+            }
         }
         Ok(())
     }
@@ -153,9 +158,9 @@ impl Explore for DialectModel {
     ) -> Result<(), &'static str> {
         let expected = match (self.dialect, event) {
             (Dialect::V4_4 { .. }, PatchOffer::Utc) => Some(vec!["utc"]),
-            (Dialect::V4_4 { .. }, PatchOffer::None | PatchOffer::Unknown) | (Dialect::V5_4, _) => {
-                None
-            }
+            (Dialect::V4_4 { .. }, PatchOffer::None | PatchOffer::Unknown)
+            | (Dialect::V5_4, _)
+            | (Dialect::V6_0, _) => None,
         };
         if out != [expected] {
             return Err("EchoedPatchesMatchDialect");

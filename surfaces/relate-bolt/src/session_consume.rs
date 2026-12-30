@@ -31,21 +31,32 @@ fn has_more_success<W: Write>(next: OpenState, stream: &mut W) -> StepOutcome {
     )
 }
 
-fn fail_depth_exceeded<W: Write>(conn: Box<Connection>, stream: &mut W) -> StepOutcome {
+fn fail_depth_exceeded<W: Write>(
+    conn: Box<Connection>,
+    stream: &mut W,
+    dialect: Dialect,
+) -> StepOutcome {
     fail_with_code(
         conn,
         stream,
-        REQUEST_INVALID_CODE,
+        CodeFailure::RequestInvalid,
         &format!("result value {}", MdbPackError::DepthExceeded),
+        dialect,
     )
 }
 
-fn fail_no_result<W: Write>(conn: Box<Connection>, stream: &mut W, qid: i64) -> StepOutcome {
+fn fail_no_result<W: Write>(
+    conn: Box<Connection>,
+    stream: &mut W,
+    qid: i64,
+    dialect: Dialect,
+) -> StepOutcome {
     fail_with_code(
         conn,
         stream,
-        REQUEST_INVALID_CODE,
+        CodeFailure::RequestInvalid,
         &format!("no open result with qid {qid}"),
+        dialect,
     )
 }
 
@@ -99,7 +110,13 @@ pub(super) fn consume<W: Write>(
     let request = match ConsumeRequest::parse(fields) {
         Ok(request) => request,
         Err(message) => {
-            return fail_with_code(open.into_conn(), stream, REQUEST_INVALID_CODE, &message)
+            return fail_with_code(
+                open.into_conn(),
+                stream,
+                CodeFailure::RequestInvalid,
+                &message,
+                meta.dialect,
+            )
         }
     };
     match open {
@@ -109,7 +126,7 @@ pub(super) fn consume<W: Write>(
             mut results,
         } => {
             let Some(mut open_result) = results.take(request.qid) else {
-                return fail_no_result(conn, stream, request.qid);
+                return fail_no_result(conn, stream, request.qid, meta.dialect);
             };
             let step = StreamStep {
                 request: &request,
@@ -142,12 +159,12 @@ pub(super) fn consume<W: Write>(
                     results.restore(open_result);
                     has_more_success(OpenState::InTx { conn, tx, results }, stream)
                 }
-                Page::DepthExceeded => fail_depth_exceeded(conn, stream),
+                Page::DepthExceeded => fail_depth_exceeded(conn, stream, meta.dialect),
             }
         }
         OpenState::Streaming { stream: auto } => {
             if !matches_qid(request.qid, 0, Some(0)) {
-                return fail_no_result(auto.into_conn(), stream, request.qid);
+                return fail_no_result(auto.into_conn(), stream, request.qid, meta.dialect);
             }
             let AutoCommitResult {
                 body,
@@ -196,7 +213,7 @@ pub(super) fn consume<W: Write>(
                             },
                             stream,
                         ),
-                        Page::DepthExceeded => fail_depth_exceeded(conn, stream),
+                        Page::DepthExceeded => fail_depth_exceeded(conn, stream, meta.dialect),
                     }
                 }
                 AutoCommitBody::Stream(stream_body) => {
@@ -226,17 +243,21 @@ pub(super) fn consume<W: Write>(
                         Ok(StreamConsume::Failed { conn, error }) => {
                             fail_engine(meta, conn, stream, &error)
                         }
-                        Ok(StreamConsume::OverCap { conn }) => fail_over_cap(conn, stream, config),
-                        Ok(StreamConsume::Stalled { conn }) => fail_stalled(conn, stream),
+                        Ok(StreamConsume::OverCap { conn }) => {
+                            fail_over_cap(conn, stream, config, meta.dialect)
+                        }
+                        Ok(StreamConsume::Stalled { conn }) => {
+                            fail_stalled(conn, stream, meta.dialect)
+                        }
                         Ok(StreamConsume::DepthExceeded { conn }) => {
-                            fail_depth_exceeded(conn, stream)
+                            fail_depth_exceeded(conn, stream, meta.dialect)
                         }
                     }
                 }
             }
         }
         other @ (OpenState::Ready { .. } | OpenState::Failed { .. }) => {
-            fail_no_result(other.into_conn(), stream, request.qid)
+            fail_no_result(other.into_conn(), stream, request.qid, meta.dialect)
         }
     }
 }

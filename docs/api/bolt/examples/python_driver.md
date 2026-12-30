@@ -16,3 +16,5 @@ driver.close()
 ```
 
 Start the server first: `cargo run -p relate-cli -- serve --host 127.0.0.1 --bolt 7687 --database :memory:` (ADR-0368).
+
+The server speaks Bolt 4.4, 5.4 and 6.0 (ADR-0484, ADR-1018): a 5.x driver negotiates 5.4 and a 6.x driver negotiates 6.0 through the manifest handshake, and this snippet works at either version.

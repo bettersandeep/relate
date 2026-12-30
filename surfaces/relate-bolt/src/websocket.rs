@@ -34,7 +34,9 @@ use tungstenite::handshake::server::{create_response, write_response, Request};
 use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tungstenite::{http, Error as WsError, Message, WebSocket};
 
-use crate::protocol::{arm_phase, handle_conn, is_timeout, ConnConfig, SocketTimeouts};
+use crate::protocol::{
+    arm_or_timeout, arm_phase, handle_conn, is_timeout, ConnConfig, SocketTimeouts,
+};
 
 #[path = "websocket_state.rs"]
 pub(crate) mod state;
@@ -47,6 +49,16 @@ use state::{
 /// that does not complete within this many bytes is answered with
 /// `400 Bad Request`.
 pub(crate) const MAX_UPGRADE_REQUEST_BYTES: usize = 8192;
+
+/// Bound on unread request bytes drained before a rejected upgrade closes.
+/// Closing a socket with bytes still in its receive buffer makes the kernel
+/// send RST, which discards the `400` the client has not read yet; reading
+/// the request out first turns the close into a clean FIN. One mebibyte
+/// covers many socket receive buffers' worth of in-flight request, so any
+/// client that sent just past [`MAX_UPGRADE_REQUEST_BYTES`] still gets its
+/// answer; a client that dumps more than this is cut off.
+pub(crate) const MAX_UPGRADE_REJECT_DRAIN_BYTES: usize =
+    relate_model::limits::BOLT_UPGRADE_REJECT_DRAIN_BYTES as usize;
 
 /// A frame declaring more than this is rejected before its payload is
 /// buffered (tungstenite `max_frame_size`).
@@ -309,17 +321,21 @@ pub fn accept_websocket<S: Read + Write + SocketTimeouts>(
             Ok(Some((used, request))) => break (request, buf.split_off(used)),
             Ok(None) => {
                 if buf.len() >= MAX_UPGRADE_REQUEST_BYTES {
-                    write_status(&mut stream, http::StatusCode::BAD_REQUEST)?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "websocket upgrade request exceeds MAX_UPGRADE_REQUEST_BYTES",
+                    return Err(reject_upgrade(
+                        &mut stream,
+                        http::StatusCode::BAD_REQUEST,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "websocket upgrade request exceeds MAX_UPGRADE_REQUEST_BYTES",
+                        ),
+                        deadline,
                     ));
                 }
                 // Size the read to the remaining room so bytes past the cap
                 // are never consumed: a first frame pipelined right behind
                 // the request must reach the WebSocket layer intact.
-                let room = (MAX_UPGRADE_REQUEST_BYTES - buf.len()).min(1024);
                 let mut chunk = [0u8; 1024];
+                let room = (MAX_UPGRADE_REQUEST_BYTES - buf.len()).min(chunk.len());
                 crate::transport::arm_or_timeout(&mut stream, deadline)?;
                 let n = stream.read(&mut chunk[..room])?;
                 if n == 0 {
@@ -332,10 +348,14 @@ pub fn accept_websocket<S: Read + Write + SocketTimeouts>(
                 buf.extend_from_slice(&chunk[..n]);
             }
             Err(e) => {
-                write_status(&mut stream, http::StatusCode::BAD_REQUEST)?;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("malformed websocket upgrade request: {e}"),
+                return Err(reject_upgrade(
+                    &mut stream,
+                    http::StatusCode::BAD_REQUEST,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("malformed websocket upgrade request: {e}"),
+                    ),
+                    deadline,
                 ));
             }
         }
@@ -346,10 +366,14 @@ pub fn accept_websocket<S: Read + Write + SocketTimeouts>(
     let response = match create_response(&request) {
         Ok(response) => response,
         Err(e) => {
-            write_status(&mut stream, http::StatusCode::BAD_REQUEST)?;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("not a valid websocket upgrade: {e}"),
+            return Err(reject_upgrade(
+                &mut stream,
+                http::StatusCode::BAD_REQUEST,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("not a valid websocket upgrade: {e}"),
+                ),
+                deadline,
             ));
         }
     };
@@ -361,10 +385,14 @@ pub fn accept_websocket<S: Read + Write + SocketTimeouts>(
             // Fail closed: an Origin that is not visible ASCII is rejected,
             // not treated as a missing (non-browser) header.
             Err(_) => {
-                write_status(&mut stream, http::StatusCode::FORBIDDEN)?;
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "websocket origin rejected: header is not visible ASCII",
+                return Err(reject_upgrade(
+                    &mut stream,
+                    http::StatusCode::FORBIDDEN,
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "websocket origin rejected: header is not visible ASCII",
+                    ),
+                    deadline,
                 ));
             }
         },
@@ -373,10 +401,14 @@ pub fn accept_websocket<S: Read + Write + SocketTimeouts>(
     // present Origin — logged only as a scrubbed excerpt.
     if let Some(origin) = origin {
         if !config.origin_policy.allows(origin) {
-            write_status(&mut stream, http::StatusCode::FORBIDDEN)?;
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("websocket origin rejected: {}", scrub_origin(origin)),
+            return Err(reject_upgrade(
+                &mut stream,
+                http::StatusCode::FORBIDDEN,
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("websocket origin rejected: {}", scrub_origin(origin)),
+                ),
+                deadline,
             ));
         }
     }
@@ -396,6 +428,54 @@ pub fn accept_websocket<S: Read + Write + SocketTimeouts>(
 fn write_status<S: Write>(stream: &mut S, status: http::StatusCode) -> Result<(), io::Error> {
     stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes())?;
     stream.flush()
+}
+
+/// Drain an upgrade request the server has just rejected with a status
+/// response, so the close that follows is a clean FIN rather than an RST
+/// that discards the response.
+///
+/// The unread request is read up to [`MAX_UPGRADE_REJECT_DRAIN_BYTES`], and
+/// each read re-arms the remaining ADR-0141 negotiation budget: a client
+/// that stalls (or keeps sending) past the cap or the deadline ends the
+/// drain at a bounded point instead of holding the connection thread.
+/// Best-effort by design — the rejection response is already written, so a
+/// read error (the deadline expiry included) simply ends the drain.
+fn drain_rejected_request<S: Read + SocketTimeouts>(stream: &mut S, deadline: Option<Instant>) {
+    let mut drained = 0usize;
+    let mut chunk = [0u8; 1024];
+    while drained < MAX_UPGRADE_REJECT_DRAIN_BYTES {
+        if arm_or_timeout(stream, deadline).is_err() {
+            return;
+        }
+        let room = (MAX_UPGRADE_REJECT_DRAIN_BYTES - drained).min(chunk.len());
+        match stream.read(&mut chunk[..room]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
+/// Answer a rejected upgrade: write `status`, read the unread request out
+/// under the shared negotiation `deadline` (so the close is a clean FIN, not
+/// an RST that discards the status), and hand back the typed `error` the
+/// caller returns. Every 400/403 path runs through here, so the drain and the
+/// deadline are spelled once — a malformed request, an invalid upgrade and an
+/// Origin rejection get the same clean-close treatment the over-cap path does.
+fn reject_upgrade<S: Read + Write + SocketTimeouts>(
+    stream: &mut S,
+    status: http::StatusCode,
+    error: io::Error,
+    deadline: Option<Instant>,
+) -> io::Error {
+    match write_status(stream, status) {
+        Ok(()) => {
+            drain_rejected_request(stream, deadline);
+            error
+        }
+        // The response could not be written; the connection is dead, so its
+        // write error is the truthful one.
+        Err(write_error) => write_error,
+    }
 }
 
 /// Bolt byte-stream adapter over a WebSocket (ADR-0266), sync edition

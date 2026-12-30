@@ -104,7 +104,9 @@ impl SessionPhase {
     pub(crate) const fn initial_gate(version: BoltVersion, auth_none: bool) -> InitialGate {
         match (version, auth_none) {
             (BoltVersion::V4_4, true) => InitialGate::OpenReady,
-            (BoltVersion::V4_4, false) | (BoltVersion::V5_4, _) => InitialGate::AwaitingHello,
+            (BoltVersion::V4_4, false) | (BoltVersion::V5_4, _) | (BoltVersion::V6_0, _) => {
+                InitialGate::AwaitingHello
+            }
         }
     }
 

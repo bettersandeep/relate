@@ -13,13 +13,9 @@ use crate::packstream::Pack;
 use crate::protocol::{ConnConfig, ConnLimits};
 use crate::requests::Message;
 use crate::testutil::{
-    connected_client_with, failure_map, field, int_column, pull_ending, read_msg, read_records,
-    send_pull, send_run, success_map,
+    connected_client_with, failure_map, field, has_more, int_column, pull_ending, read_msg,
+    read_records, send_pull, send_run, success_map,
 };
-
-fn has_more(m: &Pack) -> bool {
-    m.get("has_more") == Some(&Pack::Bool(true))
-}
 
 /// A database whose statements share a 16 MiB workspace pool — a pool the
 /// two-million-row answer collected could never fit.

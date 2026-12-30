@@ -11,14 +11,94 @@
 
 use std::io::Write;
 
-use relate_error::{client_message, error_info, log_internal_original};
+use relate_error::{
+    client_message, error_info, gql_status, log_internal_original, TRANSACTION_OUT_OF_MEMORY_CODE,
+    TRANSACTION_TIMED_OUT_CODE, UNKNOWN_ERROR_CODE,
+};
+use relate_model::wire::{notification_keys, status_keys};
 
+use crate::dialect::Dialect;
 use crate::packstream::{encode_error, try_struct_msg, DecodeLimit, Pack};
 
 /// The `code` sent when authentication is required or fails (ADR-0126): the
 /// Neo4j code drivers branch on.
 pub(crate) const UNAUTHORIZED_CODE: &str = "Neo.ClientError.Security.Unauthorized";
 pub(crate) const REQUEST_INVALID_CODE: &str = "Neo.ClientError.Request.Invalid";
+
+/// The code-only FAILUREs the session raises itself — a refused credential,
+/// a malformed request, a capped or abandoned result. Every one names its
+/// Neo4j code, its GQL status and its description in the one exhaustive
+/// match below, so a code cannot be sent without its Bolt 6.0 shape
+/// (ADR-1018 decision 6). Engine errors are not here: they classify through
+/// [`relate_error::error_info`] and render through [`gql_failure_metadata`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CodeFailure {
+    /// A missing or rejected credential (ADR-0126, ADR-0484 decision 4).
+    Unauthorized,
+    /// A request the negotiated version cannot accept: a malformed field, a
+    /// message shape refusal, an out-of-range telemetry `api`.
+    RequestInvalid,
+    /// A result over `--max-result-bytes` (ADR-0110).
+    TransactionOutOfMemory,
+    /// A result stream abandoned past the idle timeout.
+    TransactionTimedOut,
+    /// An out-of-range TELEMETRY `api` (ADR-0484 decision 5), the probed
+    /// live class.
+    UnknownError,
+}
+
+impl CodeFailure {
+    /// Every failure, for the shape-completeness tests.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Unauthorized,
+        Self::RequestInvalid,
+        Self::TransactionOutOfMemory,
+        Self::TransactionTimedOut,
+        Self::UnknownError,
+    ];
+
+    /// The Neo4j code: the classic 4.4/5.4 FAILURE's `code`, and the 6.0
+    /// FAILURE's `neo4j_code`.
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Unauthorized => UNAUTHORIZED_CODE,
+            Self::RequestInvalid => REQUEST_INVALID_CODE,
+            Self::TransactionOutOfMemory => TRANSACTION_OUT_OF_MEMORY_CODE,
+            Self::TransactionTimedOut => TRANSACTION_TIMED_OUT_CODE,
+            Self::UnknownError => UNKNOWN_ERROR_CODE,
+        }
+    }
+
+    /// The 6.0 FAILURE's `gql_status` and canonical `description`
+    /// (ADR-1018 decision 6). A code the engine can also raise carries the
+    /// status its engine error class carries, so the two paths agree:
+    /// `Capacity`/a non-retryable cap → `51N73`, `TimedOut`/`Cancelled` →
+    /// `42000`, the internal class → `50N42` (the engine's one status table,
+    /// [`gql_status`]); the status-only codes take the surface's own rows —
+    /// `42NFF` from the HTTP unauthorized status
+    /// (`surfaces/relate-http/src/reply.rs`, `docs/api/http/spec.md`) and
+    /// `42000` from the wire-refusal table (every [`RefusalClass`]).
+    pub(crate) const fn gql(self) -> (&'static str, &'static str) {
+        match self {
+            // The 42-class phrase, the description the status table's
+            // general row (`42000`) carries: no more specific condition
+            // phrase for 42NFF exists in the tree.
+            Self::Unauthorized => ("42NFF", "error: syntax error or access rule violation"),
+            Self::RequestInvalid => ("42000", "error: syntax error or access rule violation"),
+            Self::TransactionOutOfMemory => (
+                "51N73",
+                "error: system configuration or operation exception - \
+                 transaction memory limit reached",
+            ),
+            Self::TransactionTimedOut => ("42000", "error: syntax error or access rule violation"),
+            Self::UnknownError => (
+                "50N42",
+                "error: general processing exception - unexpected error",
+            ),
+        }
+    }
+}
 
 /// The delay before a failed HELLO's Unauthorized FAILURE is sent
 /// (ADR-0139): bounds online guessing of a preset credential to one attempt
@@ -65,9 +145,9 @@ pub(crate) fn decode_budget_message(
 }
 
 /// The two wire refusals the surface answers with a FAILURE instead of a
-/// dropped connection. Each declares its Neo4j code, its GQL status entry
-/// and its text once, here, so a FAILURE shape that carries `gql_status`
-/// maps the class and never an unmapped fallback.
+/// dropped connection. Each declares its text here and the code-only
+/// FAILURE class it rides, so its Neo4j code and GQL status come from
+/// [`CodeFailure`], never a second table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum RefusalClass {
     /// A request whose values nest past the engine's value depth.
@@ -81,22 +161,11 @@ impl RefusalClass {
     #[cfg(test)]
     pub(crate) const ALL: [Self; 2] = [Self::RequestTooNested, Self::MessageTooLarge];
 
-    /// The Neo4j code: a ClientError, which drivers do not retry.
-    pub(crate) const fn code(self) -> &'static str {
+    /// The code-only FAILURE this refusal is: both refusals are the
+    /// request-shape failure, a ClientError drivers do not retry.
+    pub(crate) const fn failure(self) -> CodeFailure {
         match self {
-            Self::RequestTooNested | Self::MessageTooLarge => REQUEST_INVALID_CODE,
-        }
-    }
-
-    /// The GQL status and its description, as the status table reads them.
-    /// Pinned for every class by the table-completeness test; the FAILURE
-    /// shape that carries `gql_status` consumes it on the wire.
-    #[cfg(test)]
-    pub(crate) const fn gql(self) -> (&'static str, &'static str) {
-        match self {
-            Self::RequestTooNested | Self::MessageTooLarge => {
-                ("42000", "error: syntax error or access rule violation")
-            }
+            Self::RequestTooNested | Self::MessageTooLarge => CodeFailure::RequestInvalid,
         }
     }
 
@@ -124,15 +193,160 @@ pub(crate) fn failure_metadata(code: &str, message: &str) -> Vec<(Pack, Pack)> {
     ]
 }
 
+/// The Neo4j class an `error_info` code's `Neo.<Class>.<Name>` prefix names
+/// — the 6.0 FAILURE's `_classification` (ADR-1018 decision 6), read from
+/// the engine's one classification (ADR-0502 §2) instead of a table of its
+/// own.
+enum Neo4jClass {
+    Client,
+    Transient,
+    Database,
+}
+
+impl Neo4jClass {
+    /// The class of `neo4j_code`: every code the engine's one
+    /// classification and [`CodeFailure`] use begins with one of the three
+    /// classes.
+    fn of(neo4j_code: &str) -> Self {
+        if neo4j_code.starts_with("Neo.ClientError") {
+            Neo4jClass::Client
+        } else if neo4j_code.starts_with("Neo.TransientError") {
+            Neo4jClass::Transient
+        } else if neo4j_code.starts_with("Neo.DatabaseError") {
+            Neo4jClass::Database
+        } else {
+            unreachable!("a Neo4j code names a Neo4j class: {neo4j_code}")
+        }
+    }
+
+    /// The diagnostic record's `_classification` spelling (ADR-1018
+    /// decision 6): the one rendering both the engine-error and the
+    /// code-only 6.0 FAILURE consume.
+    const fn classification(self) -> &'static str {
+        match self {
+            Neo4jClass::Client => "CLIENT_ERROR",
+            Neo4jClass::Transient => "TRANSIENT_ERROR",
+            Neo4jClass::Database => "DATABASE_ERROR",
+        }
+    }
+}
+
+/// The three coordinates a [`relate::Position`] carries on the wire, so each
+/// FAILURE shape can pin its element order in one place: the classic
+/// `position` map leads `line`, `column`, `offset`; the GQL `_position` map
+/// leads `line`, `offset`, `column` (ADR-0824, ADR-1018 decision 6).
+#[derive(Clone, Copy)]
+enum PositionField {
+    Line,
+    Column,
+    Offset,
+}
+
+/// The structured position map both FAILURE shapes carry, built from `order`
+/// so the classic `position` and the GQL `_position` share one body and pin
+/// only their element order (ADR-0824, ADR-1018 decision 6).
+fn position_map(position: &relate::Position, order: [PositionField; 3]) -> Pack {
+    let int = |n: usize| Pack::Int(i64::try_from(n).expect("a statement position fits i64"));
+    Pack::Map(
+        order
+            .into_iter()
+            .map(|field| {
+                let (key, value) = match field {
+                    PositionField::Line => ("line", position.line),
+                    PositionField::Column => ("column", position.column),
+                    PositionField::Offset => ("offset", position.offset),
+                };
+                (Pack::String(key.into()), int(value))
+            })
+            .collect(),
+    )
+}
+
+/// The one Bolt 6.0 FAILURE builder (ADR-1018 decision 6): `neo4j_code`,
+/// `message`, `gql_status`, `description` and `diagnostic_record`, never the
+/// 5.4 `code`, so an engine error and a code-only failure cannot disagree
+/// about the shape or its key order. The diagnostic record leads with
+/// `_classification`, the class `neo4j_code` names ([`Neo4jClass`]), and
+/// then the caller's extra entries (`_position` for a located engine error;
+/// none for a code-only failure with no position). `cause` is absent: the
+/// engine raises no separate inner cause, so the status row is the error's
+/// own.
+fn gql_failure_metadata(
+    neo4j_code: &str,
+    message: &str,
+    (status, description): (&str, &str),
+    extra_diagnostic: Vec<(Pack, Pack)>,
+) -> Vec<(Pack, Pack)> {
+    let classification = Neo4jClass::of(neo4j_code).classification();
+    let mut diagnostic = vec![(
+        Pack::String(status_keys::CLASSIFICATION.into()),
+        Pack::String(classification.into()),
+    )];
+    diagnostic.extend(extra_diagnostic);
+    vec![
+        (
+            Pack::String(status_keys::NEO4J_CODE.into()),
+            Pack::String(neo4j_code.into()),
+        ),
+        (Pack::String("message".into()), Pack::String(message.into())),
+        (
+            Pack::String(notification_keys::GQL_STATUS.into()),
+            Pack::String(status.into()),
+        ),
+        (
+            Pack::String(notification_keys::DESCRIPTION.into()),
+            Pack::String(description.into()),
+        ),
+        (
+            Pack::String(status_keys::DIAGNOSTIC_RECORD.into()),
+            Pack::Map(diagnostic),
+        ),
+    ]
+}
+
+/// The Bolt 6.0 FAILURE metadata for an engine error: the status and its
+/// canonical description come from the engine's one status table
+/// ([`gql_status`]) — the class-level live status, not `error_info`'s
+/// condition code — and `diagnostic_record` carries `_position` (in the
+/// probe's key order) where the front end knows a position.
+fn engine_gql_failure_metadata(e: &relate::Error) -> Vec<(Pack, Pack)> {
+    let status = gql_status(e);
+    let info = error_info(e);
+    let position = e.position().map(|position| {
+        (
+            Pack::String("_position".into()),
+            position_map(
+                position,
+                [
+                    PositionField::Line,
+                    PositionField::Offset,
+                    PositionField::Column,
+                ],
+            ),
+        )
+    });
+    gql_failure_metadata(
+        info.neo4j_code,
+        &client_message(e),
+        (status.gql_status, status.description),
+        position.into_iter().collect(),
+    )
+}
+
+/// Send a code-only FAILURE: the classic `{code, message}` pair on 4.4 and
+/// 5.4 (byte-identical), the GQL shape on Bolt 6.0 (ADR-1018 decision 6).
 pub(crate) fn send_failure_with_code<W: Write>(
     stream: &mut W,
-    code: &str,
+    failure: CodeFailure,
     message: &str,
+    dialect: Dialect,
 ) -> Result<(), std::io::Error> {
-    stream.write_all(
-        &try_struct_msg(0x7F, vec![Pack::Map(failure_metadata(code, message))])
-            .map_err(encode_error)?,
-    )
+    let metadata = if dialect.carries_gql_failure() {
+        gql_failure_metadata(failure.code(), message, failure.gql(), Vec::new())
+    } else {
+        failure_metadata(failure.code(), message)
+    };
+    stream.write_all(&try_struct_msg(0x7F, vec![Pack::Map(metadata)]).map_err(encode_error)?)
 }
 
 /// The workspace-limit outcome of `e`, when it is one.
@@ -164,27 +378,39 @@ pub(crate) fn workspace_refusal(e: &relate::Error) -> Option<crate::protocol::Qu
 /// engine error fails — the RUN for a compile-class error, the first PULL
 /// or DISCARD for a runtime-class one (ADR-0319) — is `error_info`'s
 /// stage, read directly by `fails_run` (in `results`).
+///
+/// A Bolt 6.0 connection sends the GQL-shaped FAILURE instead
+/// ([`engine_gql_failure_metadata`], ADR-1018 decision 6); 4.4 and 5.4 keep
+/// the exact classic bytes.
 pub(crate) fn send_engine_failure<W: Write>(
     stream: &mut W,
     e: &relate::Error,
+    dialect: Dialect,
 ) -> Result<(), std::io::Error> {
-    let info = error_info(e);
     log_internal_original(e, "bolt");
-    let mut metadata = failure_metadata(info.neo4j_code, &client_message(e));
-    // ADR-0824: a located error's resolved position rides the metadata as a
-    // structured map beside the message's `(line L, column C (offset: O))`
-    // suffix; absent for an unlocated error.
-    if let Some(p) = e.position() {
-        let int = |n: usize| Pack::Int(i64::try_from(n).expect("a statement position fits i64"));
-        metadata.push((
-            Pack::String("position".into()),
-            Pack::Map(vec![
-                (Pack::String("line".into()), int(p.line)),
-                (Pack::String("column".into()), int(p.column)),
-                (Pack::String("offset".into()), int(p.offset)),
-            ]),
-        ));
-    }
+    let metadata = if dialect.carries_gql_failure() {
+        engine_gql_failure_metadata(e)
+    } else {
+        let mut metadata = failure_metadata(error_info(e).neo4j_code, &client_message(e));
+        // ADR-0824: a located error's resolved position rides the metadata as
+        // a structured map beside the message's `(line L, column C (offset:
+        // O))` suffix; absent for an unlocated error. The 6.0 shape carries
+        // it inside `diagnostic_record` instead (ADR-1018 decision 6).
+        if let Some(position) = e.position() {
+            metadata.push((
+                Pack::String("position".into()),
+                position_map(
+                    position,
+                    [
+                        PositionField::Line,
+                        PositionField::Column,
+                        PositionField::Offset,
+                    ],
+                ),
+            ));
+        }
+        metadata
+    };
     stream.write_all(&try_struct_msg(0x7F, vec![Pack::Map(metadata)]).map_err(encode_error)?)
 }
 

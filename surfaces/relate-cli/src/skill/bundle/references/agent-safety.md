@@ -191,7 +191,10 @@ MATCH (n) RETURN count(n);                 -- verify inside the transaction
 ## Network exposure
 
 - The Bolt surface (`relate serve --bolt PORT`, ADR-0368 — the
-  standalone `relate-bolt` binary is retired) ignores Bolt
+  standalone `relate-bolt` binary is retired) speaks Bolt 4.4, 5.4 and 6.0
+  (ADR-0484, ADR-1018): a 5.x driver negotiates 5.4 and a 6.x driver
+  negotiates 6.0 through the manifest handshake, both against the same
+  server. It ignores Bolt
   authentication in v1. Bind it to
   `127.0.0.1` (the default) and never expose it beyond loopback without an
   authenticating proxy in front.

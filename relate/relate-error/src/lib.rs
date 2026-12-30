@@ -28,6 +28,7 @@
 use std::fmt;
 
 mod classification;
+mod gql_status;
 mod nested_class;
 mod position;
 mod storage;
@@ -41,6 +42,7 @@ pub use classification::{
     TRANSACTION_OUT_OF_MEMORY_CODE, TRANSACTION_TIMED_OUT_CLIENT_CONFIGURATION_CODE,
     TRANSACTION_TIMED_OUT_CODE, TYPE_ERROR_CODE, UNKNOWN_ERROR_CODE,
 };
+pub use gql_status::{gql_status, GqlStatus};
 pub use nested_class::{
     nested_error_class, NestedErrorClass, ACCESS_MODE_CODE, ENTITY_NOT_FOUND_CODE,
     GQLSTATUS_DATABASE_NOT_FOUND, GQLSTATUS_GENERAL, GQLSTATUS_SYNTAX,

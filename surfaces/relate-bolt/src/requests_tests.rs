@@ -12,6 +12,8 @@ fn signatures_round_trip_and_nothing_else_is_a_request() {
         let spoken = match version {
             BoltVersion::V4_4 => 10,
             BoltVersion::V5_4 => 13,
+            // 6.0 rides the 5.x vocabulary (ADR-1018).
+            BoltVersion::V6_0 => 13,
         };
         let mut known = 0;
         for signature in 0..=u8::MAX {

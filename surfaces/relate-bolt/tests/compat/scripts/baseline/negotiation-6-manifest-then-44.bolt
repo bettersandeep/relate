@@ -1,12 +1,14 @@
-# Baseline B-06 (negotiation-6): a manifest-v1 slot (00 00 01 FF) never
-# matches, so the 4.4 slot after it is answered with the plain version
-# 00 00 04 04, and the connection then serves a session: HELLO succeeds
-# (ADR-0303; the manifest answer of F-06 is deferred). The leading
-# C: <RAW> is the script's own handshake, so there is no automatic one and
-# no !: AUTO HELLO.
+# Baseline B-06 (negotiation-6): the manifest-v1 slot (00 00 01 FF) is
+# answered with the version menu (ADR-1018 decision 2): the marker, the
+# offered count, one singleton entry per spoken version and the server's
+# capability mask. The client's exact 4.4 choice and its capability mask
+# follow, and the connection then serves a session at 4.4: HELLO succeeds.
+# The leading C: <RAW> is the script's own handshake, so there is no
+# automatic one and no !: AUTO HELLO.
 !: AUTO GOODBYE
 
 C: <RAW> 60 60 B0 17 00 00 01 FF 00 00 04 04 00 00 00 00 00 00 00 00
-S: <RAW> 00 00 04 04
+S: <RAW> 00 00 01 FF 03 00 00 04 04 00 00 04 05 00 00 00 06 00
+C: <RAW> 00 00 04 04 00
 C: HELLO {"user_agent": "relate-bolt-compat/1.0", "scheme": "none"}
 S: SUCCESS {}

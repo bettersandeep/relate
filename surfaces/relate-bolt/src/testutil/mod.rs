@@ -380,5 +380,31 @@ pub(crate) fn assert_witness<M: kla::Explore + std::fmt::Debug>(
         .unwrap_or_else(|| panic!("missing reachability witness: {label}"))
 }
 
+/// The manifest marker a client proposes in its first slot (ADR-1018
+/// decision 2): the one spelling both handshake test modules read.
+pub(crate) const MARKER: [u8; 4] = [0x00, 0x00, 0x01, 0xFF];
+
+/// The menu the server must send, composed independently of the
+/// implementation: the marker, the spoken count, the singleton 4.4, 5.4 and
+/// 6.0 entries in spoken order, the capability mask.
+pub(crate) fn expected_manifest() -> Vec<u8> {
+    let mut reply = MARKER.to_vec();
+    reply.push(0x03);
+    reply.extend_from_slice(&[0x00, 0x00, 0x04, 0x04]);
+    reply.extend_from_slice(&[0x00, 0x00, 0x04, 0x05]);
+    reply.extend_from_slice(&[0x00, 0x00, 0x00, 0x06]);
+    reply.push(0x00);
+    reply
+}
+
+/// The offer that asks for the manifest: the magic and the marker in the
+/// first slot, the three classic slots zero-filled.
+pub(crate) fn manifest_offer() -> Vec<u8> {
+    let mut offer = vec![0x60, 0x60, 0xB0, 0x17];
+    offer.extend_from_slice(&MARKER);
+    offer.extend_from_slice(&[0x00; 12]);
+    offer
+}
+
 mod wire;
 pub(crate) use wire::*;

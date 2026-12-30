@@ -40,11 +40,11 @@ fn send_payload(client: &mut TcpStream, payload: &[u8]) {
 fn every_refusal_class_maps_to_a_client_error_and_a_gql_status() {
     for class in RefusalClass::ALL {
         assert_eq!(
-            class.code(),
+            class.failure().code(),
             REQUEST_INVALID_CODE,
             "{class:?} is a ClientError"
         );
-        let (status, description) = class.gql();
+        let (status, description) = class.failure().gql();
         assert_eq!(status.len(), 5, "{class:?} has a five-character GQL status");
         assert!(
             !description.is_empty(),

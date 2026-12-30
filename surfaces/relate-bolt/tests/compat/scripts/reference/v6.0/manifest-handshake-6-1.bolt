@@ -1,0 +1,13 @@
+# A Bolt 6.x reference exchange captured from Neo4j 2026.11.0 (Community).
+# Reference record, not replayed: this server does not speak 6.x yet (ADR-1018),
+# so the corpus holds these bytes as the target contract until it does. Each
+# C:/S: step is the raw framed exchange the probe recorded.
+#
+# The 6.1 probe: the same four-slot proposal with the 6.1 range, the same
+# server manifest, and the exact 6.1 choice.
+
+C: <RAW> 000001FF000001060000000600000405
+
+S: <RAW> 000001FF040004040400040405000208050001010600
+
+C: <RAW> 0000010600

@@ -1,20 +1,27 @@
 # Bolt — spec
 
-Protocol: Bolt 4.4 and Bolt 5.4 (ADR-0484; handshake magic `0x6060B017`).
-PackStream v1 messages.
+Protocol: Bolt 4.4, Bolt 5.4 and Bolt 6.0 (ADR-0484, ADR-1018; handshake
+magic `0x6060B017`). PackStream v1 messages.
 Version negotiation follows the client's four proposals (ADR-0303,
-generalized by ADR-0484). The server offers Bolt 4.4 and Bolt 5.4 only —
-no intermediate 5.x minor, nothing newer — and reads the proposals in
-client order: the first proposal covering a spoken version decides. A
+generalized by ADR-0484). The server offers Bolt 4.4, Bolt 5.4 and Bolt
+6.0 only — no intermediate 5.x minor, nothing newer — and reads the
+proposals in client order: the first proposal covering a spoken version
+decides. A
 proposal `00 RR mm MM` covers spoken version `M.m` when `MM = M` and
 `mm - RR <= m <= mm` (`RR` is the Bolt 4.3+ range of lower minors; the
 subtraction saturates at 0, and a range never spans a major), and the
-reply is that version's `00 00 mm MM` — `00 00 04 04` or `00 00 04 05`.
+reply is that version's `00 00 mm MM` — `00 00 04 04`, `00 00 04 05` or
+`00 00 00 06`.
 When no proposal covers a spoken version, the reply is `00 00 00 00` and
 the server closes the connection without reading further or starting a
-session, inside the same ADR-0141 deadline. Zero-filled slots and
-manifest proposals (`00 00 01 FF`, Bolt 5.7+) never match — the manifest
-handshake is not implemented (ADR-0484).
+session, inside the same ADR-0141 deadline. A manifest-v1 marker
+(`00 00 01 FF`, Bolt 5.7+) in the first slot is answered with the version
+menu (ADR-1018): the marker, a VarInt offering count, one singleton
+`00 00 mm MM` entry per spoken version (4.4, 5.4 and 6.0) and a VarInt
+server
+capability mask (`0`); the client answers its exact four-byte choice and
+its own capability mask, and the session speaks the chosen version. A
+marker in any later slot never matches.
 
 > **One product binary (ADR-0368).** The standalone `relate-bolt` binary
 > is **retired** (LABS-381). The crate stays (protocol, transport, TLS,
@@ -70,8 +77,8 @@ one stderr line and closes the connection (ADR-0315). Before a validated
 HELLO with auth on, the ADR-0126 gate answers it first, with the
 Unauthorized FAILURE.
 
-Not supported: reactive, the Bolt 5.7+ manifest handshake (decided
-against, ADR-0484 — see [Compatibility](#compatibility)), UTF-8 identifier quirks.
+Not supported: reactive, Bolt 6.1 and newer (ADR-1018's set stops at 6.0
+— see [Compatibility](#compatibility)), UTF-8 identifier quirks.
 
 ### Namespace selection (ADR-0117)
 
@@ -490,7 +497,9 @@ nested: a value nests more than 500 levels. Flatten the parameter or send a
 shallower value.`, enters the failed state like the decode-budget refusal below
 (pipelined messages answer IGNORED until RESET), and the connection keeps
 serving. A result value past the cap keeps the engine's `ValueDepthExceeded`
-failure at PULL. Both refusals map to GQL status `42000` in the surface's refusal table; the FAILURE of this protocol version carries `code` and `message` only, so the status is not on the wire until a FAILURE shape with `gql_status` exists.
+failure at PULL. Both refusals map to GQL status `42000`: 4.4 and 5.4 carry
+the classic `code` and `message`, and a 6.0 FAILURE carries the status beside
+them ([Failure codes](#failure-codes-adr-0307), ADR-1018 decision 6).
 
 Incoming chunked Bolt messages have a **16 MiB (16,777,216-byte) total
 payload cap**, accumulated across all chunks, not a per-chunk allowance.
@@ -598,6 +607,17 @@ The server's own failures:
 | A PULL or DISCARD whose `qid` names no open result (ADR-0311) | `Neo.ClientError.Request.Invalid` |
 | A result over `--max-result-bytes` (`query result exceeds max-result-bytes limit of <N> bytes`), or a streamed batch over it (ADR-0682) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | A failed or missing auth token — in the HELLO at 4.4, in LOGON at 5.4 (ADR-0126, ADR-0484) | `Neo.ClientError.Security.Unauthorized` |
+
+At Bolt 6.0 every FAILURE — an engine error or one of the server's own
+conditions above — carries the GQL shape (ADR-1018 decision 6):
+`neo4j_code`, `message`, `gql_status`, `description` and
+`diagnostic_record` (`_classification`, the code's Neo4j class), never the
+classic `code`. A server condition's status is the class-level one an engine
+error with the same code sends where one exists: `TransactionOutOfMemoryError`
+→ `51N73`, `TransactionTimedOut` → `42000`, `UnknownError` → `50N42`.
+`Security.Unauthorized` carries `42NFF` and `Request.Invalid` `42000`. At
+4.4 and 5.4 these conditions keep the classic `{code, message}` pair byte for
+byte.
 
 A message that is not a request the negotiated version speaks (not a
 structure, or an unknown signature) gets no FAILURE: the server closes the
@@ -1606,10 +1626,10 @@ Compatibility is probed, not assumed: the wire probe
 with the latest Neo4j — **Neo4j 2026.09.0 (Community), at Bolt 4.4** —
 and a one-time neo4rs 0.9.0-rc.10 driver probe recorded the same
 behaviors through the neo4rs public API. Together they produced 125
-findings (`F-01`…`F-68` wire, `D-01`…`D-57` driver): 50 compatible, 73
-fixed (ADR-0307 to ADR-0319, ADR-0325 to ADR-0329, ADR-0332), 1
-deferred (F-12), and F-06 — the Bolt 5.7+ manifest handshake — decided
-against by ADR-0484. A third probe, a live Docker probe against the same
+findings (`F-01`…`F-68` wire, `D-01`…`D-57` driver): 50 compatible, 74
+fixed (ADR-0307 to ADR-0319, ADR-0325 to ADR-0329, ADR-0332, and F-06
+the Bolt 5.7+ manifest handshake, ADR-1018), 1
+deferred (F-12). A third probe, a live Docker probe against the same
 Neo4j at **Bolt 5.4** (2026-11-02), pinned the 5.4 surface ADR-0484
 decides; its findings are that ADR's numbered decisions, each with its
 covering script. Every finding's behavior, status and covering test are

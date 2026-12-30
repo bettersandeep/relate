@@ -114,3 +114,9 @@ reads as `01N42` in a driver's `gql_status_objects`.
   from every Bolt client that could use it.
 - **Add `gql_status` to the legacy entry.** Verified not to work: the
   official driver never reads that key from a legacy entry.
+
+## Later references
+
+- [ADR-1018](./1018-bolt-6.md) moves the `statuses` list into the Bolt 6.0
+  dialect as the only summary form (6.0 drops the legacy `notifications`
+  list) and leaves the 5.4 shape this ADR decided unchanged.

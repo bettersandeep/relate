@@ -249,15 +249,10 @@ fn the_list_orders_by_precedence_and_keeps_notification_order_in_a_class() {
         let pairs = notification_summary_pairs(
             &notifications,
             &NotificationConfig::default(),
-            Some(status),
+            Dialect::V5_4,
+            status,
         );
-        let Some((_, Pack::List(entries))) = pairs.into_iter().nth(1) else {
-            panic!("the second pair is the statuses list");
-        };
-        entries
-            .iter()
-            .map(|entry| field(entry, "gql_status").to_owned())
-            .collect::<Vec<_>>()
+        statuses_of(&Pack::Map(pairs))
     };
     assert_eq!(
         order(ResultStatus::Success),
@@ -273,12 +268,16 @@ fn the_list_orders_by_precedence_and_keeps_notification_order_in_a_class() {
     );
 }
 
-/// A dialect that does not carry `statuses` passes no result status and
-/// gets the legacy list alone.
+/// A 4.4 dialect, which carries no `statuses`, gets the legacy list alone.
 #[test]
-fn no_result_status_means_the_legacy_list_alone() {
+fn a_four_four_dialect_gets_the_legacy_list_alone() {
     let notifications = [Notification::new(NotificationKind::CartesianProduct, "a")];
-    let pairs = notification_summary_pairs(&notifications, &NotificationConfig::default(), None);
+    let pairs = notification_summary_pairs(
+        &notifications,
+        &NotificationConfig::default(),
+        Dialect::plain_44(),
+        ResultStatus::Success,
+    );
     let names = keys(&pairs);
     assert_eq!(names, ["notifications"]);
 }

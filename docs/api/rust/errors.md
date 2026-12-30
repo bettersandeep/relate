@@ -42,6 +42,17 @@ GQLSTATUS values HTTP's envelope restates are likewise public there
 (`relate_error::GQLSTATUS_GENERAL`, `GQLSTATUS_SYNTAX`,
 `GQLSTATUS_DATABASE_NOT_FOUND`).
 
+Bolt 6.0's FAILURE status is its own record beside the classification:
+`relate_error::gql_status(&Error)` returns the `GqlStatus { gql_status,
+description }` a 6.0 FAILURE carries (ADR-1018 decision 6). Its match is
+exhaustive over the engine error classes and has no fallback row — a new
+variant does not compile until its FAILURE status is decided. The
+`description` is the status code's canonical description; the diagnostic
+record's `_classification` (`CLIENT_ERROR`, `TRANSIENT_ERROR`,
+`DATABASE_ERROR`) is not part of this record — Bolt derives it from the
+class the error's `neo4j_code` already names. The syntax, unknown-graph,
+procedure and division rows carry the 6.0 probe's values.
+
 Beside the classification sit the two message policies, one per
 boundary kind (ADR-0745): `relate::client_message(&Error)` is the
 **remote** boundary's — the caller-facing classes' `Display` text, the

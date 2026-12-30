@@ -135,6 +135,24 @@ pub const FULLTEXT_QUERY_CLAUSES: u32 = 1024;
 /// Bytes the Bolt server reads and discards from a client after refusing an
 /// oversize message, before it closes (ADR-1039): twice the 16 MiB wire cap.
 pub const BOLT_OVERSIZE_DRAIN_BYTES: u64 = 32 * 1024 * 1024;
+/// Versions the Bolt manifest handshake may offer (ADR-1018): the count
+/// VarInt's cap, which bounds the pre-auth reply before any allocation.
+pub const BOLT_MANIFEST_ENTRIES: u64 = 16;
+/// Bytes of the longest Bolt manifest VarInt (ADR-1018): a u64 needs ten
+/// seven-bit groups, so an eleventh byte fails the handshake.
+pub const BOLT_MANIFEST_VARINT_BYTES: u64 = 10;
+/// Bytes of the whole pre-auth Bolt manifest exchange (ADR-1018): the marker
+/// echo, the count, four bytes per offered version, the capability mask,
+/// and the client's four-byte choice and capability mask.
+pub const BOLT_MANIFEST_BYTES: u64 = 4
+    + BOLT_MANIFEST_VARINT_BYTES
+    + BOLT_MANIFEST_ENTRIES * 4
+    + BOLT_MANIFEST_VARINT_BYTES
+    + 4
+    + BOLT_MANIFEST_VARINT_BYTES;
+/// Bytes the Bolt WebSocket server reads and discards after refusing an
+/// over-cap upgrade request, before it closes (ADR-1018): one mebibyte.
+pub const BOLT_UPGRADE_REJECT_DRAIN_BYTES: u64 = 1_048_576;
 /// Nesting of a property value the storage codec reads and writes.
 pub const STORAGE_VALUE_DEPTH: u32 = 256;
 /// Depth of a plan wire document the converter walks.
@@ -317,6 +335,46 @@ limits! {
         knob: None,
         surfaces: &[],
         doc: "Most client bytes the Bolt server discards after refusing an oversize message, before it closes the connection.",
+    },
+    BoltManifestEntries {
+        name: "bolt-manifest-entries",
+        class: Resource,
+        value: LimitValue::Fixed(BOLT_MANIFEST_ENTRIES),
+        unit: Elements,
+        refusal: None,
+        knob: None,
+        surfaces: &[],
+        doc: "Most versions the Bolt manifest handshake offers, before the connection is authenticated.",
+    },
+    BoltManifestVarintBytes {
+        name: "bolt-manifest-varint-bytes",
+        class: Internal,
+        value: LimitValue::Fixed(BOLT_MANIFEST_VARINT_BYTES),
+        unit: Bytes,
+        refusal: None,
+        knob: None,
+        surfaces: &[],
+        doc: "Longest VarInt the Bolt manifest handshake accepts.",
+    },
+    BoltManifestBytes {
+        name: "bolt-manifest-bytes",
+        class: Resource,
+        value: LimitValue::Fixed(BOLT_MANIFEST_BYTES),
+        unit: Bytes,
+        refusal: None,
+        knob: None,
+        surfaces: &[],
+        doc: "Most bytes the pre-auth Bolt manifest exchange reads or writes before the connection closes.",
+    },
+    BoltUpgradeRejectDrainBytes {
+        name: "bolt-upgrade-reject-drain-bytes",
+        class: Resource,
+        value: LimitValue::Fixed(BOLT_UPGRADE_REJECT_DRAIN_BYTES),
+        unit: Bytes,
+        refusal: None,
+        knob: None,
+        surfaces: &[],
+        doc: "Most client bytes the Bolt WebSocket server discards after refusing an over-cap upgrade request, before it closes the connection.",
     },
     StorageValueDepth {
         name: "storage-value-depth",

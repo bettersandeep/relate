@@ -9,8 +9,8 @@ use crate::packstream::Pack;
 use crate::requests::Message;
 use crate::testutil::{
     assert_ignored, bookmark_sequence, connected_client, connected_client_with, drain_all,
-    failure_map, field, int_column, map, pull_ending, read_msg, send_begin, send_commit, send_pull,
-    send_reset, send_run, success_map,
+    failure_map, field, has_more, int_column, map, pull_ending, read_msg, send_begin, send_commit,
+    send_pull, send_reset, send_run, success_map,
 };
 
 fn begin(client: &mut TcpStream) {
@@ -32,10 +32,6 @@ fn run_qid(client: &mut TcpStream, cypher: &str) -> Option<i64> {
 fn consume(client: &mut TcpStream, message: Message, extra: Vec<(&str, Pack)>) -> (Vec<i64>, Pack) {
     let (records, ending) = pull_ending(client, message, extra);
     (int_column(&records), ending)
-}
-
-fn has_more(m: &Pack) -> bool {
-    m.get("has_more") == Some(&Pack::Bool(true))
 }
 
 /// F-23, F-24: two RUNs in one transaction get qids 0 and 1 and keep their

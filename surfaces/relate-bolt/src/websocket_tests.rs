@@ -1,9 +1,9 @@
 use super::*;
 use crate::packstream::Pack;
 use crate::protocol::{read_message, ConnConfig, SocketTimeouts};
-use crate::testutil::upgrade_request;
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use crate::testutil::{expected_manifest, manifest_offer, upgrade_request};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::frame::coding::CloseCode;
 
@@ -99,6 +99,21 @@ fn accept_thread(config: WsConfig) -> (TcpStream, std::thread::JoinHandle<Accept
     let (server, client) = socket_pair();
     let task = std::thread::spawn(move || accept_websocket(server, &config, None));
     (client, task)
+}
+
+/// [`accept_thread`] under a `deadline`, reporting the accept's outcome on a
+/// channel so a test can `recv_timeout(GUARD)` instead of joining a wedged
+/// server; the bool is `true` when the accept was rejected.
+fn accept_thread_deadline(
+    config: WsConfig,
+    deadline: Option<Instant>,
+) -> (TcpStream, std::sync::mpsc::Receiver<bool>) {
+    let (server, client) = socket_pair();
+    let (done, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(accept_websocket(server, &config, deadline).is_err());
+    });
+    (client, closed)
 }
 
 /// Complete a real handshake through the accept path with a tungstenite
@@ -377,6 +392,31 @@ fn get_without_valid_upgrade_gets_400() {
 }
 
 #[test]
+fn malformed_request_gets_exactly_400_then_eof() {
+    let (mut client, task) = accept_thread(WsConfig::default());
+    // A complete but invalid request: a header line with no colon makes the
+    // parse fail outright (rather than wait for more), so the server answers
+    // 400 through the same rejection path every other 400/403 uses.
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nnot-a-header\r\n\r\n")
+        .unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let head = read_response_head(&mut client);
+    assert_eq!(
+        head, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+        "a malformed request gets exactly the 400 status response"
+    );
+    // The rejection drains the unread request out and closes with a FIN, so
+    // the client reads EOF after the 400 rather than an RST that loses it.
+    let mut rest = Vec::new();
+    client
+        .read_to_end(&mut rest)
+        .expect("the close after a malformed request must be a FIN");
+    assert!(rest.is_empty(), "nothing follows the 400: {rest:?}");
+    assert!(task.join().unwrap().is_err());
+}
+
+#[test]
 fn over_cap_incomplete_upgrade_request_gets_exactly_400() {
     let (mut client, task) = accept_thread(WsConfig::default());
     // Exactly MAX_UPGRADE_REQUEST_BYTES with no terminating blank line: the
@@ -388,6 +428,9 @@ fn over_cap_incomplete_upgrade_request_gets_exactly_400() {
     let mut request = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
     request.resize(MAX_UPGRADE_REQUEST_BYTES, b'a');
     client.write_all(&request).unwrap();
+    // Done sending: the rejection's drain reads the rest of the request out
+    // to EOF instead of waiting out the socket guard.
+    client.shutdown(Shutdown::Write).unwrap();
     let head = read_response_head(&mut client);
     assert_eq!(
         head, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
@@ -407,6 +450,68 @@ fn a_request_past_the_cap_is_refused_whatever_the_client_reads_back() {
     request.resize(MAX_UPGRADE_REQUEST_BYTES + 1, b'a');
     client.write_all(&request).unwrap();
     assert!(task.join().unwrap().is_err());
+}
+
+#[test]
+fn over_cap_request_past_the_receive_buffer_still_reads_the_400_then_eof() {
+    let (mut client, task) = accept_thread(WsConfig::default());
+    // Far past the cap and past any socket receive buffer: the server rejects
+    // at MAX_UPGRADE_REQUEST_BYTES with the rest of the request still in
+    // flight, so the 400 arrives only if the unread bytes are drained before
+    // the close (a close with unread bytes sends RST and discards it).
+    let mut request = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
+    request.resize(512 * 1024, b'a');
+    client.write_all(&request).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+
+    let head = read_response_head(&mut client);
+    assert_eq!(
+        head, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+        "the 400 must survive the close of a far-over-cap request"
+    );
+    let mut rest = Vec::new();
+    client
+        .read_to_end(&mut rest)
+        .expect("the close must be a FIN, not an RST that loses the 400");
+    assert!(rest.is_empty(), "nothing follows the 400: {rest:?}");
+    assert!(task.join().unwrap().is_err());
+}
+
+#[test]
+fn client_sending_past_the_drain_cap_is_closed_without_hanging_the_server() {
+    let (client, closed) = accept_thread_deadline(WsConfig::default(), None);
+    // Keep the pipe full well past MAX_UPGRADE_REJECT_DRAIN_BYTES: the drain
+    // stops at the cap and the socket is dropped, which ends this writer's
+    // sends instead of holding the connection thread.
+    let mut writer = client;
+    std::thread::spawn(move || {
+        let chunk = vec![b'a'; 16 * 1024];
+        while writer.write_all(&chunk).is_ok() {}
+    });
+    let rejected = closed
+        .recv_timeout(GUARD)
+        .expect("the drain cap must end the rejected connection, not hang it");
+    assert!(rejected, "an over-cap request is rejected");
+}
+
+#[test]
+fn client_stalled_past_the_handshake_deadline_is_closed_without_hanging_the_server() {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let (mut client, closed) = accept_thread_deadline(WsConfig::default(), Some(deadline));
+    let mut request = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Fill: ".to_vec();
+    request.resize(MAX_UPGRADE_REQUEST_BYTES + 1, b'a');
+    client.write_all(&request).unwrap();
+    let head = read_response_head(&mut client);
+    assert_eq!(
+        head,
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+    );
+    // The client now goes silent without closing: the drain waits for the
+    // rest of the request and must end at the shared handshake deadline.
+    let rejected = closed
+        .recv_timeout(GUARD)
+        .expect("the handshake deadline must end the stalled drain, not hang it");
+    assert!(rejected, "an over-cap request is rejected");
 }
 
 #[test]
@@ -816,4 +921,60 @@ fn write_and_read_after_shutdown_are_rejected_and_eof() {
     adapter.shutdown().unwrap();
     let close = read_until_close(&mut ws, "expected single close frame");
     assert_eq!(close.map(|f| f.code), Some(CloseCode::Normal));
+}
+
+/// Accumulate the server's binary-frame payloads until `want` accepts the
+/// buffer.
+fn read_ws_until(ws: &mut WebSocket<TcpStream>, want: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while !want(&buf) {
+        match ws.read() {
+            Ok(Message::Binary(chunk)) => buf.extend_from_slice(&chunk),
+            Ok(_) => continue,
+            Err(e) => panic!("ws read: {e}"),
+        }
+    }
+    buf
+}
+
+/// The manifest-v1 handshake rides the WebSocket transport (ADR-1018): the
+/// same `handle_conn` handshake runs over the adapter, so a first-slot
+/// marker is answered with the version menu and the client's exact choice
+/// starts the session.
+#[test]
+fn manifest_handshake_over_websocket() {
+    let (mut ws, _task) = ws_session(WsConfig::default());
+    ws.send(Message::Binary(manifest_offer().into())).unwrap();
+
+    // The menu: the marker, the 4.4, 5.4 and 6.0 singleton entries, no caps.
+    let expected = expected_manifest();
+    let menu = read_ws_until(&mut ws, |buf| buf.len() >= expected.len());
+    assert_eq!(
+        menu, expected,
+        "the manifest menu over the WebSocket transport"
+    );
+
+    // The exact 4.4 choice, its capability mask, and a chunked HELLO.
+    let mut answer = vec![0x00, 0x00, 0x04, 0x04, 0x00];
+    answer.extend_from_slice(&crate::packstream::struct_msg(
+        crate::requests::Message::Hello.signature(),
+        vec![crate::testutil::hello_extra_at(
+            crate::version::BoltVersion::V4_4,
+            vec![],
+        )],
+    ));
+    ws.send(Message::Binary(answer.into())).unwrap();
+
+    // The chosen 4.4 session answers the HELLO with SUCCESS.
+    let replies = read_ws_until(&mut ws, |buf| {
+        read_message(&mut std::io::Cursor::new(buf)).is_ok()
+    });
+    let payload = read_message(&mut std::io::Cursor::new(&replies)).unwrap();
+    assert!(
+        matches!(
+            crate::packstream::decode(&payload).unwrap(),
+            Pack::Struct { tag: 0x70, .. }
+        ),
+        "the chosen 4.4 session answers the HELLO with SUCCESS"
+    );
 }
