@@ -550,3 +550,56 @@ fn a_fuzzy_term_is_not_folded_by_the_query_parser() {
         Target::Term("eifrem".into())
     );
 }
+
+/// [ADR-1072]: a group with no `Must` whose every `Should` is an exact term
+/// prohibited in the same field admits no document, as does the existing
+/// `Must`/`MustNot` contradiction. A surviving optional or required term, a
+/// different field, and any non-exact (group, phrase, wildcard, fuzzy)
+/// `Should` keep the group alive.
+#[test]
+fn only_a_wholly_prohibited_optional_group_admits_nothing() {
+    for query in [
+        "other -other",
+        "other AND NOT other",
+        "other -other -absent",
+        "other^3 -other",
+        "common -common other -other",
+        "body:other -body:other",
+        "+other -other",
+        "-other +other",
+    ] {
+        assert!(parse_std(query).has_contradictory_terms(), "{query}");
+    }
+
+    for query in [
+        // A surviving optional or required term keeps the group.
+        "needle -other",
+        "other -needle",
+        "+needle other -other",
+        // Different fields never contradict.
+        "body:other -title:other",
+        "title:other -body:other",
+        // A group, phrase, wildcard or fuzzy `Should` is not an exact term.
+        "other -other (needle)",
+        "other -other \"alpha beta\"",
+        "other -other oth*",
+        "other -other othe~1",
+        // A non-exact `MustNot` proves nothing either.
+        "other -oth*",
+    ] {
+        assert!(!parse_std(query).has_contradictory_terms(), "{query}");
+    }
+
+    // A `field:(...)` clause nests its own `Group`, inheriting the field for
+    // its unqualified leaves; the proof judges that inner group.
+    let inner = |query: &str| {
+        let outer = parse_std(query);
+        assert!(!outer.has_contradictory_terms(), "{query} outer");
+        subgroup(&outer.clauses[0]).has_contradictory_terms()
+    };
+    assert!(inner("body:(other -other)"), "body:(other -other)");
+    assert!(
+        !inner("body:(other -title:other)"),
+        "body:(other -title:other)"
+    );
+}

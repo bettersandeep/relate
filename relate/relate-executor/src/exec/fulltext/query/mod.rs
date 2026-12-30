@@ -206,22 +206,50 @@ pub(super) struct Group {
 }
 
 impl Group {
-    /// Boosts affect scores, not membership. Only compare siblings after
-    /// analysis and field inheritance, never terms across group boundaries.
+    /// Whether this group admits no document on any input, so its leaves need
+    /// not be opened (ADR-1072). Boosts affect scores, not membership. Only
+    /// compare siblings after analysis and field inheritance, never terms
+    /// across group boundaries. Two shapes prove it:
+    ///
+    /// - A `Must` exact term that is also an exact `MustNot` term of the same
+    ///   field (the same property): no document satisfies both.
+    /// - With no `Must` at all, every `Should` is an exact term and each is an
+    ///   exact `MustNot` term of the same field. Admission then needs some
+    ///   `Should` to match, but any document matching one is excluded by the
+    ///   `MustNot` that prohibits it, so the group admits nothing. A `Should`
+    ///   that is a nested group, phrase, wildcard or fuzzy term is not an exact
+    ///   term and blocks the proof.
     pub(super) fn has_contradictory_terms(&self) -> bool {
-        let mut prohibited = self
+        let prohibited: std::collections::HashSet<_> = self
             .clauses
             .iter()
             .filter_map(|clause| clause.exact_term_for(Occur::MustNot))
-            .peekable();
-        if prohibited.peek().is_none() {
+            .collect();
+        if prohibited.is_empty() {
             return false;
         }
-        let prohibited: std::collections::HashSet<_> = prohibited.collect();
-        self.clauses
+        if self
+            .clauses
             .iter()
-            .filter_map(|clause| clause.exact_term_for(Occur::Must))
-            .any(|term| prohibited.contains(&term))
+            .any(|clause| clause.occur == Occur::Must)
+        {
+            return self
+                .clauses
+                .iter()
+                .filter_map(|clause| clause.exact_term_for(Occur::Must))
+                .any(|term| prohibited.contains(&term));
+        }
+        let mut optional = self
+            .clauses
+            .iter()
+            .filter(|clause| clause.occur == Occur::Should)
+            .peekable();
+        optional.peek().is_some()
+            && optional.all(|clause| {
+                clause
+                    .exact_term_for(Occur::Should)
+                    .is_some_and(|term| prohibited.contains(&term))
+            })
     }
 
     /// Whether every leaf of the tree is an exact term (qualified or not):
