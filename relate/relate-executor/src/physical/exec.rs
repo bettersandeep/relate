@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use relate_core::{Error, Result, Value};
 
-use super::plan::{PhysicalOp, PhysicalPlan, SlotValue};
+use super::plan::{row_from_slots, OpenedWalks, PhysicalOp, PhysicalPlan, SlotValue};
 use crate::consumer::{BatchFlow, SinkStep, StreamSink, BATCH_ROWS};
 use crate::ctx::ExecCtx;
 use crate::exec::profile_tick::profile_tick;
@@ -25,6 +25,7 @@ pub(crate) enum PhysicalTerminal<'a, 'b> {
 pub(crate) fn execute_physical_read(
     view: &ExecGraph<'_>,
     plan: &PhysicalPlan,
+    walks: &OpenedWalks,
     params: &BTreeMap<String, Value>,
     terminal: PhysicalTerminal<'_, '_>,
 ) -> Result<QueryResult> {
@@ -60,7 +61,14 @@ pub(crate) fn execute_physical_read(
                 }
                 Ok(BatchFlow::Continue)
             };
-            emit_rows(&plan.root, view, params, &mut on_row, &mut matched_rows)?;
+            emit_rows(
+                &plan.root,
+                view,
+                walks,
+                params,
+                &mut on_row,
+                &mut matched_rows,
+            )?;
             if !columns_sent {
                 sink.columns(&plan.columns)?;
             }
@@ -93,7 +101,14 @@ pub(crate) fn execute_physical_read(
                 rows.push(row);
                 Ok(BatchFlow::Continue)
             };
-            emit_rows(&plan.root, view, params, &mut on_row, &mut matched_rows)?;
+            emit_rows(
+                &plan.root,
+                view,
+                walks,
+                params,
+                &mut on_row,
+                &mut matched_rows,
+            )?;
             if let Some((site, tick)) = profiling {
                 tick.record_folded_values(Some(matched_rows), plan.return_clause, &rows);
                 site.sink
@@ -111,6 +126,7 @@ pub(crate) fn execute_physical_read(
 fn emit_rows(
     op: &PhysicalOp,
     view: &ExecGraph<'_>,
+    walks: &OpenedWalks,
     params: &BTreeMap<String, Value>,
     on_row: &mut dyn FnMut(Vec<Value>) -> Result<BatchFlow>,
     matched_rows: &mut u64,
@@ -140,20 +156,31 @@ fn emit_rows(
             };
             if count <= STACK_SLOTS {
                 let mut frame = [const { SlotValue::Empty }; STACK_SLOTS];
-                emit_slots(input, view, params, &mut frame[..count], &mut on_slot)
+                emit_slots(
+                    input,
+                    view,
+                    walks,
+                    params,
+                    &mut frame[..count],
+                    &mut on_slot,
+                )
             } else {
                 let mut frame = vec![SlotValue::Empty; count];
-                emit_slots(input, view, params, &mut frame, &mut on_slot)
+                emit_slots(input, view, walks, params, &mut frame, &mut on_slot)
             }
         }
         PhysicalOp::Limit { input, skip, limit } => {
-            if *limit == Some(0) {
+            // Both bounds resolve and validate before the `LIMIT 0`
+            // short-circuit, skip first, as the interpreter does.
+            let skip = skip.resolve(params)?;
+            let limit = limit.as_ref().map(|b| b.resolve(params)).transpose()?;
+            if limit == Some(0) {
                 return Ok(BatchFlow::Stop);
             }
             let mut skipped = 0;
             let mut taken = 0;
             let mut on_inner = |row: Vec<Value>| -> Result<BatchFlow> {
-                if skipped < *skip {
+                if skipped < skip {
                     skipped += 1;
                     return Ok(BatchFlow::Continue);
                 }
@@ -164,7 +191,7 @@ fn emit_rows(
                 }
                 Ok(flow)
             };
-            emit_rows(input, view, params, &mut on_inner, matched_rows)
+            emit_rows(input, view, walks, params, &mut on_inner, matched_rows)
         }
         _ => Err(Error::internal(
             "physical execution expects root operator producing rows",
@@ -175,6 +202,7 @@ fn emit_rows(
 fn emit_slots(
     op: &PhysicalOp,
     view: &ExecGraph<'_>,
+    walks: &OpenedWalks,
     params: &BTreeMap<String, Value>,
     frame: &mut [SlotValue],
     on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
@@ -228,12 +256,79 @@ fn emit_slots(
                     Ok(BatchFlow::Continue)
                 }
             };
-            emit_slots(input, view, params, frame, &mut on_inner)
+            emit_slots(input, view, walks, params, frame, &mut on_inner)
+        }
+        PhysicalOp::FilterExpr {
+            input,
+            expr,
+            bindings,
+        } => {
+            let mut on_inner = |f: &[SlotValue]| -> Result<BatchFlow> {
+                let row = row_from_slots(view, bindings, f)?;
+                if crate::eval::predicate_holds(view, &row, expr, params)? {
+                    on_slot(f)
+                } else {
+                    Ok(BatchFlow::Continue)
+                }
+            };
+            emit_slots(input, view, walks, params, frame, &mut on_inner)
+        }
+        PhysicalOp::Concat { arms } => {
+            for arm in arms.iter() {
+                if matches!(
+                    emit_slots(arm, view, walks, params, frame, on_slot)?,
+                    BatchFlow::Stop
+                ) {
+                    return Ok(BatchFlow::Stop);
+                }
+            }
+            Ok(BatchFlow::Continue)
+        }
+        PhysicalOp::OrderedIndexScan { walk, out_slot, .. } => {
+            ordered_index_scan(view, walks, *walk, *out_slot, frame, on_slot)
         }
         _ => Err(Error::internal(
             "physical slot execution unexpected input operator",
         )),
     }
+}
+
+/// Stream a declared range index's ids in key order, one bounded chunk at a
+/// time: a `Stop` from the consumer ends the walk before the next chunk is
+/// read. The walk was built at statement open ([`PhysicalPlan::open`]), so
+/// an arm that opens late (a `DESC` index arm behind the null arm) finds it
+/// ready; the index's read is recorded here, at the first chunk fetch, so an
+/// arm that never opens leaves no read behind.
+fn ordered_index_scan(
+    view: &ExecGraph<'_>,
+    walks: &OpenedWalks,
+    walk: u16,
+    out_slot: u16,
+    frame: &mut [SlotValue],
+    on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
+) -> Result<BatchFlow> {
+    debug_assert!(view.has_no_pending_writes());
+    let Some(mut walk) = walks.take(walk) else {
+        return Err(Error::internal(
+            "an ordered physical scan opened twice or without its walk",
+        ));
+    };
+    view.base().record_walk_read(&walk);
+    while let Some(ids) = view
+        .base()
+        .next_ordered_chunk_at(&mut walk, BATCH_ROWS)
+        .into_next()?
+    {
+        view.cancel_tick()?;
+        crate::ctx::count_node_reads(ids.len() as u64);
+        for id in ids {
+            frame[out_slot as usize] = SlotValue::Node(id);
+            if matches!(on_slot(frame)?, BatchFlow::Stop) {
+                return Ok(BatchFlow::Stop);
+            }
+        }
+    }
+    Ok(BatchFlow::Continue)
 }
 
 fn scan_nodes(

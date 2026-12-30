@@ -5,7 +5,8 @@ use relate_ir::{BinaryOp, Clause, Expr, PatternElement};
 use relate_names::{NamedToken, PropKeyId, SmallName};
 use relate_planner::LogicalPlan;
 
-use super::plan::{LookupKey, PhysicalExpr, PhysicalOp, PhysicalPlan};
+use super::compile_ordered::{ordered_topk_scan, schema_has_range_index, OrderedShape};
+use super::plan::{LookupKey, PageBound, PhysicalExpr, PhysicalOp, PhysicalPlan};
 use crate::eval::bytecode::NodeBytecode;
 use crate::eval::ValueScope;
 use crate::graph::{Graph, SchemaSnapshot};
@@ -65,7 +66,7 @@ fn compile_case_a(ret: &Clause) -> Option<PhysicalPlan> {
     if *distinct || group_by.is_explicit() || !order.is_empty() || items.is_empty() {
         return None;
     }
-    let (skip_cnt, limit_cnt) = parse_page_bounds(skip.as_ref(), limit.as_ref())?;
+    let (skip_cnt, limit_cnt) = parse_page_bounds(skip.as_ref(), limit.as_ref(), false)?;
     let mut phys_items = Vec::with_capacity(items.len());
     let mut columns = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
@@ -82,7 +83,7 @@ fn compile_case_a(ret: &Clause) -> Option<PhysicalPlan> {
     let mut root = PhysicalOp::ConstantProject {
         items: phys_items.into_boxed_slice(),
     };
-    if skip_cnt > 0 || limit_cnt.is_some() {
+    if skip_cnt != PageBound::Const(0) || limit_cnt.is_some() {
         root = PhysicalOp::Limit {
             input: Box::new(root),
             skip: skip_cnt,
@@ -116,7 +117,7 @@ fn compile_case_b(
     };
     if *distinct
         || group_by.is_explicit()
-        || !order.is_empty()
+        || order.len() > 1
         || items.is_empty()
         || patterns.len() != 1
     {
@@ -149,7 +150,9 @@ fn compile_case_b(
         .map(|l| l.0.to_string().into_boxed_str());
     let node_var = node.variable.as_ref();
 
-    let (skip_cnt, limit_cnt) = parse_page_bounds(skip.as_ref(), limit.as_ref())?;
+    let ordered = order.first();
+    let (skip_cnt, limit_cnt) =
+        parse_page_bounds(skip.as_ref(), limit.as_ref(), ordered.is_some())?;
     let PatternProps {
         mut entries,
         params: pattern_prop_params,
@@ -164,9 +167,35 @@ fn compile_case_b(
         collect_conjuncts(w, &mut where_conjuncts);
     }
 
-    let indexed_seek = label_box.as_deref().and_then(|lbl| {
-        select_indexed_seek(lbl, node_var, &mut entries, &mut where_conjuncts, schema)
-    });
+    if let Some(order_item) = ordered {
+        let label = label_box.as_deref()?;
+        let scan = ordered_topk_scan(
+            OrderedShape {
+                node,
+                label,
+                order: order_item,
+                entries,
+                conjuncts: where_conjuncts,
+            },
+            schema,
+        )?;
+        return finish_node_plan(
+            scan,
+            items,
+            node_var,
+            skip_cnt,
+            limit_cnt,
+            pattern_prop_params,
+        );
+    }
+
+    // `USING SCAN` names the label scan: it prunes the index alternative.
+    let indexed_seek = label_box
+        .as_deref()
+        .filter(|_| !node.force_scan)
+        .and_then(|lbl| {
+            select_indexed_seek(lbl, node_var, &mut entries, &mut where_conjuncts, schema)
+        });
 
     let base_op = if let Some((lbl, key, lookup)) = indexed_seek {
         PhysicalOp::NodeIndexSeek {
@@ -198,6 +227,25 @@ fn compile_case_b(
         base_op
     };
 
+    finish_node_plan(
+        filtered_op,
+        items,
+        node_var,
+        skip_cnt,
+        limit_cnt,
+        pattern_prop_params,
+    )
+}
+
+/// The projection and paging every node-scan shape shares, over its row source.
+fn finish_node_plan(
+    filtered_op: PhysicalOp,
+    items: &[relate_ir::Projection],
+    node_var: Option<&SmallName>,
+    skip_cnt: PageBound,
+    limit_cnt: Option<PageBound>,
+    pattern_prop_params: Vec<Box<str>>,
+) -> Option<PhysicalPlan> {
     let mut phys_items = Vec::with_capacity(items.len());
     let mut columns = Vec::with_capacity(items.len());
     for (i, it) in items.iter().enumerate() {
@@ -218,7 +266,7 @@ fn compile_case_b(
         slot_count: 1,
     };
 
-    if skip_cnt > 0 || limit_cnt.is_some() {
+    if skip_cnt != PageBound::Const(0) || limit_cnt.is_some() {
         root = PhysicalOp::Limit {
             input: Box::new(root),
             skip: skip_cnt,
@@ -303,7 +351,8 @@ fn select_indexed_seek(
         let Some(lookup) = extract_lookup_key(v) else {
             continue;
         };
-        let declared = k.0.with_str(|prop| schema_has_index(schema, lbl, prop));
+        let declared =
+            k.0.with_str(|prop| schema_has_range_index(schema, lbl, prop));
         consider(SeekCandidate {
             rank: (declared, true),
             src: SeekSource::PropEntry(idx),
@@ -318,7 +367,7 @@ fn select_indexed_seek(
             let Some((prop, lookup)) = is_var_prop_equality(c, &var_name) else {
                 continue;
             };
-            let declared = schema_has_index(schema, lbl, &prop);
+            let declared = schema_has_range_index(schema, lbl, &prop);
             consider(SeekCandidate {
                 rank: (declared, false),
                 src: SeekSource::WhereConjunct(idx),
@@ -342,31 +391,30 @@ fn select_indexed_seek(
     Some((lbl.into(), key, lookup))
 }
 
-fn parse_page_bounds(skip: Option<&Expr>, limit: Option<&Expr>) -> Option<(usize, Option<usize>)> {
-    let parse_bound = |e: Option<&Expr>| -> Option<Option<usize>> {
+/// Literal `SKIP`/`LIMIT` bounds, plus `$param` bounds when `allow_params`
+/// (the ordered shape, whose bounds resolve and validate at open).
+pub(super) fn parse_page_bounds(
+    skip: Option<&Expr>,
+    limit: Option<&Expr>,
+    allow_params: bool,
+) -> Option<(PageBound, Option<PageBound>)> {
+    let parse_bound = |e: Option<&Expr>| -> Option<Option<PageBound>> {
         match e {
             None => Some(None),
-            Some(Expr::Int(i)) if *i >= 0 => Some(Some(*i as usize)),
-            Some(Expr::RuntimeValue(Value::Int(i))) if *i >= 0 => Some(Some(*i as usize)),
+            // The interpreter's own width and sign validation: a literal it
+            // would refuse stays with the interpreter, which words the error.
+            Some(Expr::Int(i) | Expr::RuntimeValue(Value::Int(i))) => Some(Some(PageBound::Const(
+                crate::exec::order::skip_limit_count(&Value::Int(*i)).ok()?,
+            ))),
+            Some(Expr::Parameter(name)) if allow_params => {
+                Some(Some(PageBound::Param(name.as_str().into())))
+            }
             _ => None,
         }
     };
-    let skip_cnt = parse_bound(skip)?.unwrap_or(0);
+    let skip_cnt = parse_bound(skip)?.unwrap_or(PageBound::Const(0));
     let limit_cnt = parse_bound(limit)?;
     Some((skip_cnt, limit_cnt))
-}
-
-fn schema_has_index(schema: &SchemaSnapshot, label: &str, prop_key: &str) -> bool {
-    schema
-        .indexes
-        .iter()
-        .any(|idx| idx.label == label && idx.property == prop_key)
-        || schema.constraints.iter().any(|c| {
-            c.is_index_backed()
-                && c.label == label
-                && c.properties.len() == 1
-                && c.properties[0] == prop_key
-        })
 }
 
 fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -476,7 +524,7 @@ impl NodeAccessor {
     }
 }
 
-fn slot_bindings(node_var: Option<&SmallName>) -> Box<[(Box<str>, u16)]> {
+pub(super) fn slot_bindings(node_var: Option<&SmallName>) -> Box<[(Box<str>, u16)]> {
     node_var.map_or_else(
         || Box::new([]) as Box<[(Box<str>, u16)]>,
         |nv| Box::new([(nv.to_string().into_boxed_str(), 0)]),

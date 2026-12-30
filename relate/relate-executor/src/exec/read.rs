@@ -84,13 +84,20 @@ fn execute_read_inner(
     // plan enrichment — so a consumer stays disengaged and the caller replays
     // the rows itself. Every other attached consumer streams.
     let mut stream = sink.filter(|_| admission.request.plan_metrics.is_none());
-    let mut result = if let Some(phys) = admission.request.physical {
+    // The open-time decision (ADR-1083): a cached physical plan whose ordered
+    // index read cannot open on this view declines to the interpreter before
+    // any column or row flows.
+    let physical = admission
+        .request
+        .physical
+        .and_then(|phys| phys.open(&view).map(|walks| (phys, walks)));
+    let mut result = if let Some((phys, walks)) = physical {
         let terminal = match (stream.as_deref_mut(), admission.request.plan_metrics) {
             (Some(s), _) => crate::physical::PhysicalTerminal::Stream(s),
             (None, Some(m)) => crate::physical::PhysicalTerminal::Profile(m),
             (None, None) => crate::physical::PhysicalTerminal::Materialize,
         };
-        crate::physical::execute_physical_read(&view, phys, params, terminal)?
+        crate::physical::execute_physical_read(&view, phys, &walks, params, terminal)?
     } else {
         let run_part = |part_clauses: &[Clause],
                         part_seeds: Vec<Row>,

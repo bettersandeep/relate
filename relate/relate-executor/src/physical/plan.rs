@@ -1,5 +1,6 @@
 //! Physical plan and composable physical operators (ADR-0914).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use relate_core::{Error, NodeId, Result, Value};
 use relate_names::{NamedToken, PropKeyId};
 
 use crate::eval::bytecode::NodeBytecode;
+use crate::graph::{OrderedPostedWalk, OrderedWalkStart};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -47,6 +49,37 @@ impl LookupKey {
     }
 }
 
+/// A `SKIP`/`LIMIT` bound: a non-negative literal, or a parameter resolved
+/// and validated at open (the interpreter's `skip_limit_count`, so literal and
+/// parameter errors match).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PageBound {
+    Const(usize),
+    Param(Box<str>),
+}
+
+impl PageBound {
+    pub(crate) fn resolve(&self, params: &BTreeMap<String, Value>) -> Result<usize> {
+        match self {
+            Self::Const(n) => Ok(*n),
+            Self::Param(name) => {
+                let val = params
+                    .get(name.as_ref())
+                    .ok_or_else(|| Error::parameters_missing([name.as_ref()]))?;
+                crate::exec::order::skip_limit_count(val)
+            }
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Const(_) => 0,
+                Self::Param(p) => p.len(),
+            }
+    }
+}
+
 /// A projected physical expression evaluated over a slot frame.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PhysicalExpr {
@@ -72,6 +105,30 @@ fn frame_node(frame: &[SlotValue], slot: u16) -> Option<NodeId> {
         Some(SlotValue::Node(nid)) => Some(*nid),
         _ => None,
     }
+}
+
+/// The evaluator row a general expression reads: each binding's slot value
+/// under its variable name. A binding whose slot is out of range or unset is
+/// a plan defect, never a null.
+pub(crate) fn row_from_slots(
+    view: &ExecGraph<'_>,
+    bindings: &[(Box<str>, u16)],
+    frame: &[SlotValue],
+) -> Result<Row> {
+    let mut row = Row::new();
+    for (name, slot) in bindings {
+        let val = match frame.get(usize::from(*slot)) {
+            Some(SlotValue::Node(nid)) => view.node_value(*nid),
+            Some(SlotValue::Value(v)) => v.clone(),
+            Some(SlotValue::Empty) | None => {
+                return Err(Error::internal(format!(
+                    "physical plan binds `{name}` to slot {slot}, which holds no value"
+                )))
+            }
+        };
+        row.insert_name(name.as_ref(), val);
+    }
+    Ok(row)
 }
 
 impl PhysicalExpr {
@@ -119,15 +176,7 @@ impl PhysicalExpr {
                 Ok(view.node_value(nid))
             }
             Self::General { expr, bindings } => {
-                let mut row = Row::new();
-                for (name, slot) in bindings.iter() {
-                    let val = match frame.get(*slot as usize) {
-                        Some(SlotValue::Node(nid)) => view.node_value(*nid),
-                        Some(SlotValue::Value(v)) => v.clone(),
-                        _ => Value::Null,
-                    };
-                    row.insert_name(name.as_ref(), val);
-                }
+                let row = row_from_slots(view, bindings, frame)?;
                 crate::eval::eval(view, &row, expr, params)
             }
         }
@@ -176,12 +225,83 @@ pub(crate) enum PhysicalOp {
     },
     Limit {
         input: Box<PhysicalOp>,
-        skip: usize,
-        limit: Option<usize>,
+        skip: PageBound,
+        limit: Option<PageBound>,
+    },
+    /// A declared range index read in key order, one bounded chunk of ids at
+    /// a time (ADR-1083). Eligibility is an open-time fact
+    /// ([`PhysicalPlan::open_eligible`]); the walk re-checks it at construction.
+    OrderedIndexScan {
+        label: Box<str>,
+        key: Box<str>,
+        direction: crate::graph::Extremum,
+        out_slot: u16,
+        /// This scan's place in the walks [`PhysicalPlan::open`] builds.
+        walk: u16,
+    },
+    /// Arms run in order, each opened only once the previous one is exhausted.
+    Concat {
+        arms: Box<[PhysicalOp]>,
+    },
+    /// A residual conjunct the node bytecode cannot express, evaluated by the
+    /// general evaluator over the node variable.
+    FilterExpr {
+        input: Box<PhysicalOp>,
+        expr: relate_ir::Expr,
+        bindings: Box<[(Box<str>, u16)]>,
     },
 }
 
 impl PhysicalOp {
+    /// Open every ordered index read under this operator (ADR-1083): the
+    /// view must be the latest committed state ([`ExecGraph::sees_exact_base_stats`]
+    /// — order-map completeness is a statement about it, because the
+    /// unpostable mark is live-reconciled), the label must carry no property
+    /// defaults (a cached plan cannot know of a default added after it
+    /// compiled) and the walk itself must build (the index's order map is
+    /// complete over one key family and no commit has landed since). Each
+    /// walk is built here, before any row flows, so a decline here is the
+    /// interpreter's and a later arm never finds its index gone. `false`
+    /// declines the whole plan.
+    fn open_walks(&self, view: &ExecGraph<'_>, walks: &mut Vec<Option<OrderedPostedWalk>>) -> bool {
+        match self {
+            Self::OrderedIndexScan {
+                label,
+                key,
+                direction,
+                walk,
+                ..
+            } => {
+                if view.has_property_defaults() || !view.sees_exact_base_stats() {
+                    return false;
+                }
+                let Some(opened) = view.base().ordered_posted_walk_unrecorded(
+                    label,
+                    key,
+                    *direction,
+                    view.snapshot_ts(),
+                    OrderedWalkStart::Open,
+                ) else {
+                    return false;
+                };
+                let at = usize::from(*walk);
+                if walks.len() <= at {
+                    walks.resize_with(at + 1, || None);
+                }
+                walks[at] = Some(opened);
+                true
+            }
+            Self::Filter { input, .. }
+            | Self::FilterExpr { input, .. }
+            | Self::Project { input, .. }
+            | Self::Limit { input, .. } => input.open_walks(view, walks),
+            Self::Concat { arms } => arms.iter().all(|arm| arm.open_walks(view, walks)),
+            Self::ConstantProject { .. } | Self::NodeIndexSeek { .. } | Self::NodeScan { .. } => {
+                true
+            }
+        }
+    }
+
     pub(crate) fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + match self {
@@ -201,8 +321,38 @@ impl PhysicalOp {
                         + items.iter().map(|it| it.estimated_bytes()).sum::<usize>()
                         + items.len() * std::mem::size_of::<PhysicalExpr>()
                 }
-                Self::Limit { input, .. } => input.estimated_bytes(),
+                Self::Limit {
+                    input, skip, limit, ..
+                } => {
+                    input.estimated_bytes()
+                        + skip.estimated_bytes()
+                        + limit.as_ref().map_or(0, PageBound::estimated_bytes)
+                }
+                Self::OrderedIndexScan { label, key, .. } => label.len() + key.len(),
+                Self::Concat { arms } => arms
+                    .iter()
+                    .map(|arm| arm.estimated_bytes() + std::mem::size_of::<PhysicalOp>())
+                    .sum::<usize>(),
+                Self::FilterExpr {
+                    input, bindings, ..
+                } => {
+                    input.estimated_bytes()
+                        + bindings
+                            .iter()
+                            .map(|(b, _)| b.len() + std::mem::size_of::<(Box<str>, u16)>())
+                            .sum::<usize>()
+                }
             }
+    }
+}
+
+/// The ordered walks a plan opened with it, one per `OrderedIndexScan`: each
+/// is taken once by the arm that reads it.
+pub(crate) struct OpenedWalks(RefCell<Vec<Option<OrderedPostedWalk>>>);
+
+impl OpenedWalks {
+    pub(crate) fn take(&self, walk: u16) -> Option<OrderedPostedWalk> {
+        self.0.borrow_mut().get_mut(usize::from(walk))?.take()
     }
 }
 
@@ -222,6 +372,15 @@ pub struct PhysicalPlan {
 }
 
 impl PhysicalPlan {
+    /// Open this cached plan on `view` (ADR-1083). `None` sends the
+    /// statement to the interpreter before any row or column flows.
+    pub(crate) fn open(&self, view: &ExecGraph<'_>) -> Option<OpenedWalks> {
+        let mut walks = Vec::new();
+        self.root
+            .open_walks(view, &mut walks)
+            .then(|| OpenedWalks(RefCell::new(walks)))
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         let col_bytes = self
             .columns

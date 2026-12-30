@@ -298,6 +298,29 @@ impl Graph {
         ts: u64,
         start: OrderedWalkStart,
     ) -> Option<OrderedPostedWalk> {
+        let walk = self.ordered_posted_walk_unrecorded(label, key, direction, ts, start)?;
+        self.record_walk_read(&walk);
+        Some(walk)
+    }
+
+    /// Charge `walk`'s index as read: the read [`Self::ordered_posted_walk_from`]
+    /// records at construction, for a walk built by
+    /// [`Self::ordered_posted_walk_unrecorded`] whose first read comes later.
+    pub(crate) fn record_walk_read(&self, walk: &OrderedPostedWalk) {
+        self.record_range_read(walk.pair.0, walk.pair.1);
+    }
+
+    /// [`Self::ordered_posted_walk_from`] without the index-read record: a
+    /// caller that builds the walk at statement open and reads from it only
+    /// if the arm opens records the read itself ([`Self::record_walk_read`]).
+    pub(crate) fn ordered_posted_walk_unrecorded(
+        &self,
+        label: &str,
+        key: &str,
+        direction: Extremum,
+        ts: u64,
+        start: OrderedWalkStart,
+    ) -> Option<OrderedPostedWalk> {
         let pair = self.ordered_posted_pair_at(label, key, ts)?;
         let cursor = start
             .to_cursor()
@@ -310,7 +333,6 @@ impl Graph {
                     .is_some_and(|st| st.cursor_matches_variant(k)),
             })
             .unwrap_or(WalkCursor::Open);
-        self.record_range_read(pair.0, pair.1);
         Some(OrderedPostedWalk {
             pair,
             ts,

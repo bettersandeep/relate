@@ -5,7 +5,7 @@ claim: e08ad8140cda6edc80111ee337d1d375eb1a3451
 date: 2026-12-30
 deciders: Relate maintainers
 name: 1083-ordered-index-access-through-planner-chosen-physical-operators
-status: proposed
+status: accepted
 tags:
   - executor
   - index
@@ -43,7 +43,7 @@ read cap), and `USING SCAN` is re-checked at seven executor sites; one that forg
 
 The composable operator tree is the physical layer of [ADR-0914](./0914-cached-physical-execution-plan.md) behind the `physical-plan` preview row:
 scan, single-equality index seek, `Filter` over `NodeBytecode`, project and a literal-bound `Limit`. It has no ordered index scan, union, aggregate or
-top-k, and `PROFILE` bypasses it. Its compile step yields an immutable plan held in the plan cache that never reads the graph, so parameter values and
+top-k; `PROFILE` narrates through its operators (S1, merged). Its compile step yields an immutable plan held in the plan cache that never reads the graph, so parameter values and
 live posting counts are unknown when it runs.
 
 ## Decision
@@ -60,21 +60,30 @@ until their slice retires them.
 - **Cost and eligibility choice, at open time.** Whether an ordered index can answer in key order is a property of live data, not of the schema
   snapshot: one complete order map over a single key family, so mixed `Int`/`Float` keys, `NaN` and unbounded temporals are excluded, and the check
   drains the index's dirty set. The choice node therefore checks it at open, after parameters resolve and before the first row; an ineligible index
-  falls back to scan plus top-k. It then prices the eligible alternatives once with the bounded probes the executor owns (`Seek::cardinality_capped`
+  opens the general alternative. The view must be the latest committed state (`sees_exact_base_stats`: no pending writes, no write window, the
+  statement's snapshot is the committed one): order-map completeness is a statement about the latest committed state, because the unpostable mark
+  (`NaN`, an unorderable value) is live-reconciled and a pinned older snapshot can hold a version whose value is in no bucket. Until a `TopK`
+  operator exists (S2) the general alternative is the interpreter: S0 declines at open, before any column or row flows, with no error variant and no
+  cloned plan. The costed form then prices the eligible alternatives once with the bounded probes the executor owns (`Seek::cardinality_capped`
   over posting lists, `PatternStats`) and opens exactly one, borrowing the cached operator arms: no plan is cloned or rebuilt, so the hot path
   allocates nothing the cached plan did not. The choice is never per row and never stored in the plan. It replaces the constants above. A view the
-  probes cannot price exactly (pending writes, a pinned older snapshot) opens the general alternative.
+  probes cannot price exactly (pending writes, a pinned older snapshot) opens the general alternative. Pricing is S4: `Seek::cardinality_capped` takes
+  `&[String]` labels and `range_pair_cost` drains the range pair on top of the eligibility drain, and the only graph `PatternStats` implementation
+  lives in the `relate` crate, unreachable from the executor, so S0 prices nothing and has one alternative plus the decline.
 
 ### 2. Operators and contracts
 
 - **`OrderedIndexScan { label, key, direction, start, window }`** yields node ids in key order, ties by ascending id (the order a stable sort over the
   id-ordered scan gives), and is an order-providing marker on `(key, direction)`. Each id is re-checked at the statement snapshot against the posted
-  key before it is offered, so the stream is exact at any snapshot ([ADR-0018](./0018-concurrent-snapshot-reads.md)); no exactness window. Eligibility
-  is the live order-map property of section 1.
-- **`Concat { arms }`, lazy.** Opens arm i+1 only after arm i is exhausted; an unopened arm reads nothing and `PROFILE` reports the reads of each
-  opened arm.
-- **`Limit { skip, limit }`, resolved at open.** Each bound is a literal or a parameter (the `LookupKey` form), so `SKIP $s LIMIT $l` needs no special
-  case. It stops its input through the existing batch stop.
+  key before it is offered, so every offered id is exact at any snapshot ([ADR-0018](./0018-concurrent-snapshot-reads.md)); eligibility is checked in
+  the committed-state window, and outside it the general alternative runs. Tied buckets stream in bounded chunks: the walk resumes inside a bucket
+  past the last id offered, so a bucket of millions of ties costs one chunk of memory and a page that stops early probes one chunk, never the bucket.
+- **`Concat { arms }`, lazy.** Opens arm i+1 only after arm i is exhausted; an unopened arm reads nothing, and `PROFILE`'s clause record carries exactly the
+  reads of the arms that opened (the opened-arm sum at clause granularity; the record has no per-arm split).
+- **`Limit { skip, limit }`, resolved at open.** Each bound is a literal or a parameter (a page bound, not the raw `LookupKey` value: a lookup key skips the bound validation), so `SKIP $s LIMIT $l` needs no special
+  case. Bounds resolve at open, skip first and then limit, through the interpreter's validation (`skip_limit_count`: every float, negative and
+  missing or null parameter is rejected), both before the `LIMIT 0` short-circuit, so parameter and literal errors match the interpreter's. It stops
+  its input through the existing batch stop.
 - **`Filter`.** `NodeBytecode` already compiles `IS NULL` / `IS NOT NULL` over a property (a two-op null test read off the record's tag), so the null
   arm adds no predicate compiler. A residual the bytecode cannot compile (an `OR` across keys, a multi-variable predicate, a null test over a
   non-property operand) lowers to a general-expression `Filter` on the existing evaluator instead of declining the plan to the interpreter.
@@ -130,9 +139,10 @@ on the same operators.
 
 ### 6. Slice order and ownership
 
-- **S0**: this ADR plus a measurement prototype (`OrderedIndexScan`, lazy `Concat`, open-resolved `Limit` behind the preview row), deleting nothing: does laziness hold, what is the hot-page overhead.
-- **S1**: `PROFILE` narration of physical plans, in review as a separate change: `PROFILE` must narrate the operators actually run with their real
-  reads, and the bypass of the physical path under plan metrics goes. S0 does not depend on it and asserts reads through existing counters.
+- **S0**: this ADR plus a measurement prototype (`OrderedIndexScan`, lazy `Concat`, open-resolved `Limit` behind the preview row, with the open-time committed-state eligibility gate and a typed decline to the interpreter), deleting nothing: does laziness
+  hold, what is the hot-page overhead.
+- **S1** (merged): `PROFILE` narrates the operators actually run with their real reads; the bypass of the physical path under plan metrics is gone.
+  S0 asserts its reads through the same counters.
 - **S2**: `OrderedIndexScan` with sort elision for the non-null class of ADR-0853, with the live eligibility check and scan-plus-top-k fallback. **S3
   to S7**: section 3. S2 to S6 are independent after S1; S7 goes last, when the arms are thin.
 
@@ -144,6 +154,7 @@ on the same operators.
 
 ## Consequences
 
-- Nullable and `DESC` ordered pages are exact at any snapshot without a proof window; the interpreter and the operator layer coexist until S7.
+- Nullable and `DESC` ordered pages are exact in the committed-state window without a proof window or read cap; the interpreter and the operator
+  layer coexist until S7.
 - Operator overhead on the hot two-row page is the main risk; S0 measures it first.
 

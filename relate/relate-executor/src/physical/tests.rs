@@ -4,7 +4,7 @@ use relate_core::{Error, Result, Value};
 use relate_front::parse_and_lower;
 use relate_planner::{plan, LogicalPlan};
 
-use super::plan::{LookupKey, PhysicalOp};
+use super::plan::{LookupKey, PageBound, PhysicalOp};
 use super::try_compile_physical;
 use crate::consumer::{BatchFlow, RowConsumer, StreamSink};
 use crate::exec::test_support::exec_autocommit;
@@ -98,7 +98,7 @@ fn constant_project_literal_and_paging() {
     assert!(matches!(
         phys_skip.root,
         PhysicalOp::Limit {
-            skip: 1,
+            skip: PageBound::Const(1),
             limit: None,
             ..
         }
@@ -119,8 +119,8 @@ fn constant_project_literal_and_paging() {
     assert!(matches!(
         phys_lim0.root,
         PhysicalOp::Limit {
-            skip: 0,
-            limit: Some(0),
+            skip: PageBound::Const(0),
+            limit: Some(PageBound::Const(0)),
             ..
         }
     ));
