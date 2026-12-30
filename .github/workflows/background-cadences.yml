@@ -733,6 +733,9 @@ jobs:
       - name: WASM fresh-instance footprint stays under its ceiling (ADR-1069)
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: node --test surfaces/relate-wasm/tests/baseline-memory.test.mjs
+      - name: WASM bulk load of 43k nodes and 92k relationships answers correctly and reports its CPU cost
+        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
+        run: node --test surfaces/relate-wasm/tests/bulk-load.test.mjs
       - name: WASM bundle clones into a writable in-memory store (ADR-0952)
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: node --test surfaces/relate-wasm/tests/clone-bundle-memory.test.mjs
