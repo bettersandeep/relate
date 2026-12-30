@@ -71,7 +71,20 @@ pub fn process_rss_bytes() -> Option<u64> {
 /// Process high-water RSS in bytes, or `None` when no sample is
 /// available — the platform has no sampler, or the platform query
 /// failed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+///
+/// Linux reads this process's own `VmHWM`, not `getrusage`'s `ru_maxrss`:
+/// `ru_maxrss` carries the launcher's high-water across `exec`, so a test
+/// started by a large `cargo test` reads at least cargo's RSS (about 300 MB
+/// on CI) whatever it allocates itself, a floor under every ratio built on it.
+#[cfg(target_os = "linux")]
+pub fn process_peak_rss_bytes() -> Option<u64> {
+    process_status(std::process::id()).map(|status| status.peak_rss_bytes)
+}
+
+/// Process high-water RSS in bytes, or `None` when no sample is
+/// available — the platform has no sampler, or the platform query
+/// failed.
+#[cfg(target_os = "macos")]
 pub fn process_peak_rss_bytes() -> Option<u64> {
     // SAFETY: `libc::rusage` is a POD struct of integer fields, so
     // all-zero bits are a valid value for the type.
@@ -140,10 +153,6 @@ fn cpu_time_ns_from_stat(text: &str) -> Option<u64> {
     Some(ticks.saturating_mul(1_000_000_000) / ticks_per_second as u64)
 }
 
-/// `ru_maxrss` is reported in KiB on Linux.
-#[cfg(target_os = "linux")]
-const MAXRSS_UNIT_BYTES: u64 = 1024;
-
 /// `ru_maxrss` is reported in bytes on macOS.
 #[cfg(target_os = "macos")]
 const MAXRSS_UNIT_BYTES: u64 = 1;
@@ -208,6 +217,53 @@ fn macos_resident_size() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    const PEAK_PROBE_ENV: &str = "RELATE_SAMPLING_PEAK_PROBE";
+    #[cfg(target_os = "linux")]
+    const PEAK_PROBE_PREFIX: &str = "CHILD_PEAK_BYTES=";
+
+    /// The peak sampler reads this process's own high-water mark: a child
+    /// started by a parent that holds 256 MiB reads far less than the
+    /// parent, where `ru_maxrss` would carry the parent's peak across `exec`.
+    /// The test re-runs itself as the child (`PEAK_PROBE_ENV` set).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_peak_sampler_does_not_inherit_the_launchers_high_water() {
+        const PARENT_BYTES: usize = 256 << 20;
+        if std::env::var_os(PEAK_PROBE_ENV).is_some() {
+            let peak = process_peak_rss_bytes().expect("a Linux process has a peak sample");
+            println!("{PEAK_PROBE_PREFIX}{peak}");
+            return;
+        }
+        let held = vec![1u8; PARENT_BYTES];
+        assert!(
+            process_peak_rss_bytes().is_some_and(|peak| peak >= PARENT_BYTES as u64),
+            "the parent did not touch its allocation"
+        );
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                "sampling::tests::the_peak_sampler_does_not_inherit_the_launchers_high_water",
+                "--nocapture",
+            ])
+            .env(PEAK_PROBE_ENV, "1")
+            .output()
+            .expect("spawn the child test process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let child_peak: u64 = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(PEAK_PROBE_PREFIX))
+            .unwrap_or_else(|| panic!("child printed no peak: {stdout}"))
+            .parse()
+            .expect("child peak is a number");
+        std::hint::black_box(&held);
+        assert!(
+            child_peak < (PARENT_BYTES / 2) as u64,
+            "the child's peak {child_peak} B carries the parent's {PARENT_BYTES} B high-water across exec: \
+             read VmHWM (process_status), never getrusage ru_maxrss, on Linux"
+        );
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
