@@ -605,7 +605,7 @@ fn nullable_prefix(
         let need = plan.limit - ids.len();
         let Some(bucket) = graph
             .base()
-            .next_ordered_bucket_capped_at(&mut walk, need)
+            .next_ordered_chunk_at(&mut walk, need)
             .into_next()?
         else {
             return Ok(None);

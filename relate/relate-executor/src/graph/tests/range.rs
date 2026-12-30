@@ -229,3 +229,96 @@ fn ordered_walk_declines_older_snapshot_after_nan_is_overwritten() {
         .ordered_posted_walk_at("N", "x", Extremum::Min, g.commit_ts())
         .is_some());
 }
+
+fn walked_chunks(g: &Graph, descending: bool, cap: usize) -> Vec<Vec<NodeId>> {
+    let mut walk = g
+        .ordered_posted_walk_at(
+            "N",
+            "x",
+            if descending {
+                Extremum::Max
+            } else {
+                Extremum::Min
+            },
+            g.commit_ts(),
+        )
+        .expect("ordered walk");
+    let mut chunks = Vec::new();
+    loop {
+        match g.next_ordered_chunk_at(&mut walk, cap) {
+            WalkOutcome::Found(chunk) => chunks.push(chunk),
+            WalkOutcome::Exhausted => break,
+            WalkOutcome::Gone => panic!("the pair vanished"),
+        }
+    }
+    chunks
+}
+
+#[test]
+fn resumable_ordered_chunk_streams_large_tied_buckets_in_exact_id_order() {
+    let values = [
+        Value::Int(2),
+        Value::Int(1),
+        Value::Int(2),
+        Value::Int(2),
+        Value::Int(2),
+        Value::Int(3),
+        Value::Int(2),
+        Value::Int(2),
+        Value::Int(2),
+    ];
+    let (g, ids) = graph_of(&values);
+    let tied = vec![ids[0], ids[2], ids[3], ids[4], ids[6], ids[7], ids[8]];
+
+    // Ascending with cap = 3 splits the 7-node tied bucket into [3, 3, 1].
+    let asc = walked_chunks(&g, false, 3);
+    assert_eq!(
+        asc,
+        vec![
+            vec![ids[1]],
+            tied[0..3].to_vec(),
+            tied[3..6].to_vec(),
+            tied[6..7].to_vec(),
+            vec![ids[5]],
+        ]
+    );
+
+    // Descending reverses keys while preserving ascending id order inside ties.
+    let desc = walked_chunks(&g, true, 3);
+    assert_eq!(
+        desc,
+        vec![
+            vec![ids[5]],
+            tied[0..3].to_vec(),
+            tied[3..6].to_vec(),
+            tied[6..7].to_vec(),
+            vec![ids[1]],
+        ]
+    );
+
+    // Exact-multiple cap (cap = 2 on a 2-node tie after deleting one) emits no empty chunk.
+    let exact = walked_chunks(&g, false, 1);
+    let flat: Vec<NodeId> = exact.iter().flatten().copied().collect();
+    assert!(exact.iter().all(|c| c.len() == 1));
+    assert_eq!(flat, [vec![ids[1]], tied, vec![ids[5]]].concat());
+}
+
+#[test]
+fn resumable_ordered_chunk_skips_stale_postings_across_chunk_boundaries() {
+    let values = vec![Value::Int(10); 8];
+    let (g, ids) = graph_of(&values);
+    g.begin_write().unwrap();
+    // Stale/deleted postings scattered across chunk boundaries.
+    g.delete_node(ids[1], false).unwrap();
+    g.set_property_node(ids[2], "x", Value::Int(20)).unwrap();
+    g.delete_node(ids[4], false).unwrap();
+    g.delete_node(ids[6], false).unwrap();
+    g.delete_node(ids[7], false).unwrap();
+    g.commit_write();
+
+    let chunks = walked_chunks(&g, false, 2);
+    assert_eq!(
+        chunks,
+        vec![vec![ids[0], ids[3]], vec![ids[5]], vec![ids[2]]]
+    );
+}

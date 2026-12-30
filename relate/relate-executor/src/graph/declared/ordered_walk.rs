@@ -148,21 +148,34 @@ impl WalkCursor {
     }
 }
 
+/// One explicit position of an [`OrderedPostedWalk`]: either between key
+/// buckets (`Between`) or paused mid-bucket after `after` (`MidBucket`).
+enum WalkPosition {
+    Between(WalkCursor),
+    MidBucket { key: OrderKey, after: NodeId },
+}
+
 /// A position in one range index's key order at a snapshot.
 pub(crate) struct OrderedPostedWalk {
     pair: (relate_names::LabelId, relate_names::PropKeyId),
     ts: u64,
     direction: Extremum,
-    /// Where the next step begins; advances to `Exclusive(key)` after each bucket.
-    cursor: WalkCursor,
+    /// Where the next step begins.
+    position: WalkPosition,
     /// Opposite-end bound where the walk stops (`WalkCursor::Open` for unbounded).
     stop: WalkCursor,
 }
 
 impl OrderedPostedWalk {
-    /// The walk's one transition: resume strictly past `key`.
+    /// Resume strictly past `key`.
     fn advance_past(&mut self, key: OrderKey) {
-        self.cursor = WalkCursor::Exclusive(key);
+        self.position = WalkPosition::Between(WalkCursor::Exclusive(key));
+    }
+
+    /// Park inside `key`'s bucket right after `after` so the next chunk
+    /// continues in ascending id order without re-copying earlier postings.
+    fn park_in_bucket(&mut self, key: OrderKey, after: NodeId) {
+        self.position = WalkPosition::MidBucket { key, after };
     }
 
     pub(super) fn pair(&self) -> (relate_names::LabelId, relate_names::PropKeyId) {
@@ -302,7 +315,7 @@ impl Graph {
             pair,
             ts,
             direction,
-            cursor,
+            position: WalkPosition::Between(cursor),
             stop: WalkCursor::Open,
         })
     }
@@ -343,7 +356,7 @@ impl Graph {
             pair,
             ts,
             direction,
-            cursor,
+            position: WalkPosition::Between(cursor),
             stop,
         })
     }
@@ -361,7 +374,10 @@ impl Graph {
         let Some(st) = self.indexes.range_pairs.get(&walk.pair) else {
             return WalkOutcome::Gone;
         };
-        let (from, inclusive) = walk.cursor.step_parts();
+        let (from, inclusive) = match &walk.position {
+            WalkPosition::Between(cursor) => cursor.step_parts(),
+            WalkPosition::MidBucket { key, .. } => (Some(key), false),
+        };
         let Some((key, postings)) = st.step_from_bound(from, inclusive, walk.direction) else {
             return WalkOutcome::Exhausted;
         };
@@ -470,10 +486,34 @@ impl Graph {
         })
     }
 
-    /// Up to `cap` live ids from the next non-empty bucket, ascending by id,
-    /// without copying or probing the full tied bucket when `cap` is smaller.
-    /// Keeps memory O(`cap`) even when a bucket holds millions of tied ids.
-    pub(crate) fn next_ordered_bucket_capped_at(
+    /// Copy up to `cap` postings of `key` strictly after `after`, releasing
+    /// the pair's guard before returning.
+    fn copy_key_chunk(
+        &self,
+        pair: (relate_names::LabelId, relate_names::PropKeyId),
+        key: &OrderKey,
+        after: Option<NodeId>,
+        cap: usize,
+    ) -> WalkOutcome<(Vec<NodeId>, bool)> {
+        let Some(st) = self.indexes.range_pairs.get(&pair) else {
+            return WalkOutcome::Gone;
+        };
+        match st.order.get(key) {
+            Some(p) => WalkOutcome::Found(p.copy_lowest_after(after, cap)),
+            None => WalkOutcome::Exhausted,
+        }
+    }
+
+    /// Up to `cap` live ids from the current or next non-empty bucket,
+    /// ascending by id, without copying or probing the full tied bucket when
+    /// `cap` is smaller.
+    ///
+    /// Resumable: when a tied bucket has more postings past the returned chunk,
+    /// `walk` records the intra-bucket cursor and the next call continues from
+    /// the next id of the same bucket before advancing to the next key. Keeps
+    /// transient memory O(`cap`) (ADR-0555) even when a bucket holds millions
+    /// of tied ids.
+    pub(crate) fn next_ordered_chunk_at(
         &self,
         walk: &mut OrderedPostedWalk,
         cap: usize,
@@ -482,44 +522,73 @@ impl Graph {
             return WalkOutcome::Found(Vec::new());
         }
         let (pair, ts) = (walk.pair, walk.ts);
-        let stepped = self.advance_ordered_walk_by(
-            walk,
-            |postings| postings.copy_lowest_after(None, cap),
-            |key, (mut chunk, mut has_more)| {
-                let mut live = Vec::with_capacity(cap.min(chunk.len()));
-                loop {
-                    let last = chunk.last().copied();
-                    for id in chunk {
-                        if self.holds_key_at(id, pair, ts, key) {
-                            live.push(id);
-                            if live.len() >= cap {
-                                return Some(Ok(live));
+        loop {
+            let (key, mut chunk, mut has_more) = match std::mem::replace(
+                &mut walk.position,
+                WalkPosition::Between(WalkCursor::Open),
+            ) {
+                WalkPosition::MidBucket { key, after } => {
+                    match self.copy_key_chunk(pair, &key, Some(after), cap) {
+                        WalkOutcome::Found((c, m)) => (key, c, m),
+                        WalkOutcome::Exhausted => {
+                            walk.advance_past(key);
+                            continue;
+                        }
+                        WalkOutcome::Gone => return WalkOutcome::Gone,
+                    }
+                }
+                WalkPosition::Between(cursor) => {
+                    walk.position = WalkPosition::Between(cursor);
+                    match self.step_key(walk, |p| p.copy_lowest_after(None, cap)) {
+                        WalkOutcome::Found((key, (c, m))) => (key, c, m),
+                        WalkOutcome::Exhausted => return WalkOutcome::Exhausted,
+                        WalkOutcome::Gone => return WalkOutcome::Gone,
+                    }
+                }
+            };
+
+            let mut live = Vec::with_capacity(cap.min(chunk.len()));
+            loop {
+                let mut last = None;
+                let mut iter = chunk.into_iter().peekable();
+                while let Some(id) = iter.next() {
+                    last = Some(id);
+                    if self.holds_key_at(id, pair, ts, &key) {
+                        live.push(id);
+                        if live.len() >= cap {
+                            let more = iter.peek().is_some() || has_more;
+                            if more {
+                                walk.park_in_bucket(key, id);
+                            } else {
+                                walk.advance_past(key);
                             }
+                            return WalkOutcome::Found(live);
                         }
                     }
-                    if !has_more {
-                        return (!live.is_empty()).then_some(Ok(live));
-                    }
-                    let need = cap - live.len();
-                    let next =
-                        self.indexes.range_pairs.get(&pair).and_then(|st| {
-                            st.order.get(key).map(|p| p.copy_lowest_after(last, need))
-                        });
-                    let Some((next_chunk, next_more)) = next else {
-                        return Some(Err(()));
-                    };
-                    if next_chunk.is_empty() {
-                        return (!live.is_empty()).then_some(Ok(live));
-                    }
-                    chunk = next_chunk;
-                    has_more = next_more;
                 }
-            },
-        );
-        match stepped {
-            WalkOutcome::Found(Ok(ids)) => WalkOutcome::Found(ids),
-            WalkOutcome::Found(Err(())) | WalkOutcome::Gone => WalkOutcome::Gone,
-            WalkOutcome::Exhausted => WalkOutcome::Exhausted,
+                if !has_more {
+                    walk.advance_past(key);
+                    if !live.is_empty() {
+                        return WalkOutcome::Found(live);
+                    }
+                    break;
+                }
+                let need = cap - live.len();
+                match self.copy_key_chunk(pair, &key, last, need) {
+                    WalkOutcome::Found((next_chunk, next_more)) if !next_chunk.is_empty() => {
+                        chunk = next_chunk;
+                        has_more = next_more;
+                    }
+                    WalkOutcome::Found(_) | WalkOutcome::Exhausted => {
+                        walk.advance_past(key);
+                        if !live.is_empty() {
+                            return WalkOutcome::Found(live);
+                        }
+                        break;
+                    }
+                    WalkOutcome::Gone => return WalkOutcome::Gone,
+                }
+            }
         }
     }
 }
