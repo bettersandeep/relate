@@ -64,6 +64,34 @@ host_refuse() {
   return 1
 }
 
+# ensure_on_path NAME DIR — the installer's last step: NAME was just
+# written into DIR, and a later step has to find it by bare name. When
+# NAME already resolves on PATH, that is done. When it does not and
+# GITHUB_PATH is set (a GitHub Actions step), DIR is appended there so
+# every later step resolves NAME. Anywhere else, or when DIR holds no
+# executable NAME, the refusal names NAME, DIR and PATH on stderr and the
+# status is 1: a binary that installed but cannot be found is a red
+# install, not a green one with a "command not found" in the next step.
+# (dtolnay/rust-toolchain adds $CARGO_HOME/bin to GITHUB_PATH only when it
+# installs rustup itself, so an image that ships rustup leaves it off.)
+ensure_on_path() {
+  local name=$1 dir=$2
+  if command -v "$name" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ ! -x "$dir/$name" ]; then
+    echo "ensure_on_path: $name is not an executable in $dir" >&2
+    return 1
+  fi
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    echo "$dir" >>"$GITHUB_PATH"
+    echo "ensure_on_path: $dir was not on PATH; appended to GITHUB_PATH for later steps" >&2
+    return 0
+  fi
+  echo "ensure_on_path: $name installed to $dir, which is not on PATH ($PATH); add it" >&2
+  return 1
+}
+
 # download_verified GITHUB_DOWNLOAD REPO TAG ASSET DEST SIDECAR — download
 # the GitHub release asset ASSET of REPO@TAG to DEST through the
 # downloader script GITHUB_DOWNLOAD (scripts/github-download.sh; its path

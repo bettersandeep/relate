@@ -160,4 +160,35 @@ assert_same "host_key: MINGW64 x86_64" "windows-x86_64" "$(host_key_for MINGW64_
 assert_failed_empty "host_key: an unknown OS prints nothing and fails" host_key_for FreeBSD x86_64
 assert_failed_empty "host_key: an unknown arch prints nothing and fails" host_key_for Linux riscv64
 
+# --- ensure_on_path: an installed binary must be findable by name -----------------
+
+# The wasm-pack installer printed its version and exited 0 on an image where
+# $CARGO_HOME/bin was not on PATH; the next step died "command not found".
+# ensure_on_path is the installer's last line: GITHUB_PATH when set, else red.
+ep="$sandbox/ensure-on-path"
+mkdir -p "$ep/bin"
+printf '#!/bin/sh\nexit 0\n' >"$ep/bin/tool-x"
+chmod +x "$ep/bin/tool-x"
+gp="$ep/github_path"
+: >"$gp"
+bare=/usr/bin:/bin
+
+(unset GITHUB_PATH; PATH=$bare; ensure_on_path tool-x "$ep/bin") 2>"$ep/err"
+tap_check_refusal "ensure_on_path: off PATH and no GITHUB_PATH is red" $?
+tap_check "ensure_on_path: the refusal names the directory" \
+	"$(grep -c "tool-x installed to $ep/bin, which is not on PATH" "$ep/err" | awk '{print ($1 == 1) ? 0 : 1}')"
+
+(PATH=$bare; GITHUB_PATH=$gp; ensure_on_path tool-x "$ep/bin") 2>/dev/null
+tap_check "ensure_on_path: with GITHUB_PATH set it succeeds" $?
+assert_same "ensure_on_path: GITHUB_PATH gets the directory" "$ep/bin" "$(cat "$gp")"
+
+(PATH=$bare; GITHUB_PATH=$gp; ensure_on_path tool-missing "$ep/bin") 2>/dev/null
+tap_check_refusal "ensure_on_path: a binary absent from the directory is red" $?
+
+: >"$gp"
+(PATH="$ep/bin:$bare"; GITHUB_PATH=$gp; ensure_on_path tool-x "$ep/bin") 2>/dev/null
+tap_check "ensure_on_path: already on PATH succeeds" $?
+[ ! -s "$gp" ]
+tap_check "ensure_on_path: already on PATH writes nothing" $?
+
 tap_done

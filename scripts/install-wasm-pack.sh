@@ -25,7 +25,11 @@ sh "$here/github-download.sh" \
   --asset "$asset" \
   -o "$work/$asset"
 tar --no-same-owner -xzf "$work/$asset" -C "$work"
-bin="$(find "$work" -type f -name 'wasm-pack*' | head -n 1)"
+# The binary by its exact name: `wasm-pack*` also matches the downloaded
+# tarball sitting in $work, and which of the two `find` lists first depends
+# on the filesystem's directory order — the tarball was installed as
+# `wasm-pack-v<version>-<triple>.tar.gz` and no `wasm-pack` ever existed.
+bin="$(find "$work" -type f \( -name wasm-pack -o -name wasm-pack.exe \) | head -n 1)"
 if [[ -z "$bin" ]]; then
   echo "install-wasm-pack: archive did not contain wasm-pack" >&2
   exit 1
@@ -33,4 +37,7 @@ fi
 bindir="${CARGO_HOME:-$HOME/.cargo}/bin"
 mkdir -p "$bindir"
 install -m 0755 "$bin" "$bindir/$(basename "$bin")"
+# shellcheck source=lib/common.sh
+. "$here/lib/common.sh"
+ensure_on_path "$(basename "$bin" .exe)" "$bindir"
 echo "wasm-pack ${VERSION}"

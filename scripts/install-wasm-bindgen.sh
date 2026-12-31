@@ -74,3 +74,5 @@ else
   cargo install wasm-bindgen-cli --version "$WBG" --locked --force
   echo "wasm-bindgen $WBG"
 fi
+# Both arms write $BIN_DIR; a later step finds the binary by bare name.
+ensure_on_path wasm-bindgen "$BIN_DIR"
