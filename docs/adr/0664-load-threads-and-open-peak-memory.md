@@ -116,3 +116,10 @@ way to read the peak the tracker saw.
   Relate release binary links it, and it is never a normal dependency.
 - The reported peak covers the charged allocations only; it is a lower
   bound on the process's true transient footprint.
+
+## Later references
+
+[ADR-1088](./1088-open-churn-rss-gate-pins-the-purge-delay.md) changes how the multi-store open peak RSS gate
+measures: the gate's peak under mimalloc's default purge delay is a race between the allocator returning pages and the
+next open reusing them, not a property of the engine, so the gate now runs pinned to a purge delay of 0 against a
+tighter bound and reports the default-delay ratio without judging it.

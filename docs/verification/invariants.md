@@ -369,10 +369,11 @@ Checks:
   bytes is a fixed budget (open-time RSS, not a statement charge; adjacent
   evidence).
 - `relate/relate/tests/open_peak_rss_churn.rs`: multi-store open churn keeps
-  process peak RSS within twice the held state (ADR-0664). One test per
-  binary: the high-water RSS is process-wide, so a sibling test's peak would
-  count toward the bound. Nightly only (`open-peak-rss` lane, `--ignored`):
-  the peak is not run-to-run reproducible, so it is no per-PR gate.
+  process peak RSS within 1.6x (Linux x86_64; 2.0x elsewhere) the held state under a pinned mimalloc purge
+  delay of 0, the default-delay run reported only (ADR-0664, ADR-1088). One
+  test per binary: the high-water RSS is process-wide, so a sibling test's
+  peak would count toward the bound. Nightly only (`open-peak-rss` lane,
+  `--ignored`): a process RSS reading is no per-PR gate.
 - `baselines/memory-controls.json`: the `memory-controls` CI job compares
   against the frozen envelope; an envelope miss only warns, a behavioural
   miss fails. `baselines/memory-shape-loadtest.json`: local

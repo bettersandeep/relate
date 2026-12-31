@@ -6,29 +6,35 @@
 //! so it is isolated, not replaced by a counting-allocator proxy.
 //!
 //! NIGHTLY ONLY (`#[ignore]`, run by the `open-peak-rss` lane of
-//! `background-cadences.yml` with `-- --ignored`): the peak is not
-//! reproducible run to run, so it cannot gate a PR (no flaky gates). The
-//! mimalloc default purge delay is wall-clock, and the four test threads and
-//! four load threads interleave differently each run. Measured peak/held
-//! ratios against the 2.0 bound (held bytes identical, 227,213,088): macOS
-//! plain 1.573..1.756, nextest 1.653..1.773; Linux arm64 plain 1.714..1.888,
-//! nextest 1.628..1.822. mimalloc's own `mi_process_info` peak commit is not
-//! reproducible either: 387.5..405.0 MB with 4+4 threads, 286.3..336.2 MB
-//! with 1+1. The bound is deliberately not widened. The allocator-independent
-//! open budget stays per PR in `integration/open_peak_rss.rs`.
+//! `background-cadences.yml` with `-- --ignored`): a process-wide RSS reading
+//! is not a per-PR check. The allocator-independent open budget stays per PR
+//! in `integration/open_peak_rss.rs`.
 //!
-//! Multi-store open peak RSS gate (ADR-0664): many stores opened and closed
-//! on four threads under the default mimalloc allocator keep the process
-//! high-water RSS within twice the steady-state memory they hold.
+//! Multi-store open peak RSS gate (ADR-0664, ADR-1088): many stores opened and
+//! closed on four threads under the mimalloc allocator keep the process
+//! high-water RSS within `BOUND` times the steady-state memory they hold.
 //!
-//! The test installs mimalloc with its default settings to reproduce a host
-//! that embeds mimalloc as its global allocator (Relate's release binaries do
-//! not bundle it), because the system allocator hides the open's transient
-//! memory behind its own retention. Churning opens while the other
-//! stores stay held open is the shape of a host that re-opens tenant stores
-//! while the rest stay resident.
+//! Under mimalloc's default purge delay (10 ms, wall clock) the peak is a race
+//! between the allocator returning freed pages and the next open reusing
+//! them, so it is not reproducible (1.67..2.08x on Linux x86_64 CI), and the
+//! gate cannot judge it. The test therefore re-executes itself twice, each
+//! child a fresh process with its own high-water mark:
+//!
+//! - **pinned** (`MIMALLOC_PURGE_DELAY=0`): the gate. The child asserts the
+//!   variable really is `0`, so the pin cannot silently drop. On Linux x86_64
+//!   the ratio is held to `BOUND` (1.6); every other host is judged at the
+//!   unchanged `OTHER_HOST_BOUND` (2.0).
+//! - **default** (variable removed): report only. It prints its ratio and
+//!   never fails on it, so the host exposure stays visible.
+//!
+//! The test installs mimalloc to reproduce a host that embeds mimalloc as its
+//! global allocator (Relate's release binaries do not bundle it), because the
+//! system allocator hides the open's transient memory behind its own
+//! retention. Churning opens while the other stores stay held open is the
+//! shape of a host that re-opens tenant stores while the rest stay resident.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 
 use relate::test_opts::writable;
@@ -40,8 +46,109 @@ use relate_test_support::{copy_dir_all, uri};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Where the 2.0 bound was measured (the module docs carry the runs).
-const CALIBRATION: &str = "Linux arm64 1.71..1.89x, macOS arm64 1.57..1.78x";
+/// The pinned run's bound on peak RSS over the held state (ADR-1088). It only
+/// goes down: never raise it to pass.
+const CI_BOUND: f64 = 1.6;
+/// The bound on every other host, unchanged from before the pin (ADR-1088):
+/// macOS arm64 pinned runs read 1.57..1.82x, under it.
+const OTHER_HOST_BOUND: f64 = 2.0;
+/// The bound judged here: 1.6 on Linux x86_64 (the CI host the pinned runs
+/// were measured on), 2.0 elsewhere. Neither is ever raised.
+const BOUND: f64 = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    CI_BOUND
+} else {
+    OTHER_HOST_BOUND
+};
+/// Where the bound was measured (the ADR carries the runs).
+const CALIBRATION: &str = "Linux x86_64 CI under purge delay 0: 1.32..1.43x, bound 1.6; other hosts keep 2.0 (macOS arm64 pinned 1.57..1.82x), ADR-1088";
+/// The mimalloc purge-delay variable the pinned child runs under.
+const PURGE_DELAY_ENV: &str = "MIMALLOC_PURGE_DELAY";
+/// Set by the parent on each child; absent in the parent.
+const MODE_ENV: &str = "RELATE_RSS_CHURN_MODE";
+const TEST_NAME: &str = "concurrent_open_churn_keeps_peak_rss_within_the_held_state_bound";
+
+/// Which of the two re-executed runs this process is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Purge delay pinned to 0: the ratio is held to `BOUND`.
+    Pinned,
+    /// mimalloc's default purge delay: the ratio is reported, never judged.
+    Default,
+}
+
+impl Mode {
+    const ALL: [Mode; 2] = [Mode::Pinned, Mode::Default];
+
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Pinned => "pinned",
+            Mode::Default => "default",
+        }
+    }
+
+    /// The purge delay this mode runs under; `None` is mimalloc's default.
+    /// The one spelling of the policy: the parent sets the child's
+    /// environment from it and the child asserts against it.
+    fn purge_delay(self) -> Option<&'static str> {
+        match self {
+            Mode::Pinned => Some("0"),
+            Mode::Default => None,
+        }
+    }
+
+    fn from_env() -> Option<Mode> {
+        let value = match std::env::var(MODE_ENV) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return None,
+            Err(std::env::VarError::NotUnicode(raw)) => {
+                panic!("{MODE_ENV} is not valid Unicode: {raw:?}")
+            }
+        };
+        let mode = Mode::ALL.into_iter().find(|mode| mode.name() == value);
+        Some(mode.unwrap_or_else(|| panic!("{MODE_ENV}={value:?} names no mode")))
+    }
+}
+
+/// Run this test binary again as a child in `mode`, in a fresh process so its
+/// high-water mark is its own, and `Err` unless the child passed and reported.
+fn run_child(mode: Mode) -> Result<(), String> {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            TEST_NAME,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(MODE_ENV, mode.name());
+    match mode.purge_delay() {
+        Some(delay) => command.env(PURGE_DELAY_ENV, delay),
+        None => command.env_remove(PURGE_DELAY_ENV),
+    };
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprintln!("{stdout}{stderr}");
+    if !output.status.success() {
+        return Err(format!(
+            "the {} child run failed: {}",
+            mode.name(),
+            output.status
+        ));
+    }
+    // `--exact` with a stale name runs no test and exits 0: demand proof that
+    // the child ran its one test and measured.
+    if !(stdout.contains("1 passed")
+        && stderr.contains(&format!("mode={} peak_rss_bytes=", mode.name())))
+    {
+        return Err(format!(
+            "the {} child did not run and report its measurement (a stale TEST_NAME?)",
+            mode.name()
+        ));
+    }
+    Ok(())
+}
 
 const STORES: usize = 12;
 const THREADS: usize = 4;
@@ -101,12 +208,29 @@ fn check(db: &Database) -> u64 {
 }
 
 #[test]
-#[ignore = "nightly only: process peak RSS is not reproducible run to run; see the module docs"]
-fn concurrent_open_churn_keeps_peak_rss_within_twice_the_held_state() {
-    assert_ne!(
-        std::env::var("MIMALLOC_PURGE_DELAY").as_deref(),
-        Ok("0"),
-        "the gate measures mimalloc's default purge delay"
+#[ignore = "nightly only: a process-wide RSS reading; see the module docs"]
+fn concurrent_open_churn_keeps_peak_rss_within_the_held_state_bound() {
+    match Mode::from_env() {
+        None => {
+            // Both children report before a red one fails the test.
+            let failures: Vec<String> = Mode::ALL
+                .into_iter()
+                .filter_map(|mode| run_child(mode).err())
+                .collect();
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+        Some(mode) => churn(mode),
+    }
+}
+
+fn churn(mode: Mode) {
+    let found = std::env::var(PURGE_DELAY_ENV).ok();
+    assert_eq!(
+        found.as_deref(),
+        mode.purge_delay(),
+        "the {} run must run with {PURGE_DELAY_ENV} = {:?}: the pin dropped",
+        mode.name(),
+        mode.purge_delay()
     );
     let root = tempfile::tempdir().unwrap();
     let template = root.path().join("template");
@@ -153,10 +277,19 @@ fn concurrent_open_churn_keeps_peak_rss_within_twice_the_held_state() {
 
     let peak = process_peak_rss_bytes().expect("no process RSS sampler on this platform");
     eprintln!(
-        "peak_rss_bytes={peak} held_steady_state_bytes={held} ratio={:.3}",
+        "mode={} peak_rss_bytes={peak} held_steady_state_bytes={held} ratio={:.3}",
+        mode.name(),
         peak as f64 / held as f64
     );
-    if let Err(message) = peak_rss_verdict(peak, held, 2.0, CALIBRATION) {
-        panic!("{message}");
+    if mode == Mode::Default {
+        return;
+    }
+    if let Err(message) = peak_rss_verdict(peak, held, BOUND, CALIBRATION) {
+        panic!(
+            "{message}\nRule: the pinned open-churn run keeps peak RSS within {BOUND}x the held state \
+             (ADR-1088). Fix: find what the open or close path retains; the pinned run varies little \
+             (0.10x over ten runs), so ignore the 'rerun once' advice above: a red here is a real change. Escalation: never raise the bound and never drop \
+             the purge-delay pin: take it to the human driver."
+        );
     }
 }

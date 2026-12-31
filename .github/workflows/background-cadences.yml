@@ -487,13 +487,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: RELATE_FULL_DATA=1 cargo test --release -p relate-datasets --test identity -- --ignored
 
-  # The ADR-0664 multi-store open churn RSS gate. It asserts the process
-  # high-water RSS against 2x the held state under mimalloc's default purge
-  # delay; that peak is not reproducible run to run (wall-clock purge timing
-  # and thread interleaving), so it is `#[ignore]`d in the per-PR lanes and
-  # runs here, where a red run files a ticket instead of blocking a PR. The
-  # allocator-independent open budget (`open_peak_transient_bytes`) stays a
-  # per-PR test in the shared integration binary. The bound is not widened.
+  # The ADR-0664 multi-store open churn RSS gate (ADR-1088). The test re-executes
+  # itself: a child pinned to mimalloc's purge delay 0 holds the process
+  # high-water RSS to 1.6x the held state, and a child at the default delay
+  # only reports its ratio (the default peak is a wall-clock purge race, not
+  # reproducible). It is `#[ignore]`d in the per-PR lanes and runs here, where
+  # a red run files a ticket instead of blocking a PR. The allocator-independent
+  # open budget (`open_peak_transient_bytes`) stays a per-PR test in the shared
+  # integration binary. The bound is never raised.
   open-peak-rss:
     name: Open churn peak RSS (ADR-0664)
     if: (github.event_name == 'workflow_dispatch' && (inputs.only == '' || inputs.only == 'open-peak-rss')) || github.event.schedule == '30 3 * * *'
