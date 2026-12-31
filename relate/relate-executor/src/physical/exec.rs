@@ -123,10 +123,10 @@ pub(crate) fn execute_physical_read(
     }
 }
 
-fn emit_rows(
+pub(super) fn emit_rows(
     op: &PhysicalOp,
     view: &ExecGraph<'_>,
-    walks: &OpenedWalks,
+    walks: &OpenedWalks<'_>,
     params: &BTreeMap<String, Value>,
     on_row: &mut dyn FnMut(Vec<Value>) -> Result<BatchFlow>,
     matched_rows: &mut u64,
@@ -191,23 +191,119 @@ fn emit_rows(
             };
             emit_rows(input, view, walks, params, &mut on_inner, matched_rows)
         }
+        PhysicalOp::Aggregate {
+            input,
+            aggs,
+            slot_count,
+        } => super::exec_agg::exec_aggregate(
+            input,
+            aggs,
+            *slot_count,
+            view,
+            walks,
+            params,
+            on_row,
+            matched_rows,
+        ),
+        PhysicalOp::IndexFolds {
+            label,
+            key,
+            folds,
+            window,
+        } => super::exec_agg::exec_index_folds(
+            label,
+            key,
+            folds,
+            window.as_deref(),
+            view,
+            walks,
+            params,
+            on_row,
+            matched_rows,
+        ),
+        PhysicalOp::IndexGroupCount {
+            label,
+            key,
+            count_at,
+            order,
+            skip,
+            limit,
+        } => super::exec_agg::exec_index_group_count(
+            label,
+            key,
+            *count_at,
+            order,
+            skip,
+            limit.as_ref(),
+            view,
+            walks,
+            params,
+            on_row,
+            matched_rows,
+        ),
+        PhysicalOp::GroupCount {
+            input,
+            slot,
+            key,
+            count_at,
+            order,
+            skip,
+            limit,
+        } => super::exec_agg::exec_group_count(
+            input,
+            *slot,
+            key,
+            *count_at,
+            order,
+            skip,
+            limit.as_ref(),
+            view,
+            walks,
+            params,
+            on_row,
+            matched_rows,
+        ),
         _ => Err(Error::internal(
             "physical execution expects root operator producing rows",
         )),
     }
 }
 
-fn emit_slots(
+pub(super) fn emit_slots(
     op: &PhysicalOp,
     view: &ExecGraph<'_>,
-    walks: &OpenedWalks,
+    walks: &OpenedWalks<'_>,
     params: &BTreeMap<String, Value>,
     frame: &mut [SlotValue],
     on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
 ) -> Result<BatchFlow> {
     match op {
-        PhysicalOp::NodeScan { label, out_slot } => {
-            scan_nodes(view, label.as_deref(), *out_slot, frame, on_slot)
+        PhysicalOp::NodeScan {
+            label,
+            direction,
+            out_slot,
+        } => scan_nodes(
+            view,
+            label.as_deref(),
+            *direction,
+            *out_slot,
+            frame,
+            on_slot,
+        ),
+        PhysicalOp::SlotLimit { input, limit } => {
+            if *limit == 0 {
+                return Ok(BatchFlow::Stop);
+            }
+            let mut seen = 0usize;
+            let mut on_inner = |f: &[SlotValue]| -> Result<BatchFlow> {
+                seen += 1;
+                let flow = on_slot(f)?;
+                if seen >= *limit {
+                    return Ok(BatchFlow::Stop);
+                }
+                Ok(flow)
+            };
+            emit_slots(input, view, walks, params, frame, &mut on_inner)
         }
         PhysicalOp::NodeIndexSeek {
             label,
@@ -464,6 +560,7 @@ fn ordered_index_scan(
 fn scan_nodes(
     view: &ExecGraph<'_>,
     label: Option<&str>,
+    direction: crate::graph::Extremum,
     out_slot: u16,
     frame: &mut [SlotValue],
     on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
@@ -486,18 +583,33 @@ fn scan_nodes(
             BatchFlow::Stop => ControlFlow::Break(()),
         })
     };
-    match label {
-        Some(lbl) => {
+    match (label, direction) {
+        (Some(lbl), dir) => {
             let lid = view.base().label_id(lbl);
             let range = crate::graph::LabelIdRange {
                 min: None,
                 max: None,
-                direction: crate::graph::Extremum::Min,
+                direction: dir,
             };
             view.for_each_label_chunk_in_bounds(lid, lbl, range, BATCH_ROWS, &mut emit_chunk)?;
         }
-        None => {
+        (None, crate::graph::Extremum::Min) => {
             view.for_each_node_chunk(BATCH_ROWS, &mut emit_chunk)?;
+        }
+        (None, crate::graph::Extremum::Max) => {
+            let mut walk = crate::exec::ordered_source::NodeIdWalk::new(
+                view.base().node_scan_span(),
+                None,
+                crate::graph::Extremum::Max,
+            );
+            while let Some(chunk) = walk.next_chunk(view)? {
+                for id in chunk {
+                    frame[out_slot as usize] = SlotValue::Node(id);
+                    if matches!(on_slot(frame)?, BatchFlow::Stop) {
+                        return Ok(BatchFlow::Stop);
+                    }
+                }
+            }
         }
     }
     Ok(flow)

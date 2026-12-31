@@ -316,7 +316,7 @@ impl RangeWindow {
     /// bounds `(var, key)` against an `Int` or `String` literal/parameter via
     /// `<`, `<=`, `>`, `>=`, or `=`. Returns `None` if any conjunct is outside
     /// that vocabulary or if lower and upper bounds mix value families.
-    pub(super) fn from_conjuncts(
+    pub(crate) fn from_conjuncts(
         var: &SmallName,
         key: &SmallName,
         conjuncts: &[&Expr],

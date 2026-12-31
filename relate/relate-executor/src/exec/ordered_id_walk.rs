@@ -306,7 +306,7 @@ impl NodeIdWalk {
         Self { mode, direction }
     }
 
-    pub(super) fn next_chunk(&mut self, graph: &ExecGraph<'_>) -> Result<Option<Vec<NodeId>>> {
+    pub(crate) fn next_chunk(&mut self, graph: &ExecGraph<'_>) -> Result<Option<Vec<NodeId>>> {
         let direction = self.direction;
         let descending = is_descending(direction);
         match &mut self.mode {

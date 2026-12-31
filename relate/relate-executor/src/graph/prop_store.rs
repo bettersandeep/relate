@@ -158,7 +158,7 @@ impl Drop for BatchViews<'_, '_> {
 /// `min`/`max`/`count` asks and [`PropStore::folds`]'s wire, spelled once
 /// (the ladder's items and the store's answer share it; the extremum
 /// direction is `Extremum`'s, not a third vocabulary).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum PropFold {
     Count,
     Min,

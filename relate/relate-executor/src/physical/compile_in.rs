@@ -117,6 +117,7 @@ pub(super) fn unordered_in_sources(
     let fallback_residuals = CompiledResiduals::compile(var, entries, conjuncts, true)?;
     let fallback = fallback_residuals.apply(PhysicalOp::NodeScan {
         label: Some(label.into()),
+        direction: Extremum::Min,
         out_slot: 0,
     });
     let preferred = build_in_seek_arm(InSeekSpec {

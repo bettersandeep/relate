@@ -116,12 +116,7 @@ fn compile_case_b(
     else {
         return None;
     };
-    if *distinct
-        || group_by.is_explicit()
-        || order.len() > 1
-        || items.is_empty()
-        || patterns.len() != 1
-    {
+    if *distinct || group_by.is_explicit() || items.is_empty() || patterns.len() != 1 {
         return None;
     }
     let pat = &patterns[0];
@@ -151,9 +146,6 @@ fn compile_case_b(
         .map(|l| l.0.to_string().into_boxed_str());
     let node_var = node.variable.as_ref();
 
-    let ordered = order.first();
-    let (skip_cnt, limit_cnt) =
-        parse_page_bounds(skip.as_ref(), limit.as_ref(), ordered.is_some())?;
     let PatternProps {
         mut entries,
         params: pattern_prop_params,
@@ -167,6 +159,30 @@ fn compile_case_b(
     if let Some(w) = match_where {
         collect_conjuncts(w, &mut where_conjuncts);
     }
+
+    if items.iter().any(|it| crate::eval::is_agg_expr(&it.expr)) {
+        return super::compile_agg::compile_agg_plan(
+            super::compile_agg::AggShape {
+                node,
+                label: label_box.as_deref(),
+                entries,
+                conjuncts: where_conjuncts,
+                items,
+                order,
+                skip: skip.as_ref(),
+                limit: limit.as_ref(),
+                pattern_prop_params,
+            },
+            schema,
+        );
+    }
+
+    if order.len() > 1 {
+        return None;
+    }
+    let ordered = order.first();
+    let (skip_cnt, limit_cnt) =
+        parse_page_bounds(skip.as_ref(), limit.as_ref(), ordered.is_some())?;
 
     if let Some(order_item) = ordered {
         let (columns, phys_items) = compile_node_projections(items, node_var)?;
@@ -237,6 +253,7 @@ fn compile_case_b(
     } else {
         PhysicalOp::NodeScan {
             label: label_box,
+            direction: crate::graph::Extremum::Min,
             out_slot: 0,
         }
     };

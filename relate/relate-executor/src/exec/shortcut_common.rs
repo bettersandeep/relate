@@ -242,7 +242,7 @@ pub(crate) fn count_distinct_identity_of(expr: &Expr) -> Option<Count<'_>> {
 /// `count(*)`, or `count(var)` over the pattern's own node (bound on every
 /// row, so equal to `count(*)`) — the grouped recognizers' count arm,
 /// derived from the one [`count_of`] grammar.
-pub(super) fn is_node_count(expr: &Expr, var: &SmallName) -> bool {
+pub(crate) fn is_node_count(expr: &Expr, var: &SmallName) -> bool {
     is_pattern_count(expr, Some(var))
 }
 
@@ -337,12 +337,12 @@ pub(super) fn finish_grouped_rows(
 /// charged as entries land), specialized to a bare count fold: one
 /// first-seen key payload and a summed count per group. One container,
 /// not a position map beside a vector.
-pub(super) struct CountedGroups {
+pub(crate) struct CountedGroups {
     table: IndexMap<Vec<GroupKey>, (Vec<Value>, u64)>,
 }
 
 impl CountedGroups {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         CountedGroups {
             table: IndexMap::new(),
         }
@@ -367,7 +367,7 @@ impl CountedGroups {
     /// node: merges on the identity derived from the value directly, and
     /// only a new group materializes the payload — the value clones once
     /// per distinct group, never once per posting.
-    pub(super) fn add_one(
+    pub(crate) fn add_one(
         &mut self,
         graph: &ExecGraph<'_>,
         retained: &mut RetainedTotal,
@@ -441,10 +441,15 @@ impl CountedGroups {
         Ok(rows)
     }
 
+    /// The groups in first-seen order as raw value rows `(keys, count)`.
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (Vec<Value>, u64)> {
+        self.table.into_values()
+    }
+
     /// The summed count across every group — the members the fold has
     /// counted so far, under the same overflow invariant a group's own
     /// sum states.
-    pub(super) fn total_count(&self) -> u64 {
+    pub(crate) fn total_count(&self) -> u64 {
         self.table.values().fold(0u64, |total, (_, n)| {
             total
                 .checked_add(*n)

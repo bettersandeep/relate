@@ -95,6 +95,7 @@ pub(super) fn compile_ordered_root(
         input: Box::new(PhysicalOp::TopK {
             input: Box::new(residual.apply(PhysicalOp::NodeScan {
                 label: label_box,
+                direction: Extremum::Min,
                 out_slot: 0,
             })),
             slot: 0,
@@ -142,6 +143,7 @@ pub(super) fn compile_ordered_root(
         let null_arm = residual.apply(PhysicalOp::Filter {
             input: Box::new(PhysicalOp::NodeScan {
                 label: Some(lbl.into()),
+                direction: Extremum::Min,
                 out_slot: 0,
             }),
             slot: 0,

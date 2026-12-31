@@ -82,12 +82,17 @@ pub(super) fn any_op(op: &PhysicalOp, pred: &impl Fn(&PhysicalOp) -> bool) -> bo
         | PhysicalOp::NodeIndexSeek { .. }
         | PhysicalOp::NodeIndexMultiSeek { .. }
         | PhysicalOp::OrderedIndexScan { .. }
+        | PhysicalOp::IndexFolds { .. }
+        | PhysicalOp::IndexGroupCount { .. }
         | PhysicalOp::ConstantProject { .. } => false,
         PhysicalOp::Filter { input, .. }
         | PhysicalOp::FilterExpr { input, .. }
         | PhysicalOp::Project { input, .. }
         | PhysicalOp::Limit { input, .. }
-        | PhysicalOp::TopK { input, .. } => any_op(input, pred),
+        | PhysicalOp::SlotLimit { input, .. }
+        | PhysicalOp::TopK { input, .. }
+        | PhysicalOp::Aggregate { input, .. }
+        | PhysicalOp::GroupCount { input, .. } => any_op(input, pred),
         PhysicalOp::Concat { arms } => arms.iter().any(|a| any_op(a, pred)),
         PhysicalOp::ChooseAccess {
             preferred,

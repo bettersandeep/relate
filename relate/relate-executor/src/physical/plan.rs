@@ -286,6 +286,23 @@ impl LookupList {
     }
 }
 
+/// An ungrouped physical aggregate item (ADR-0499 O(1) memory, ADR-1083 S6).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PhysicalAgg {
+    Count(PhysicalExpr),
+    Min(PhysicalExpr),
+    Max(PhysicalExpr),
+}
+
+impl PhysicalAgg {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Count(e) | Self::Min(e) | Self::Max(e) => e.estimated_bytes(),
+            }
+    }
+}
+
 /// Open-time posting-count budget for [`PhysicalOp::NodeIndexMultiSeek`]
 /// (ADR-1083 S4). Stored directly on the seek operator and evaluated once in
 /// [`PhysicalOp::open_arm`] under [`PhysicalOp::ChooseAccess`] so the seek
@@ -363,6 +380,13 @@ impl MultiSeekBudget {
     }
 }
 
+/// One output-column sort key for grouped counts (`IndexGroupCount` / `GroupCount`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GroupOrderCol {
+    pub(crate) col_idx: usize,
+    pub(crate) ascending: bool,
+}
+
 /// Composable physical execution operators over fixed integer slot frames.
 #[derive(Debug)]
 pub(crate) enum PhysicalOp {
@@ -388,9 +412,16 @@ pub(crate) enum PhysicalOp {
         budget: MultiSeekBudget,
         out_slot: u16,
     },
+    /// ID-ordered node scan: forward (`Extremum::Min`) or reverse (`Extremum::Max`).
     NodeScan {
         label: Option<Box<str>>,
+        direction: crate::graph::Extremum,
         out_slot: u16,
+    },
+    /// Stops its slot-producing input after `limit` emitted frames.
+    SlotLimit {
+        input: Box<PhysicalOp>,
+        limit: usize,
     },
     Filter {
         input: Box<PhysicalOp>,
@@ -445,10 +476,46 @@ pub(crate) enum PhysicalOp {
     },
     /// Open-time access choice (ADR-1083 §1): tries `preferred` at open time
     /// borrowing the cached plan (zero cloning); if ineligible, executes
-    /// `fallback` (scan + `TopK`).
+    /// `fallback` (scan + `TopK` / `Aggregate` / `GroupCount`).
     ChooseAccess {
         preferred: Box<PhysicalOp>,
         fallback: Box<PhysicalOp>,
+    },
+    /// Streaming ungrouped aggregate over a slot-producing input (ADR-0499,
+    /// ADR-1083 S6). Emits exactly one row.
+    Aggregate {
+        input: Box<PhysicalOp>,
+        aggs: Box<[PhysicalAgg]>,
+        slot_count: u16,
+    },
+    /// Index/columnar-backed ungrouped property folds (`min`/`max`/`count`)
+    /// over one `(label, key)` (ADR-1083 S6), with optional pure range window.
+    IndexFolds {
+        label: Box<str>,
+        key: Box<str>,
+        folds: Box<[crate::graph::PropFold]>,
+        window: Option<Box<OrderedWindow>>,
+    },
+    /// Index/columnar-backed grouped property count with O(1) null-group count
+    /// in the committed-state window (ADR-0589, ADR-1083 §4 S6).
+    IndexGroupCount {
+        label: Box<str>,
+        key: Box<str>,
+        count_at: usize,
+        order: Box<[GroupOrderCol]>,
+        skip: PageBound,
+        limit: Option<PageBound>,
+    },
+    /// General scan-based grouped property count over a slot-producing input
+    /// (fallback for `IndexGroupCount` and `USING SCAN`).
+    GroupCount {
+        input: Box<PhysicalOp>,
+        slot: u16,
+        key: NamedToken<PropKeyId>,
+        count_at: usize,
+        order: Box<[GroupOrderCol]>,
+        skip: PageBound,
+        limit: Option<PageBound>,
     },
 }
 
@@ -557,7 +624,32 @@ impl PhysicalOp {
             | Self::FilterExpr { input, .. }
             | Self::Project { input, .. }
             | Self::Limit { input, .. }
-            | Self::TopK { input, .. } => input.open_arm(view, params, walks),
+            | Self::SlotLimit { input, .. }
+            | Self::TopK { input, .. }
+            | Self::Aggregate { input, .. }
+            | Self::GroupCount { input, .. } => input.open_arm(view, params, walks),
+            Self::IndexFolds { window, .. } => {
+                if view.has_property_defaults() || !view.sees_exact_base_stats() {
+                    return false;
+                }
+                if let Some(w) = window.as_deref() {
+                    let refs: Vec<&relate_ir::Expr> = w.conjuncts.iter().collect();
+                    if crate::exec::pushdown::RangeWindow::from_conjuncts(
+                        &w.var,
+                        &w.key_name,
+                        &refs,
+                        params,
+                    )
+                    .is_none()
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::IndexGroupCount { .. } => {
+                !view.has_property_defaults() && view.sees_exact_base_stats()
+            }
             Self::Concat { arms } => arms.iter().all(|arm| arm.open_arm(view, params, walks)),
             Self::NodeIndexMultiSeek {
                 label,
@@ -579,13 +671,14 @@ impl PhysicalOp {
         view: &ExecGraph<'_>,
         params: &BTreeMap<String, Value>,
     ) -> Option<OpenedWalks<'a>> {
-        self.open_resolved(view, params, false)
+        self.open_resolved(view, params, None, false)
     }
 
     fn open_resolved<'a>(
         &'a self,
         view: &ExecGraph<'_>,
         params: &BTreeMap<String, Value>,
+        fallback_arm: Option<&'a Self>,
         _used_fallback: bool,
     ) -> Option<OpenedWalks<'a>> {
         match self {
@@ -593,13 +686,14 @@ impl PhysicalOp {
                 preferred,
                 fallback,
             } => preferred
-                .open_resolved(view, params, _used_fallback)
-                .or_else(|| fallback.open_resolved(view, params, true)),
+                .open_resolved(view, params, Some(fallback), _used_fallback)
+                .or_else(|| fallback.open_resolved(view, params, fallback_arm, true)),
             _ => {
                 let mut walks = Vec::new();
                 self.open_arm(view, params, &mut walks)
                     .then(|| OpenedWalks {
                         root: self,
+                        fallback: fallback_arm,
                         walks: RefCell::new(walks),
                         #[cfg(test)]
                         used_fallback: _used_fallback,
@@ -677,14 +771,60 @@ impl PhysicalOp {
                     preferred,
                     fallback,
                 } => preferred.estimated_bytes() + fallback.estimated_bytes(),
+                Self::SlotLimit { input, .. } => input.estimated_bytes(),
+                Self::Aggregate { input, aggs, .. } => {
+                    input.estimated_bytes()
+                        + aggs.iter().map(PhysicalAgg::estimated_bytes).sum::<usize>()
+                }
+                Self::IndexFolds {
+                    label,
+                    key,
+                    folds,
+                    window,
+                } => {
+                    label.len()
+                        + key.len()
+                        + folds.len() * std::mem::size_of::<crate::graph::PropFold>()
+                        + window.as_deref().map_or(0, OrderedWindow::estimated_bytes)
+                }
+                Self::IndexGroupCount {
+                    label,
+                    key,
+                    order,
+                    skip,
+                    limit,
+                    ..
+                } => {
+                    label.len()
+                        + key.len()
+                        + order.len() * std::mem::size_of::<GroupOrderCol>()
+                        + skip.estimated_bytes()
+                        + limit.as_ref().map_or(0, PageBound::estimated_bytes)
+                }
+                Self::GroupCount {
+                    input,
+                    key,
+                    order,
+                    skip,
+                    limit,
+                    ..
+                } => {
+                    input.estimated_bytes()
+                        + key.0.with_str(str::len)
+                        + order.len() * std::mem::size_of::<GroupOrderCol>()
+                        + skip.estimated_bytes()
+                        + limit.as_ref().map_or(0, PageBound::estimated_bytes)
+                }
             }
     }
 }
 
-/// The open-time state for a [`PhysicalPlan`]: the selected root operator plus
-/// its opened ordered walks (zero plan cloning).
+/// The open-time state for a [`PhysicalPlan`]: the selected root operator, its
+/// optional fallback (when `ChooseAccess` picked `preferred`), and its opened
+/// ordered walks (zero plan cloning).
 pub(crate) struct OpenedWalks<'a> {
     root: &'a PhysicalOp,
+    fallback: Option<&'a PhysicalOp>,
     walks: RefCell<Vec<Option<OrderedPostedWalk>>>,
     #[cfg(test)]
     used_fallback: bool,
@@ -693,6 +833,10 @@ pub(crate) struct OpenedWalks<'a> {
 impl<'a> OpenedWalks<'a> {
     pub(crate) fn root(&self) -> &'a PhysicalOp {
         self.root
+    }
+
+    pub(crate) fn fallback(&self) -> Option<&'a PhysicalOp> {
+        self.fallback
     }
 
     pub(crate) fn take(&self, walk: u16) -> Option<OrderedPostedWalk> {

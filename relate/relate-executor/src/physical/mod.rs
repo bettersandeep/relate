@@ -1,14 +1,18 @@
 //! Opt-in cached physical execution plan (ADR-0914).
 
 mod compile;
+mod compile_agg;
 mod compile_in;
 mod compile_ordered;
 mod exec;
+mod exec_agg;
 mod plan;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_agg;
 #[cfg(test)]
 mod tests_multiseek;
 #[cfg(test)]

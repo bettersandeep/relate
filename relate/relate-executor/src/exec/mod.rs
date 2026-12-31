@@ -951,7 +951,7 @@ mod seek_readiness_tests;
 mod seek_union_limit_tests;
 #[cfg(test)]
 mod set_labels_function_tests;
-mod shortcut_common;
+pub(crate) mod shortcut_common;
 #[cfg(test)]
 mod shortest_expression_tests;
 #[cfg(test)]
