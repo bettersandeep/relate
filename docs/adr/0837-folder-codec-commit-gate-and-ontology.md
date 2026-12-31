@@ -153,3 +153,7 @@ no ontology parser.
   session-cache references for `check` and `encode`, and includes bounded
   drifted file paths with WAL-aware recovery guidance in external-edit
   refusals.
+- [ADR-1090](./1090-markdown-commit-gate-refuses-names-the-checkpoint-cannot-write.md)
+  has the markdown codec's check refuse a name the checkpoint cannot write,
+  by the checkpoint's own derivation, and passes it the recorded key
+  properties in process, leaving the `relate-codec/1` wire unchanged.
