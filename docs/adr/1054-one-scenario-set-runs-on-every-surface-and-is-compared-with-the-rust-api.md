@@ -105,3 +105,6 @@ Option 2.
 - [ADR-1056](./1056-result-counters-and-notifications-join-the-cross-surface-parity-outcome.md)
   is the extension this ADR names as deferred: the 11 result counters and the
   ordered notification codes join the compared outcome.
+- [ADR-1089](./1089-cross-surface-parity-carries-doc-cited-and-oracle-observed-expectations.md)
+  lets the parity kit carry committed, doc-cited or Neo4j-observed
+  expectations beside the Rust-API reference, and adds Bolt as a surface.
