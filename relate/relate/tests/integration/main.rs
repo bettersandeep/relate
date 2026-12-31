@@ -223,6 +223,7 @@ mod markdown_admission_e2e;
 mod markdown_exclude_e2e;
 mod markdown_legacy_vault;
 mod markdown_vault_e2e;
+mod markdown_vault_string_hazards;
 mod markdown_vault_unbootstrapped_readonly;
 mod match_mode_bindings;
 mod match_shape_validation;

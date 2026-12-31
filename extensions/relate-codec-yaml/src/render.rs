@@ -5,7 +5,7 @@
 //! string that would read back as one of them is quoted.
 
 use relate_markdown::yaml_scalar::{
-    double_quoted, is_plain_safe, resolve_plain, Context, Forms, Plain,
+    double_quoted, is_plain_safe, needs_escape_in_block, resolve_plain, Context, Forms, Plain,
 };
 use relate_model::folder_codec::CodecError;
 use relate_model::CypherValue;
@@ -78,11 +78,10 @@ fn non_string(value: &CypherValue, syntax: Syntax) -> Result<String, CodecError>
     }
 }
 
-/// Whether a quoted or block scalar can hold `s` as written: no control
-/// character but line breaks and tabs.
+/// Whether a quoted or block scalar can hold `s` as written: no
+/// character the one escape set names but line breaks and tabs.
 fn printable(s: &str) -> bool {
-    s.chars()
-        .all(|c| c == '\t' || c == '\n' || !c.is_ascii_control())
+    !s.chars().any(needs_escape_in_block)
 }
 
 fn block(s: &str, header: &str, indent: usize) -> Option<String> {

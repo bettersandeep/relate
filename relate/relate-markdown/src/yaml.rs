@@ -562,18 +562,16 @@ fn block_scalar(text: &str) -> Option<String> {
         return None;
     }
     // Every character the double-quoted form would escape disqualifies
-    // the literal block: each C0-or-DEL control except the interior
+    // the literal block: each C0-or-DEL control and the byte order mark
+    // (U+FEFF, which only an escape can carry) except the interior
     // \n/\t. That set includes the \r the line checks below cannot see
     // (`str::lines` splits on \n) — YAML's CR/CRLF→LF normalization
     // would silently rewrite a `|-` block on reload, a lossy round-trip
     // the double-quoted \r escape preserves instead — and the other
     // controls, which the quoted form escapes as \uXXXX. Both gates
-    // consult the one control set (`char::is_ascii_control`), so they
-    // cannot drift apart.
-    if text
-        .chars()
-        .any(|ch| ch.is_ascii_control() && !matches!(ch, '\n' | '\t'))
-    {
+    // consult the one escape set (`yaml_scalar::needs_escape_in_block`),
+    // so they cannot drift apart.
+    if text.chars().any(yaml_scalar::needs_escape_in_block) {
         return None;
     }
     for line in text.lines() {

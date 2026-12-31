@@ -5,6 +5,20 @@ use super::{edit, entry, items, set, str};
 use crate::{inline, parse, Context, Edits, Syntax};
 
 #[test]
+fn a_byte_order_mark_is_rendered_as_an_escape_in_both_syntaxes() {
+    assert_eq!(
+        inline(&str("a\u{feff}b"), Context::Flow, Syntax::Json).unwrap(),
+        r#""a\ufeffb""#
+    );
+    // The plain YAML form must not hold the mark raw either: the reader
+    // refuses a byte order mark inside a document.
+    assert_eq!(
+        inline(&str("a\u{feff}b"), Context::Flow, Syntax::Yaml).unwrap(),
+        r#""a\ufeffb""#
+    );
+}
+
+#[test]
 fn json_renders_strings_double_quoted() {
     assert_eq!(
         inline(&str("plain"), Context::Flow, Syntax::Json).unwrap(),

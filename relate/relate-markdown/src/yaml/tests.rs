@@ -268,3 +268,62 @@ fn float_literal_outside_f64_is_refused_but_inf_nan_words_stay_strings() {
         json!({"a": "inf", "b": "NaN"})
     );
 }
+
+/// Every character a string can hold survives emit-then-parse as a
+/// value and as a key (the byte order mark was the one the reader
+/// refused when written raw). The sweep covers every code point below
+/// U+0300 (controls, Latin, the C1 block) plus the named hazards above them; the full Unicode range was
+/// swept once when the escape set was drawn.
+#[test]
+fn every_char_round_trips_as_a_value_and_as_a_key() {
+    let hazards = [
+        0x085, 0x0A0, 0x2028, 0x2029, 0x200B, 0x200D, 0x202E, 0xFEFE, 0xFEFF, 0xFFFD, 0xFFFE,
+        0xFFFF, 0x1F600, 0x10FFFF,
+    ];
+    for cp in (0u32..0x300).chain(hazards) {
+        let Some(c) = char::from_u32(cp) else {
+            continue;
+        };
+        for text in [
+            c.to_string(),
+            format!("a{c}b"),
+            format!("{c}a"),
+            format!("a{c}"),
+            format!("{}{c}{}", "x".repeat(70), "y".repeat(70)),
+        ] {
+            let out = emit_yaml_entries(vec![
+                (text.clone(), json!(text.clone())),
+                ("k0".to_string(), json!(text.clone())),
+            ]);
+            let parsed = parse_yaml_value(&out)
+                .unwrap_or_else(|e| panic!("U+{cp:04X} in {text:?} wrote {out:?}: {e}"));
+            let mut expected = serde_json::Map::new();
+            expected.insert(text.clone(), json!(text.clone()));
+            expected.insert("k0".to_string(), json!(text.clone()));
+            assert_eq!(
+                parsed,
+                serde_json::Value::Object(expected),
+                "U+{cp:04X} in {text:?} wrote {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_written_as_an_escape_never_raw() {
+    for text in ["\u{FEFF}", "\u{FEFF}x", "x\u{FEFF}", "a\u{FEFF}b"] {
+        let out = emit_yaml_entries(vec![("k".to_string(), json!(text))]);
+        assert!(
+            !out.contains('\u{FEFF}'),
+            "a raw byte order mark reached the file: {out:?}"
+        );
+        assert!(out.contains("\\ufeff"), "{out:?}");
+        assert_eq!(parse_yaml_value(&out).unwrap(), json!({ "k": text }));
+    }
+    // A long value would take the literal block form; the mark keeps it
+    // out of one, since a block cannot spell the escape.
+    let long = format!("{}\u{FEFF}{}", "x".repeat(70), "y".repeat(70));
+    let out = emit_yaml_entries(vec![("k".to_string(), json!(long))]);
+    assert!(!out.contains('\u{FEFF}'), "{out:?}");
+    assert_eq!(parse_yaml_value(&out).unwrap(), json!({ "k": long }));
+}

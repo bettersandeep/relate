@@ -2,10 +2,11 @@
 //! markdown vault's frontmatter (ADR-0406) and the structured folder
 //! codec's span kit (ADR-0837): how a plain scalar resolves, when a
 //! string may be written plain, and the double-quoted escape form. Every
-//! one of them consults the one control-character set,
-//! [`char::is_ascii_control`]: the C0 controls (U+0000–U+001F) plus DEL
-//! (U+007F) — a plain scalar holds none, the double-quoted form escapes
-//! each, and a block scalar holds none but its line breaks and tabs.
+//! one of them consults the one escape set, `needs_escape`: the C0
+//! controls (U+0000–U+001F), DEL (U+007F) and the byte order mark
+//! (U+FEFF, which the reader refuses anywhere inside a document) — a
+//! plain scalar holds none, the double-quoted form escapes each, and a
+//! block scalar holds none but its line breaks and tabs.
 //!
 //! Resolution is total over the core schema's null, boolean, decimal
 //! integer and float spellings; [`Forms::Extended`] adds the schema's
@@ -159,6 +160,22 @@ fn is_integer_literal(raw: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether `ch` can only be written as an escape inside a double-quoted
+/// scalar: the one set every writer consults. The C0 controls and DEL
+/// are not printable YAML; U+FEFF is printable YAML, but the reader
+/// refuses a raw byte order mark inside a document, so a value holding
+/// one is written as `\ufeff` and read back byte-exact.
+pub(crate) fn needs_escape(ch: char) -> bool {
+    ch.is_ascii_control() || ch == '\u{FEFF}'
+}
+
+/// `needs_escape` for a literal block, which carries the interior line
+/// break and tab as they are: the one predicate every block writer
+/// consults, so the exemption cannot drift between them.
+pub fn needs_escape_in_block(ch: char) -> bool {
+    needs_escape(ch) && !matches!(ch, '\n' | '\t')
+}
+
 /// Whether `text` may be written as a plain scalar and read back as the
 /// same string under `forms` in `context`.
 pub fn is_plain_safe(text: &str, context: Context, forms: Forms) -> bool {
@@ -171,7 +188,7 @@ pub fn is_plain_safe(text: &str, context: Context, forms: Forms) -> bool {
     ]) {
         return false;
     }
-    if text.ends_with([':', ' ', '\t']) || text.chars().any(|c| c.is_ascii_control()) {
+    if text.ends_with([':', ' ', '\t']) || text.chars().any(needs_escape) {
         return false;
     }
     if text.contains(": ") || text.contains(" #") {
@@ -197,7 +214,7 @@ pub fn double_quoted(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_ascii_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if needs_escape(c) => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -280,5 +297,7 @@ mod tests {
             );
         }
         assert_eq!(double_quoted("a\"\\\n\u{7f}"), r#""a\"\\\n\u007f""#);
+        assert_eq!(double_quoted("a\u{feff}b"), r#""a\ufeffb""#);
+        assert!(!is_plain_safe("a\u{feff}b", Context::Block, Forms::Core));
     }
 }
