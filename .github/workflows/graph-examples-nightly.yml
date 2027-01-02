@@ -186,25 +186,30 @@ jobs:
         working-directory: surfaces/relate-python
         run: pip install .
 
+      # The store and the report live under the runner's temp directory, never
+      # under target/: rust-cache saves target/ on main with the files stripped,
+      # so the next night restored a hollow so.db (directories, no files) that
+      # the builder opened and the engine refused as an ambiguous legacy store.
       - name: Materialize the Stack Overflow store
         run: |
-          mkdir -p target/expand-workload
+          rm -rf "$RUNNER_TEMP/expand-workload"
+          mkdir -p "$RUNNER_TEMP/expand-workload"
           python3 testing/expand-workload/skill/scripts/build_so_store.py \
-            target/expand-workload/so.db
+            "$RUNNER_TEMP/expand-workload/so.db"
 
       - name: Run the expanded workload
         run: |
           python3 testing/expand-workload/skill/scripts/run_workload.py \
             testing/expand-workload/examples/stackoverflow-workload.adoc \
-            --engine relate --store target/expand-workload/so.db \
-            --out target/expand-workload/report.json
+            --engine relate --store "$RUNNER_TEMP/expand-workload/so.db" \
+            --out "$RUNNER_TEMP/expand-workload/report.json"
 
       - name: Step summary
         if: always()
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          import json
-          r = json.load(open("target/expand-workload/report.json"))
+          import json, os
+          r = json.load(open(os.environ["RUNNER_TEMP"] + "/expand-workload/report.json"))
           s = r["summary"]
           e = r["expectations"]
           print("### Expanded Stack Overflow workload")
@@ -237,5 +242,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: expand-workload-report
-          path: target/expand-workload/report.json
+          path: ${{ runner.temp }}/expand-workload/report.json
           if-no-files-found: warn
